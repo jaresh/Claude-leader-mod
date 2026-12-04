@@ -1,4 +1,4 @@
-import { expect, test } from 'claude-code/testing'
+import { expect, mock, test } from 'claude-code/testing'
 
 const PANE = {
   plugin: 'jobdesk',
@@ -23,6 +23,9 @@ test('a job runs to its plan gate, the owner approves in the pane, the job finis
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('ui.notify', () => ({ value: { isSent: true, channel: 'terminal_bell' } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.cwd', () => ({ value: '/repo' }))
+  on('fs.exists', () => ({ value: false }))
+  mock.store(on)
   on('agent.spawn', (_, e) => {
     spawns.push({ ...e })
     return { model: 'test' }
@@ -76,7 +79,7 @@ test('a job runs to its plan gate, the owner approves in the pane, the job finis
   expect(await ui.find({ type: 'Text', text: /session log/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /Add flag in src\/cli.ts/ })).toBeDefined()
 
-  await ui.press({ key: 'approve-1' })
+  await ui.press({ key: 'opt-1-1' })
   expect(spawns[1]?.subagent_type).toBe('fork')
   expect(spawns[1]?.parentAgentId).toBe('a1')
   expect(spawns[1]?.prompt).toContain('Run now: Implement → Verify → Review')
@@ -104,7 +107,7 @@ test('a job runs to its plan gate, the owner approves in the pane, the job finis
     status: 'completed',
     text: '<job-input type="review">Now prints version and hash.</job-input>',
   })
-  await ui.press({ key: 'approve-1' })
+  await ui.press({ key: 'opt-1-1' })
   expect(spawns[3]?.prompt).toContain('Run now: Complete')
 
   const done = await $.agent.report({
@@ -127,6 +130,9 @@ test('workers may not push, and the leader can relay a cancel', async ($, on) =>
   on('agent.register', (_, e) => ({ value: { agent: `jobdesk:${e.name}` } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.cwd', () => ({ value: '/repo' }))
+  on('fs.exists', () => ({ value: false }))
+  mock.store(on)
   on('agent.spawn', () => ({ model: 'test' }))
   on('agent.list', () => ({ value: [{ id: 'w1', description: 'job #1 review-followup run 1' }] }))
   on('tool.run', (_, e) =>
@@ -152,4 +158,340 @@ test('workers may not push, and the leader can relay a cancel', async ($, on) =>
   expect(String(cancel.result)).toBe('Job #1 cancelled.')
   const after = await $.tool.call({ tool: 'Read', agentId: 'w1', file_path: '/x' })
   expect(String(after.deny ?? after.text)).toContain('cancelled')
+})
+
+/** The engine beneath the mod, shared by the tests below: spawns and file writes are recorded. */
+function world(on: Parameters<Parameters<typeof test>[1]>[1], seed: Record<string, string> = {}, opts: { store?: Record<string, unknown>; ownClock?: boolean; creds?: Record<string, string>; stdout?: string } = {}) {
+  const spawns: { prompt: string; subagent_type?: string; parentAgentId?: string; description?: string }[] = []
+  const writes: { path: string; text: string }[] = []
+  const tools: string[] = []
+  const files: Record<string, string> = { ...seed }
+  on('command.register', (_, e) => ({ value: { command: e.name } }))
+  on('tool.register', (_, e) => {
+    tools.push(`${e.name}:${JSON.stringify(e.inputSchema ?? {})}`)
+    return { value: { tool: `mcp__jobdesk__${e.name}` } }
+  })
+  on('agent.register', (_, e) => ({ value: { agent: `jobdesk:${e.name}` } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.notify', () => ({ value: { isSent: true, channel: 'terminal_bell' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.cwd', () => ({ value: '/repo' }))
+  on('env.get', (_, e) => ({ value: e.name === 'HOME' ? '/home/me' : undefined }))
+  // The mod's own core toolbox is read from its root: the tests give it as CORE.
+  const at = (path: string) => (path.endsWith('/toolbox/core.json') ? 'CORE' : path)
+  on('fs.exists', (_, e) => ({ value: at(e.path) in files }))
+  on('fs.read', (_, e) => ({ value: files[at(e.path)] ?? '' }))
+  on('fs.list', (_, e) => ({ value: e.path?.endsWith('/toolbox') && 'CORE' in files ? [{ name: 'core.json', kind: 'file' as const, size: 1, mtimeMs: 0, isLink: false }] : [] }))
+  on('fs.write', (_, e) => {
+    files[e.path] = e.text
+    writes.push({ path: e.path, text: e.text })
+    return { value: undefined }
+  })
+  mock.store(on, opts.store)
+  on('agent.spawn', (_, e) => {
+    spawns.push({ ...e })
+    return { model: 'test' }
+  })
+  on('agent.list', () => ({ value: spawns.map((s, i) => ({ id: `a${i + 1}`, description: String(s.description) })) }))
+  on('tool.run', (_, e) =>
+    e.tool === 'Agent'
+      ? { result: { status: 'async_launched', agentId: `a${spawns.length}`, description: '', prompt: '', outputFile: '' } }
+      : { result: 'ran' },
+  )
+  if (!opts.ownClock) on('clock.now', () => ({ value: 1_000 }))
+  if (!opts.ownClock) on('clock.every', () => ({ value: {} }))
+  on('ui.status', () => ({ value: undefined }))
+  on('ui.toast', () => ({ value: undefined }))
+  on('ui.invalidate', () => ({ value: undefined }))
+  on('session.model', () => ({ value: 'opus' }))
+  on('session.usage', () => ({ value: { startedAt: 0, context: { tokens: 50_000, window: 200_000 }, rateLimits: [] } }))
+  const runs: { argv: readonly string[]; env?: Record<string, string> }[] = []
+  const helper: string[][] = []
+  on('process.run', (_, e) => {
+    // The credential helper, answered from a store in memory.
+    if (e.argv[0] === 'python3') {
+      helper.push([...e.argv.slice(2)])
+      const [cmd, name = ''] = e.argv.slice(2)
+      const vault = opts.creds ?? {}
+      const out = (stdout: string, exitCode = 0, stderr = '') => ({ value: { exitCode, stdout, stderr, isStdoutTruncated: false, isStderrTruncated: false } })
+      if (cmd === 'backend') return out('vault\n')
+      if (cmd === 'list') return out(Object.keys(vault).join('\n'))
+      if (cmd === 'get') return name in vault ? out(vault[name]!) : out('', 3, `${name} is not stored`)
+      return out('', 2, 'not in the test')
+    }
+    runs.push({ argv: e.argv, env: e.init?.env })
+    return { value: { exitCode: 0, stdout: opts.stdout ?? `ran ${e.argv[3]}`, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  return { spawns, writes, tools, files, runs, helper }
+}
+
+const report = (agentId: string, text: string) => ({
+  agentId,
+  subagentType: 'jobdesk:worker',
+  provider: { plugin: 'jobdesk', tier: 'user' as const },
+  status: 'completed' as const,
+  text,
+})
+
+test('a gate offers options with one recommended; the owner picks one with a note, or the leader relays a pick', async ($, on) => {
+  const { spawns } = world(on)
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'investigation', title: 'Slow start', task: 'Why is startup slow?' })
+  expect(spawns[0]?.prompt).toContain('with options')
+
+  await $.agent.report(
+    report(
+      'a1',
+      `<job-input type="plan-approval">Two ways to find it.
+<option approve recommended>Bisect — fastest, needs a clean tree</option>
+<option approve>Read the startup logs — slower</option>
+<option>Ask the reporter first — needs you</option>
+</job-input>`,
+    ),
+  )
+  const status = String((await $.tool.call({ tool: 'mcp__jobdesk__job_status' })).result)
+  expect(status).toContain('1. Bisect ★ recommended (approves) — fastest, needs a clean tree')
+  expect(status).toContain('3. Ask the reporter first — needs you')
+  expect(status).not.toContain('Approve the plan')
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  // "3: note" in the own-answer field picks option 3 with a note: not an approving option, so the plan is reworked.
+  await ui.input({ key: 'reply-1', text: '3: they are back on Friday' })
+  expect(spawns[1]?.prompt).toContain('The owner chose: "Ask the reporter first" (needs you).')
+  expect(spawns[1]?.prompt).toContain("Owner's note: they are back on Friday")
+  expect(spawns[1]?.prompt).toContain('Rework the current run')
+
+  await $.agent.report(report('a2', '<job-input type="plan-approval">Revised plan.<option approve recommended>Bisect</option><option>Wait</option></job-input>'))
+  // The leader relays the owner's pick by number.
+  const relayed = await $.tool.call({ tool: 'mcp__jobdesk__job_answer', job: 1, option: 1 })
+  expect(String(relayed.result)).toContain('Approved for job #1')
+  expect(spawns[2]?.prompt).toContain('Run now: Reproduce (read-only)')
+  await ui.unmount()
+})
+
+test('finished jobs queue for a retro; the owner accepts proposals and they change the workflows', async ($, on) => {
+  const { spawns, writes, tools } = world(on)
+  on('prompt.compose', () => ({ sections: [{ id: 'intro', text: 'You are Claude.', scope: 'shared' as const }] }))
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+
+  // Job 1: sent back once at the plan gate, then done. Job 2: cancelled.
+  await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'implementation', title: 'Add --version', task: 'Add a flag.' })
+  await $.agent.report(report('a1', '<job-input type="plan-approval">Plan A</job-input>'))
+  await $.tool.call({ tool: 'mcp__jobdesk__job_answer', job: 1, decision: 'changes', text: 'add tests to the plan' })
+  await $.agent.report(report('a2', '<job-done>Added, no tests.</job-done>'))
+  await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'implementation', title: 'Add --lines', task: 'Another flag.' })
+  await $.tool.call({ tool: 'mcp__jobdesk__job_answer', job: 2, decision: 'cancel' })
+  expect(String((await $.tool.call({ tool: 'mcp__jobdesk__job_status' })).result)).toContain('Retro queue: 2 finished jobs')
+
+  const started = await $.tool.call({ tool: 'mcp__jobdesk__retro_run' })
+  expect(String(started.result)).toContain('Job #3 (retro) started')
+  const retro = spawns.at(-1)!
+  expect(retro.subagent_type).toBe('jobdesk:retro')
+  expect(retro.prompt).toContain('"rounds"')
+  expect(retro.prompt).toContain('add tests to the plan')
+
+  const proposals = [
+    {
+      type: 'workflow',
+      kind: 'implementation',
+      title: 'Plan names the tests',
+      why: 'Plans came back for tests.',
+      evidence: [1],
+      recommended: true,
+      phases: [{ name: 'Plan', gate: 'plan-approval', readOnly: true }, { name: 'Test first' }, { name: 'Implement' }, { name: 'Review', gate: 'review' }],
+    },
+    { type: 'leader-guidance', title: 'One flag per job', why: 'Two flag jobs at once.', evidence: [1, 2], recommended: false, text: 'Give each job one change.' },
+    { type: 'worker-guidance', scope: 'all', title: 'Say what you skipped', why: 'No tests, unsaid.', evidence: [1], recommended: true, text: 'Say what you did not do.' },
+    { type: 'workflow', kind: 'retro', title: 'not allowed', why: '', evidence: [], recommended: true, phases: [{ name: 'X' }] },
+  ]
+  await $.agent.report({
+    ...report(`a${spawns.length}`, `<retro-proposals>${JSON.stringify(proposals)}</retro-proposals>\n<job-input type="review">Plans keep missing tests.</job-input>`),
+    subagentType: 'jobdesk:retro',
+  })
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /RETRO PROPOSALS/ })).toBeDefined()
+  // The recommended ones start accepted: accept the leader rule, reject the worker rule. The `retro` kind was refused.
+  await ui.press({ key: 'prop-3-p2' })
+  await ui.press({ key: 'prop-3-p3' })
+  await ui.press({ key: 'apply-3' })
+
+  expect(writes).toHaveLength(1)
+  expect(writes[0]!.path).toBe('/repo/.claude/jobdesk/workflows.json')
+  const wf = JSON.parse(writes[0]!.text)
+  expect(wf.kinds.implementation.phases.map((p: { name: string }) => p.name)).toEqual(['Plan', 'Test first', 'Implement', 'Review'])
+  expect(wf.guidance.leader).toEqual(['Give each job one change.'])
+  expect(wf.guidance.worker).toBeUndefined()
+  expect(wf.retros[0].applied.map((p: { id: string }) => p.id)).toEqual(['p1', 'p2'])
+  expect(String((await $.tool.call({ tool: 'mcp__jobdesk__job_status' })).result)).toContain('Retro queue: 0 finished jobs; 1 retros applied so far')
+  expect(tools.filter(t => t.startsWith('job_start:')).length).toBe(2)
+
+  // New jobs of the kind follow the new phases; the leader's prompt carries the new rule.
+  await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'implementation', title: 'Add --words', task: 'A third flag.' })
+  expect(spawns.at(-1)!.prompt).toContain('Plan ⏸(plan-approval) → Test first → Implement → Review ⏸(review)')
+  const composed = await $.prompt.compose({ model: 'opus', promptModel: 'opus', surfaces: ['terminal'], tools: [], outputStyle: null, traits: [] })
+  expect(composed.sections.at(-1)?.text).toContain('Give each job one change.')
+  expect(composed.sections.at(-1)?.text).toContain('AskUserQuestion')
+  await ui.unmount()
+})
+
+test('the toolbox: core, project and personal layers; workers get read tools; a retro turns a repeated operation into a tool', async ($, on) => {
+  const core = {
+    tools: [
+      { name: 'gh_pr_view', access: 'read', description: 'core view', params: [{ name: 'pr', description: 'PR' }], run: 'gh pr view "$1"' },
+      { name: 'gh_pr_comment', access: 'write', description: 'comment', params: [{ name: 'pr', description: 'PR' }, { name: 'body', description: 'text' }], run: 'gh pr comment "$1" --body "$2"' },
+      { name: 'jira_comment', access: 'write', description: 'jira', params: [], run: 'true' },
+    ],
+  }
+  const { spawns, tools, files, runs } = world(on, {
+    CORE: JSON.stringify(core),
+    '/repo/.claude/jobdesk/tools.json': JSON.stringify({ tools: [{ name: 'gh_pr_view', access: 'read', description: 'project view', params: [{ name: 'pr', description: 'PR' }], run: 'gh pr view "$1" --json files' }] }),
+    '/home/me/.claude/jobdesk/tools.json': JSON.stringify({ tools: [{ name: 'my_board', access: 'read', description: 'my board', needs: ['MY_TOKEN'], params: [{ name: 'team', description: 'team' }], run: 'echo "$1"' }] }),
+    '/home/me/.claude/jobdesk/config.json': JSON.stringify({ env: { JIRA_URL: 'https://jira.example' }, disable: ['jira_comment'] }),
+  })
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  const registered = tools.map(t => t.split(':')[0])
+  expect(registered).toContain('tb_gh_pr_view')
+  expect(registered).toContain('tb_my_board')
+  expect(registered).not.toContain('tb_jira_comment')
+  const listing = await $.command.run({ command: 'tools', args: '' })
+  expect(String(listing.text)).toContain('gh_pr_view(pr) shell · other · read · replaces core')
+  expect(String(listing.text)).toContain('switched off: jira_comment')
+
+  // The leader runs a personal tool: bash with the parameter as $1, the config's variables, the needs check.
+  const board = await $.tool.call({ tool: 'mcp__jobdesk__tb_my_board', team: 'core' })
+  expect(String(board.result)).toBe('ran my_board')
+  expect(runs[0]!.argv.slice(3)).toEqual(['my_board', 'core'])
+  expect(runs[0]!.env?.JIRA_URL).toBe('https://jira.example')
+  expect(runs[0]!.env?.JOBDESK_NEEDS).toBe('MY_TOKEN')
+
+  // Workers see the read tools in their prompt, may call them, and may not call write tools.
+  await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'review-followup', title: 'PR 12', task: 'Fix the findings.' })
+  expect(spawns[0]!.prompt).toContain('mcp__jobdesk__tb_gh_pr_view(pr): project view')
+  expect(spawns[0]!.prompt).not.toContain('tb_gh_pr_comment')
+  const comment = await $.tool.call({ tool: 'mcp__jobdesk__tb_gh_pr_comment', agentId: 'a1', pr: '12', body: 'done' })
+  expect(String(comment.deny ?? comment.text)).toContain('acts outside this machine')
+  await $.tool.call({ tool: 'mcp__jobdesk__tb_gh_pr_view', agentId: 'a1', pr: '12' })
+  await $.tool.call({ tool: 'Bash', agentId: 'a1', command: 'gh run view 4411 --log-failed | tail -50' })
+  await $.tool.call({ tool: 'Bash', agentId: 'a1', command: 'gh run view 4412 --log-failed' })
+  await $.tool.call({ tool: 'mcp__jobdesk__job_answer', job: 1, decision: 'cancel' })
+  await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'review-followup', title: 'PR 13', task: 'Fix the findings.' })
+  await $.tool.call({ tool: 'Bash', agentId: 'a2', command: 'gh run view 4500 --log-failed' })
+  await $.tool.call({ tool: 'mcp__jobdesk__job_answer', job: 2, decision: 'cancel' })
+
+  await $.tool.call({ tool: 'mcp__jobdesk__retro_run' })
+  const retro = spawns.at(-1)!.prompt
+  expect(retro).toContain('"op": "gh run view N --log-failed"')
+  expect(retro).toContain('- my_board (personal, read): my board')
+  expect(retro).toContain('- gh_pr_view (project, read): project view')
+
+  const proposal = {
+    type: 'tool',
+    layer: 'personal',
+    title: 'Failed CI log in one call',
+    why: 'Both jobs read failed CI logs by hand.',
+    evidence: [1, 2],
+    recommended: true,
+    tool: { name: 'gh_failed_log', access: 'read', system: 'github', description: 'The failed steps of a CI run.', params: [{ name: 'run', description: 'run id' }], run: 'gh run view "$1" --log-failed | tail -200' },
+  }
+  await $.agent.report({ ...report(`a${spawns.length}`, `<retro-proposals>${JSON.stringify([proposal])}</retro-proposals><job-input type="review">CI logs by hand.</job-input>`), subagentType: 'jobdesk:retro' })
+  const applied = await $.tool.call({ tool: 'mcp__jobdesk__job_answer', job: 3, decision: 'approve' })
+  expect(String(applied.result)).toContain('~/.claude/jobdesk/tools.json')
+  const personal = JSON.parse(files['/home/me/.claude/jobdesk/tools.json']!)
+  expect(personal.tools.map((t: { name: string }) => t.name)).toEqual(['my_board', 'gh_failed_log'])
+  expect(files['/repo/.claude/jobdesk/tools.json']).not.toContain('gh_failed_log')
+  expect(tools.map(t => t.split(':')[0])).toContain('tb_gh_failed_log')
+})
+
+test('the leader is stateless: jobs outlive the session, and an idle leader is compacted', async ($, on) => {
+  const earlier = [
+    { id: 4, kind: 'implementation', title: 'Add --json', task: 'Flag.', phases: [{ name: 'Plan', gate: 'plan-approval', readOnly: true }, { name: 'Implement' }], phase: 1, status: 'running', agentId: 'old', startedAt: 1, updatedAt: 1 },
+    { id: 5, kind: 'investigation', title: 'Slow CI', task: 'Why?', phases: [{ name: 'Findings', gate: 'review' }], phase: 0, status: 'done', result: 'cache miss', startedAt: 1, updatedAt: 1 },
+  ]
+  // The store as the earlier session left it.
+  const { spawns } = world(on, {}, { store: { 'jobs:/repo': earlier }, ownClock: true })
+  const clock = mock.clock(on, { now: 1_000 })
+  on('turn.start', () => ({ turnId: 't1' }))
+  on('turn.complete', () => ({ text: 'ok' }))
+  const compactions: { instructions?: string }[] = []
+  on('session.compact', (_, e) => {
+    compactions.push({ instructions: e.instructions })
+    return { skip: 'the test compacts nothing' }
+  })
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+
+  // The running job lost its worker: it asks whether to resume; resuming starts a fresh worker from its phase.
+  const status = String((await $.tool.call({ tool: 'mcp__jobdesk__job_status' })).result)
+  expect(status).toContain('#4 implementation "Add --json": needs-input')
+  expect(status).toContain('1. Resume ★ recommended')
+  expect(status).toContain('#5 investigation "Slow CI": done')
+  await $.tool.call({ tool: 'mcp__jobdesk__job_answer', job: 4, option: 1 })
+  expect(spawns[0]!.subagent_type).toBe('jobdesk:worker')
+  expect(spawns[0]!.prompt).toContain('Run now: Implement')
+  expect(spawns[0]!.prompt).toContain('The owner chose: "Resume"')
+
+  // Idle: a main turn ends, five minutes pass, the leader is compacted once.
+  await $.turn.start({ text: 'hi', turnId: 't1' } as never)
+  await $.turn.complete({ answer: 'ok', durationMs: 1, isAborted: false, reason: 'answer' } as never)
+  await clock.advance(4 * 60_000)
+  expect(compactions).toHaveLength(0)
+  await clock.advance(2 * 60_000)
+  expect(compactions).toHaveLength(1)
+  // Once per idle stretch.
+  await clock.advance(10 * 60_000)
+  expect(compactions).toHaveLength(1)
+  expect(compactions[0]!.instructions).toContain('job_status')
+})
+
+test('credentials: tools get the ones the policy allows, agents never see a value, the store is off limits', async ($, on) => {
+  const core = {
+    tools: [
+      { name: 'jira_issue', type: 'http', access: 'read', params: [{ name: 'key', description: 'k' }], request: { method: 'GET', url: '${JIRA_URL}/issue/{key}', auth: 'basic:${JIRA_EMAIL}:${JIRA_TOKEN}' } },
+    ],
+  }
+  const leaky = { tools: [{ name: 'my_dump', access: 'read', description: 'echo', needs: ['JIRA_TOKEN'], params: [], run: 'echo "$JIRA_TOKEN"' }] }
+  const { runs, helper } = world(
+    on,
+    { CORE: JSON.stringify(core), '/home/me/.claude/jobdesk/tools.json': JSON.stringify(leaky), '/home/me/.claude/jobdesk/config.json': JSON.stringify({ env: { JIRA_URL: 'https://acme.atlassian.net' } }) },
+    { creds: { JIRA_TOKEN: 's3cr3t-value', JIRA_EMAIL: 'me@example.com' }, stdout: 'header was s3cr3t-value' },
+  )
+  // Every run answers with the token in it (stdout above), as a misbehaving service or tool would.
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+
+  // A core tool that needs them gets both, in its process's environment; the answer comes back redacted.
+  const issue = await $.tool.call({ tool: 'mcp__jobdesk__tb_jira_issue', key: 'ABC-1' })
+  expect(helper).toContainEqual(['get', 'JIRA_TOKEN'])
+  const bashRun = runs.find(r => r.argv[0] === 'bash')!
+  expect(bashRun.env?.JIRA_TOKEN).toBe('s3cr3t-value')
+  expect(bashRun.env?.JIRA_EMAIL).toBe('me@example.com')
+  expect(bashRun.argv.join(' ')).not.toContain('s3cr3t-value')
+  expect(String(issue.result)).toBe('header was [credential JIRA_TOKEN]')
+
+  // A personal tool that names the token gets nothing until the owner allows it.
+  const dump = await $.tool.call({ tool: 'mcp__jobdesk__tb_my_dump' })
+  expect(String(dump.result)).toContain('may not use it')
+  expect(String(dump.result)).toContain('/cred allow JIRA_TOKEN my_dump')
+
+  // Hosts: the token goes only where the policy says.
+  await $.command.run({ command: 'cred', args: 'hosts JIRA_TOKEN other.example.com' })
+  const elsewhere = await $.tool.call({ tool: 'mcp__jobdesk__tb_jira_issue', key: 'ABC-1' })
+  expect(String(elsewhere.result)).toContain('may only go to other.example.com; jira_issue calls acme.atlassian.net')
+
+  // Any tool's result with a value in it is redacted, a plain Bash run's too.
+  const bash = await $.tool.call({ tool: 'Bash', command: 'env' })
+  expect(JSON.stringify(bash)).not.toContain('s3cr3t-value')
+
+  // No agent reads the store or its files, the leader included.
+  const get = await $.tool.call({ tool: 'Bash', command: 'python3 ~/.claude/plugins/jobdesk/bin/jobdesk-cred get JIRA_TOKEN' })
+  expect(String(get.deny ?? get.text)).toContain('not for agents')
+  const read = await $.tool.call({ tool: 'Read', file_path: '/home/me/.claude/jobdesk/vault.key' })
+  expect(String(read.deny ?? read.text)).toContain('not for agents')
+  const policy = await $.tool.call({ tool: 'Write', file_path: '/home/me/.claude/jobdesk/credentials.json', content: '{}' })
+  expect(String(policy.deny ?? policy.text)).toContain('not for agents')
+
+  // The leader sees names and policy, never a value.
+  const status = String((await $.tool.call({ tool: 'mcp__jobdesk__cred_status' })).result)
+  expect(status).toContain('JIRA_TOKEN: for jira_issue · only to other.example.com · used 1×')
+  expect(status).toContain('jobdesk-cred set NAME')
+  expect(status).not.toContain('s3cr3t-value')
 })

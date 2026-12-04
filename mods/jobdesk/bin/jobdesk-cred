@@ -1,0 +1,237 @@
+#!/usr/bin/env python3
+"""jobdesk credential store: keeps secrets for toolbox tools out of files, chats and prompts.
+
+  jobdesk-cred set NAME       store a secret, typed hidden (or piped on stdin)
+  jobdesk-cred import NAME    store the value of the environment variable NAME
+  jobdesk-cred delete NAME    remove it
+  jobdesk-cred list           the names stored (never values)
+  jobdesk-cred backend        which backend is in use
+  jobdesk-cred get NAME       print the value: for jobdesk itself, which hands it to a tool's process
+
+Backends, the first that works unless JOBDESK_CRED_BACKEND names one:
+  keychain   macOS Keychain (the `security` tool)
+  secret     Linux Secret Service (`secret-tool`: GNOME Keyring, KWallet), needs a desktop session
+  vault      an encrypted file, ~/.claude/jobdesk/vault.json, with the Python standard library alone:
+             a keystream of HMAC-SHA256 over a random nonce and counter, then an HMAC-SHA256 tag over
+             nonce and ciphertext (encrypt-then-MAC), keys from PBKDF2-SHA256 (600k rounds) of
+             JOBDESK_VAULT_PASSPHRASE when set, else from a random key in ~/.claude/jobdesk/vault.key (0600).
+             With the key file, the vault guards against the file being copied, committed or read on its own;
+             it cannot guard against someone who can read your home folder. Use a passphrase or a keychain for that.
+"""
+import getpass, hashlib, hmac, json, os, secrets, shutil, subprocess, sys
+
+DIR = os.path.join(os.path.expanduser('~'), '.claude', 'jobdesk')
+VAULT = os.path.join(DIR, 'vault.json')
+KEYFILE = os.path.join(DIR, 'vault.key')
+SERVICE = 'jobdesk'
+NAME_OK = lambda n: n.replace('_', '').isalnum() and n[:1].isalpha() and n.upper() == n
+
+
+def fail(msg, code=1):
+    print(f'jobdesk-cred: {msg}', file=sys.stderr)
+    sys.exit(code)
+
+
+def backend():
+    chosen = os.environ.get('JOBDESK_CRED_BACKEND')
+    if chosen:
+        return chosen
+    if sys.platform == 'darwin' and shutil.which('security'):
+        return 'keychain'
+    if shutil.which('secret-tool') and os.environ.get('DBUS_SESSION_BUS_ADDRESS'):
+        return 'secret'
+    return 'vault'
+
+
+# ---- vault: PRF-CTR encryption with HMAC-SHA256, encrypt-then-MAC
+
+def private_dir():
+    os.makedirs(DIR, mode=0o700, exist_ok=True)
+
+
+def master_key(salt):
+    phrase = os.environ.get('JOBDESK_VAULT_PASSPHRASE')
+    if phrase:
+        return hashlib.pbkdf2_hmac('sha256', phrase.encode(), salt, 600_000, 64)
+    private_dir()
+    if not os.path.exists(KEYFILE):
+        fd = os.open(KEYFILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, 'wb') as f:
+            f.write(secrets.token_bytes(32))
+    with open(KEYFILE, 'rb') as f:
+        raw = f.read()
+    return hashlib.pbkdf2_hmac('sha256', raw, salt, 1, 64)
+
+
+def keystream(key, nonce, n):
+    out = b''
+    counter = 0
+    while len(out) < n:
+        out += hmac.new(key, nonce + counter.to_bytes(8, 'big'), hashlib.sha256).digest()
+        counter += 1
+    return out[:n]
+
+
+def load_vault():
+    if not os.path.exists(VAULT):
+        return {'version': 1, 'salt': secrets.token_hex(16), 'items': {}}
+    with open(VAULT) as f:
+        return json.load(f)
+
+
+def save_vault(v):
+    private_dir()
+    tmp = VAULT + '.tmp'
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'w') as f:
+        json.dump(v, f, indent=1)
+    os.replace(tmp, VAULT)
+
+
+def keys(v):
+    k = master_key(bytes.fromhex(v['salt']))
+    return k[:32], k[32:]
+
+
+def vault_set(name, value):
+    v = load_vault()
+    enc, mac = keys(v)
+    nonce = secrets.token_bytes(16)
+    data = value.encode()
+    ct = bytes(a ^ b for a, b in zip(data, keystream(enc, nonce, len(data))))
+    tag = hmac.new(mac, name.encode() + b'\0' + nonce + ct, hashlib.sha256).hexdigest()
+    v['items'][name] = {'nonce': nonce.hex(), 'ct': ct.hex(), 'tag': tag}
+    save_vault(v)
+
+
+def vault_get(name):
+    v = load_vault()
+    item = v['items'].get(name)
+    if not item:
+        fail(f'{name} is not stored', 3)
+    enc, mac = keys(v)
+    nonce, ct = bytes.fromhex(item['nonce']), bytes.fromhex(item['ct'])
+    want = hmac.new(mac, name.encode() + b'\0' + nonce + ct, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(want, item['tag']):
+        fail(f'{name}: the vault entry does not verify (wrong passphrase or key, or the file was changed)', 4)
+    return bytes(a ^ b for a, b in zip(ct, keystream(enc, nonce, len(ct)))).decode()
+
+
+def vault_delete(name):
+    v = load_vault()
+    v['items'].pop(name, None)
+    save_vault(v)
+
+
+def vault_list():
+    return sorted(load_vault()['items'])
+
+
+# ---- OS keychains: the secret goes on stdin, never on a command line
+
+def run(argv, stdin=None):
+    return subprocess.run(argv, input=stdin, capture_output=True, text=True)
+
+
+def keychain_set(name, value):
+    quoted = value.replace('\\', '\\\\').replace('"', '\\"')
+    r = run(['security', '-i'], f'add-generic-password -U -s {SERVICE} -a {name} -w "{quoted}"\n')
+    if r.returncode != 0:
+        fail(r.stderr.strip() or 'security failed')
+
+
+def keychain_get(name):
+    r = run(['security', 'find-generic-password', '-s', SERVICE, '-a', name, '-w'])
+    if r.returncode != 0:
+        fail(f'{name} is not stored', 3)
+    return r.stdout.rstrip('\n')
+
+
+def secret_set(name, value):
+    r = run(['secret-tool', 'store', f'--label=jobdesk {name}', 'service', SERVICE, 'account', name], value)
+    if r.returncode != 0:
+        fail(r.stderr.strip() or 'secret-tool failed')
+
+
+def secret_get(name):
+    r = run(['secret-tool', 'lookup', 'service', SERVICE, 'account', name])
+    if r.returncode != 0:
+        fail(f'{name} is not stored', 3)
+    return r.stdout.rstrip('\n')
+
+
+# The OS keychains keep the values; this index keeps only the names, so `list` works the same everywhere.
+INDEX = os.path.join(DIR, 'credentials-index.json')
+
+
+def index(change=None):
+    names = []
+    if os.path.exists(INDEX):
+        with open(INDEX) as f:
+            names = json.load(f)
+    if change:
+        op, name = change
+        names = sorted(set(names) | {name}) if op == 'add' else [n for n in names if n != name]
+        private_dir()
+        with open(INDEX, 'w') as f:
+            json.dump(names, f)
+    return names
+
+
+def store(name, value):
+    if not value:
+        fail('empty value: nothing stored')
+    b = backend()
+    if b == 'keychain':
+        keychain_set(name, value)
+        index(('add', name))
+    elif b == 'secret':
+        secret_set(name, value)
+        index(('add', name))
+    else:
+        vault_set(name, value)
+    print(f'{name} stored ({b}).')
+
+
+def main(argv):
+    if len(argv) < 1 or argv[0] in ('-h', '--help'):
+        print(__doc__)
+        return
+    cmd, rest = argv[0], argv[1:]
+    if cmd == 'backend':
+        print(backend())
+        return
+    if cmd == 'list':
+        b = backend()
+        print('\n'.join(vault_list() if b == 'vault' else index()))
+        return
+    if not rest or not NAME_OK(rest[0]):
+        fail('name a credential in capitals, e.g. JIRA_TOKEN', 2)
+    name = rest[0]
+    b = backend()
+    if cmd == 'set':
+        value = getpass.getpass(f'{name} (hidden): ') if sys.stdin.isatty() else sys.stdin.read().rstrip('\n')
+        store(name, value)
+    elif cmd == 'import':
+        if name not in os.environ:
+            fail(f'${name} is not set in this environment', 3)
+        store(name, os.environ[name])
+    elif cmd == 'get':
+        value = keychain_get(name) if b == 'keychain' else secret_get(name) if b == 'secret' else vault_get(name)
+        sys.stdout.write(value)
+    elif cmd == 'delete':
+        if b == 'keychain':
+            run(['security', 'delete-generic-password', '-s', SERVICE, '-a', name])
+            index(('remove', name))
+        elif b == 'secret':
+            run(['secret-tool', 'clear', 'service', SERVICE, 'account', name])
+            index(('remove', name))
+        else:
+            vault_delete(name)
+        print(f'{name} deleted.')
+    else:
+        fail(f'unknown command {cmd}', 2)
+
+
+if __name__ == '__main__':
+    main(sys.argv[1:])

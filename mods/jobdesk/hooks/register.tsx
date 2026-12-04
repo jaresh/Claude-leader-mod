@@ -1,30 +1,57 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { Ask, AskType, Job, KindName, LogEntry, Phase } from '../types'
+import type { Answer, Ask, AskType, CredPolicy, Creds, Job, Kind, KindName, Layer, Leader, LogEntry, Option, RetroRecord, Toolbox, ToolDef, ToolFile, Workflows } from '../types'
 import { COPILOT_PROTOCOL, copilotArgv, phaseLine, sessionOf } from './copilot'
+import { afterGate, applyProposals, choices, parseAsk, parseProposals, pickOf, proposalLine, recordOf, segment } from './decide'
+import { countOp, mergeLayers, missingEnv, parseToolFile, repeatedOps, schemaOf, TOOL_PREFIX, toolArgv, toolSummary, upsertTool } from './toolbox'
 
 // jobdesk: the leader session hands typed jobs to worker subagents. Each kind
 // has a workflow of phases; a phase with a gate stops the job until the owner
 // answers it (plan approval, review) in the Jobs pane or through the leader.
+// Every gate offers options with one recommended, and the owner's own answer.
+// Finished jobs queue for a retro, whose accepted proposals change the
+// workflows and guidance in .claude/jobdesk/workflows.json.
 
 const PANE = 'jobdesk'
 const WORKER = 'jobdesk:worker'
+const RETRO = 'jobdesk:retro'
+const WF_FILE = '.claude/jobdesk/workflows.json'
 const T = (name: string) => `mcp__jobdesk__${name}`
 // The mod's own tools are typed only once it has loaded: match them by exact name, read their input loosely.
 const own = (name: string) => ({ tool: T(name) as unknown as RegExp })
 const args = (e: unknown) => e as Record<string, unknown>
 
 // Change the tag when Job's fields change: it declines what an older version stored.
-const jobs = atom({ plugin: 'jobdesk', key: 'jobs' } as const, [] as Job[], { shape: 'jobs-2' })
+const jobs = atom({ plugin: 'jobdesk', key: 'jobs' } as const, [] as Job[], { shape: 'jobs-3' })
 const log = atom({ plugin: 'jobdesk', key: 'log' } as const, [] as LogEntry[])
+/** The retro queue, mirrored from the store (kept across sessions, per project). */
+const queue = atom({ plugin: 'jobdesk', key: 'queue' } as const, [] as RetroRecord[])
+/** The workflows file, as last read or written. */
+const workflows = atom({ plugin: 'jobdesk', key: 'workflows' } as const, {} as Workflows)
+/** The merged toolbox: core, project and personal tools. */
+const toolbox = atom({ plugin: 'jobdesk', key: 'toolbox' } as const, { tools: [], env: {}, disabled: [], uses: {} } as Toolbox)
+const PROJECT_TOOLS = '.claude/jobdesk/tools.json'
+/** The leader's loop: busy or idle since when, and its last idle compaction. */
+const leader = atom({ plugin: 'jobdesk', key: 'leader' } as const, { isBusy: false, lastActive: 0 } as Leader)
+/** The credential store: names, policy and use counts; values live only in the OS keychain or the vault. */
+const creds = atom({ plugin: 'jobdesk', key: 'creds' } as const, { backend: '?', names: [], policy: {}, uses: {} } as Creds)
+/** Values fetched this session, held in memory only, for tools' processes and for redaction. */
+const secrets = new Map<string, string>()
+/** Files of the store that no agent may read or change: the vault, its key, the policy and the index. */
+const CRED_FILES = /\.claude\/jobdesk\/(vault\.json|vault\.key|credentials\.json|credentials-index\.json)/
+/** Commands that would read a secret out of a store. */
+const CRED_READS = /jobdesk-cred\S*\s+get\b|find-generic-password|secret-tool\s+lookup|vault\.key|vault\.json/
+/** Idle compaction settings, from the plugin's options. */
+const IDLE = { minutes: 5, minTokens: 40_000 }
 
 async function addLog($: EngineInterface, kind: LogEntry['kind'], text: string, job?: number): Promise<void> {
   const at = await $.clock.now()
   await update($, log, list => [...list, { at, kind, text, job }].slice(-60))
 }
 
-export const KINDS: Record<KindName, { about: string; phases: Phase[] }> = {
+/** The built-in kinds; a retro may change them or add more in the workflows file. */
+export const KINDS: Record<KindName, Kind> = {
   implementation: {
     about: 'change code in the repo, verify it, and have it reviewed',
     phases: [
@@ -56,33 +83,27 @@ export const KINDS: Record<KindName, { about: string; phases: Phase[] }> = {
     ],
   },
 }
-const KIND_NAMES = Object.keys(KINDS) as KindName[]
+
+/** The retro's own workflow: the agent gathers and proposes, the mod applies what the owner accepts. */
+const RETRO_KIND: Kind = {
+  about: 'review finished jobs and propose changes to workflows and guidance',
+  phases: [
+    { name: 'Gather', readOnly: true },
+    { name: 'Analyse', readOnly: true },
+    { name: 'Proposals', gate: 'review', readOnly: true },
+    { name: 'Apply', readOnly: true },
+  ],
+}
+
+const kindsOf = (wf: Workflows): Record<KindName, Kind> => ({ ...KINDS, ...wf.kinds })
 
 const WRITE_TOOLS = new Set(['Edit', 'Write', 'NotebookEdit'])
 // Anything that reaches outside the machine waits for the owner.
 const OUTWARD = /\bgit\s+push\b|\bgh\s+(pr|issue|release|api)\b|\bcurl\b.*\s-X\s*(POST|PUT|PATCH|DELETE)/
 
-/** The phases one run covers: from `from` up to and including the first gate. */
-export function segment(kind: KindName, from: number): Phase[] {
-  const phases = KINDS[kind].phases
-  const out: Phase[] = []
-  for (let i = from; i < phases.length; i++) {
-    const phase = phases[i]!
-    out.push(phase)
-    if (phase.gate) break
-  }
-  return out
-}
-
-/** The index of the phase after the current run's gate. */
-export function afterGate(kind: KindName, from: number): number {
-  return from + segment(kind, from).length
-}
-
 export function chain(job: Job): string {
-  const phases = KINDS[job.kind].phases
-  const end = afterGate(job.kind, job.phase)
-  return phases
+  const end = afterGate(job.phases, job.phase)
+  return job.phases
     .map((p, i) => {
       if (job.status === 'done' || i < job.phase) return `${p.name} ✓`
       if (i >= end) return `${p.name} ○`
@@ -94,16 +115,21 @@ export function chain(job: Job): string {
     .join(' → ')
 }
 
-export function parseReport(text: string): { ask?: { type: AskType; text: string }; done?: string } {
+export function parseReport(text: string): { ask?: { type: AskType; text: string; options: Option[] }; done?: string } {
   const input = /<job-input(?:\s+type="([a-z-]+)")?\s*>([\s\S]*?)<\/job-input>/.exec(text)
   if (input) {
     const type = (['plan-approval', 'review', 'question'] as const).find(t => t === input[1]) ?? 'question'
-    return { ask: { type, text: (input[2] ?? '').trim() } }
+    return { ask: { type, ...parseAsk(input[2] ?? '') } }
   }
   const done = /<job-done>([\s\S]*?)<\/job-done>/.exec(text)
   if (done) return { done: (done[1] ?? '').trim() }
   return {}
 }
+
+/** How workers offer the owner a choice: the same for Claude and Copilot workers. */
+export const OPTIONS_RULE = `- Inside every <job-input> block, after the short text, offer 2-4 options, one per line:
+    <option recommended approve>Label — one-line trade-off</option>
+  Mark exactly one option you recommend with \`recommended\`. At a plan-approval or review gate, mark the options that accept the plan or the work as it stands with \`approve\`: picking one passes the gate; any other option sends the job back to you with that choice. For a question, the options are the likely answers. The owner may also skip the options and write their own answer.`
 
 const WORKER_PROMPT = `You are a worker of the jobdesk system. A lead session gives you one job; the owner of the project answers its gates.
 
@@ -111,34 +137,81 @@ Rules:
 - Work only on the phases you are told to run now, in order, then stop.
 - At each phase start call ${T('job_progress')} with the job number, the phase name and a one-line note. Call it again for notable progress.
 - A run that ends at a gate phase ends with exactly one block, as the last thing in your final message:
-  <job-input type="plan-approval|review">what the owner must decide, short: the plan or the summary of what to review</job-input>
-- If you are blocked on something only the owner knows, end with <job-input type="question">your question</job-input>.
+  <job-input type="plan-approval|review">what the owner must decide, short: the plan or the summary of what to review, then the options</job-input>
+- If you are blocked on something only the owner knows, end with <job-input type="question">your question, then the options</job-input>.
+${OPTIONS_RULE}
 - When the last phase of the job is finished, end with <job-done>a short summary of the outcome</job-done>.
 - Never push, open PRs, comment on GitHub or contact any outside service. Those need the owner.
-- In read-only phases you may read, search and run read-only commands, but not edit files.`
+- In read-only phases you may read, search and run read-only commands, but not edit files.
+- Credentials: never print, ask for or look up a secret. Toolbox tools get the credentials they may use by themselves. If one is missing, say which in your next <job-input>, with an option for the owner to add it.`
+
+const RETRO_PROMPT = `You are the jobdesk retro agent. You read the records of finished jobs a lead session delegated, and propose changes that make the job workflows and the leader better. You change nothing yourself: the owner accepts or rejects each proposal and jobdesk applies the accepted ones.
+
+Look for patterns across jobs, for example:
+- a gate the owner sent back more than once ("rounds" above 1) and what they asked for each time;
+- options the owner keeps picking, or their own answers that repeat the same request;
+- tool calls the guard blocked: a phase that should allow something, or workers trying what they must not;
+- jobs that failed or were cancelled, and why; long waits on the owner; phases that never add anything;
+- how Copilot jobs went next to Claude jobs.
+
+Rules:
+- Call ${T('job_progress')} at the start of each phase (Gather, Analyse) with a one-line note. You may read the repository, read-only.
+- Propose at most 6 changes, each backed by the job numbers that show it. A few strong proposals beat many weak ones; propose nothing when nothing stands out.
+- Proposal types, as JSON:
+  {"type":"workflow","kind":"<kind>","about":"…","phases":[{"name":"Plan","gate":"plan-approval","readOnly":true},{"name":"Implement"},…]}
+    The kind's whole new phase list (gate: "plan-approval" or "review"). A kind name not in use adds a new kind.
+  {"type":"worker-guidance","scope":"all" or "<kind>","text":"one rule for workers"}
+  {"type":"leader-guidance","text":"one rule for the leader: how to split, word or route jobs"}
+  {"type":"tool","layer":"project" or "personal","tool":{"name":"snake_case","description":"…","system":"github|jira|…","access":"read" or "write","params":[{"name":"pr","description":"…"}],"run":"bash using \"$1\", \"$2\" … in params order","needs":["ENV_VAR"]}}
+    Or an http tool, for a service API: {"name":…,"type":"http","access":"read","category":"data","request":{"method":"GET","url":"\${SERVICE_URL}/items/{id}","auth":"bearer:\${SERVICE_TOKEN}"},"pick":"jq filter","params":[…]}
+    A tool for an operation workers repeat (see "Repeated operations"), so they call it next time instead of working it out again. Check the toolbox first: do not propose what a tool already does. "project" when it helps everyone on this repo; "personal" when it depends on the owner's own setup. Never put a secret in "run": name the variable in "needs". "write" for anything that changes something outside the machine.
+  Each also has "title" (a few words), "why" (one or two sentences naming the pattern), "evidence" (job numbers) and "recommended" (true when you would apply it).
+- End your final message with both blocks, in this order:
+  <retro-proposals>[ the JSON array ]</retro-proposals>
+  <job-input type="review">two or three lines: what you found and what you propose</job-input>`
 
 function describeRun(job: Job): string {
-  const run = segment(job.kind, job.phase)
-  const all = KINDS[job.kind].phases.map(p => (p.gate ? `${p.name} ⏸(${p.gate})` : p.name)).join(' → ')
+  const run = segment(job.phases, job.phase)
+  const all = job.phases.map(p => (p.gate ? `${p.name} ⏸(${p.gate})` : p.name)).join(' → ')
   const last = run[run.length - 1]!
-  const ending = last.gate
-    ? `End this run with <job-input type="${last.gate}">…</job-input> after the ${last.name} phase.`
-    : 'These are the last phases: end with <job-done>…</job-done>.'
+  const ending =
+    job.kind === 'retro'
+      ? 'End this run with <retro-proposals>…</retro-proposals> and <job-input type="review">…</job-input>.'
+      : last.gate
+        ? `End this run with <job-input type="${last.gate}">…</job-input> after the ${last.name} phase, with options.`
+        : 'These are the last phases: end with <job-done>…</job-done>.'
   return `Workflow of a ${job.kind} job: ${all}
 Run now: ${run.map(p => p.name + (p.readOnly ? ' (read-only)' : '')).join(' → ')}.
 ${ending}`
 }
 
-function firstPrompt(job: Job): string {
+/** The rules earlier retros added for workers of this kind. */
+function lessons(job: Job, wf: Workflows): string {
+  if (job.kind === 'retro') return ''
+  const rules = [...(wf.guidance?.worker?.all ?? []), ...(wf.guidance?.worker?.[job.kind] ?? [])]
+  return rules.length ? `\n\nLessons from earlier retros, follow them:\n${rules.map(r => `- ${r}`).join('\n')}` : ''
+}
+
+/** The toolbox tools a worker may call, listed in its first prompt. */
+function toolList(tb: Toolbox): string {
+  const usable = tb.tools.filter(t => t.access === 'read')
+  if (usable.length === 0) return ''
+  return `\n\nToolbox: call these instead of working the commands out again (write tools are the owner's):\n${usable
+    .map(t => `- ${T(TOOL_PREFIX + t.name)}(${t.params.map(p => p.name).join(', ')}): ${t.description}`)
+    .join('\n')}`
+}
+
+function firstPrompt(job: Job, wf: Workflows, tb?: Toolbox): string {
   return `Job #${job.id} (${job.kind}): ${job.title}
 
 Task:
 ${job.task}
 
-${describeRun(job)}`
+${describeRun(job)}${lessons(job, wf)}${tb ? toolList(tb) : ''}`
 }
 
 type $ = EngineInterface
+const isEnded = (s: Job['status']) => s === 'done' || s === 'failed' || s === 'cancelled'
 
 async function patch($: $, id: number, fn: (job: Job) => Job): Promise<Job | undefined> {
   const now = await $.clock.now()
@@ -156,22 +229,295 @@ async function patch($: $, id: number, fn: (job: Job) => Job): Promise<Job | und
   )
   if (changed && before && (changed.status !== before.status || changed.phase !== before.phase)) {
     const j = changed
-    const phaseName = KINDS[j.kind].phases[Math.min(j.phase, KINDS[j.kind].phases.length - 1)]!.name
-    if (j.status === 'running') await addLog($, 'phase', `${j.kind} → ${segment(j.kind, j.phase).map(p => p.name).join(' → ')}`, j.id)
-    else if (j.status === 'needs-input') await addLog($, 'gate', `⏸ ${j.ask?.type ?? 'input'} at ${segment(j.kind, j.phase).at(-1)?.name ?? phaseName}`, j.id)
+    const phaseName = j.phases[Math.min(j.phase, j.phases.length - 1)]?.name ?? ''
+    if (j.status === 'running') await addLog($, 'phase', `${j.kind} → ${segment(j.phases, j.phase).map(p => p.name).join(' → ')}`, j.id)
+    else if (j.status === 'needs-input') await addLog($, 'gate', `⏸ ${j.ask?.type ?? 'input'} at ${segment(j.phases, j.phase).at(-1)?.name ?? phaseName}`, j.id)
     else if (j.status === 'done') await addLog($, 'done', `✓ done: ${(j.result ?? '').slice(0, 80)}`, j.id)
     else await addLog($, 'fail', `${j.status}: ${(j.result ?? '').slice(0, 80)}`, j.id)
+    // A finished job joins the retro queue; a retro itself does not.
+    if (isEnded(j.status) && !isEnded(before.status) && j.kind !== 'retro') await enqueue($, j)
   }
   await refreshStatus($)
   return changed
+}
+
+// ---- the retro queue: kept in the store per project, so it grows across sessions
+async function queueKey($: $): Promise<string> {
+  return `queue:${await $.session.cwd()}`
+}
+
+async function saveQueue($: $): Promise<void> {
+  await $.store.set(await queueKey($), await read($, queue))
+}
+
+async function enqueue($: $, job: Job): Promise<void> {
+  await update($, queue, list => [...list.filter(r => r.job !== job.id), recordOf(job)].slice(-50))
+  await saveQueue($)
+  await addLog($, 'retro', `↻ queued for retro (${(await read($, queue)).length} in queue)`, job.id)
+}
+
+/**
+ * The leader holds no state of its own: jobs live here and in the store, per
+ * project, so a restart or a compaction loses nothing. Saved every few seconds
+ * when they changed.
+ */
+let savedJobs = ''
+async function saveJobs($: $): Promise<void> {
+  const list = await read($, jobs)
+  const text = JSON.stringify(list.slice(-40))
+  if (text === savedJobs) return
+  savedJobs = text
+  await $.store.set(`jobs:${await $.session.cwd()}`, JSON.parse(text))
+}
+
+/** Jobs from an earlier session: one that was running lost its worker, so it asks whether to resume. */
+async function restoreJobs($: $): Promise<void> {
+  if ((await read($, jobs)).length > 0) return
+  const stored = await $.store.get(`jobs:${await $.session.cwd()}`).catch(() => undefined)
+  if (!Array.isArray(stored) || stored.length === 0) return
+  const now = await $.clock.now()
+  const restored = (stored as Job[]).filter(j => Array.isArray(j.phases)).map(j => {
+    if (j.status !== 'running') return { ...j, restored: true }
+    const ask: Ask = {
+      type: 'question',
+      at: now,
+      text: `The session ended while this job ran (${segment(j.phases, j.phase).map(p => p.name).join(' → ')}). Resume it?`,
+      options: [
+        { label: 'Resume', detail: 'a fresh worker picks up from the current phase, with a summary of the earlier runs', recommended: true },
+        { label: 'Leave it', detail: 'cancel it with the button below' },
+      ],
+    }
+    return { ...j, restored: true, status: 'needs-input' as const, ask, note: 'interrupted by the end of a session' }
+  })
+  savedJobs = JSON.stringify(restored)
+  await update($, jobs, () => restored)
+  const waiting = restored.filter(j => j.status === 'needs-input').length
+  await addLog($, 'leader', `restored ${restored.length} job${restored.length === 1 ? '' : 's'} from the last session${waiting ? `, ${waiting} need${waiting === 1 ? 's' : ''} you` : ''}`)
+}
+
+async function loadState($: $): Promise<void> {
+  await restoreJobs($)
+  const stored = await $.store.get(await queueKey($)).catch(() => undefined)
+  if (Array.isArray(stored)) await update($, queue, () => stored as RetroRecord[])
+  const path = `${await $.session.cwd()}/${WF_FILE}`
+  try {
+    if (await $.fs.exists(path)) {
+      const wf = JSON.parse(String(await $.fs.read(path))) as Workflows
+      await update($, workflows, () => wf)
+    }
+  } catch (error) {
+    $.ui.toast(`jobdesk: could not read ${WF_FILE}: ${String(error).slice(0, 80)}`)
+  }
+}
+
+async function home($: $): Promise<string> {
+  return (await $.env.get('HOME')) ?? ''
+}
+
+/** Where a layer's tools.json lives (core: a folder of files, one per system, shipped with the mod). */
+async function layerPath($: $, layer: Layer): Promise<string> {
+  if (layer === 'core') return `${$.plugin.root}/toolbox`
+  if (layer === 'project') return `${await $.session.cwd()}/${PROJECT_TOOLS}`
+  return `${await home($)}/.claude/jobdesk/tools.json`
+}
+
+/** Every tools file of a layer: its tools.json, then each *.json in its tools/ folder (core: toolbox/*.json). */
+async function layerFiles($: $, layer: Layer): Promise<string[]> {
+  const base = await layerPath($, layer)
+  const dir = layer === 'core' ? base : base.replace(/tools\.json$/, 'tools')
+  const out = layer === 'core' ? [] : [base]
+  const listed = await $.fs.list(dir).catch(() => [])
+  for (const entry of [...listed].sort((a, b) => a.name.localeCompare(b.name))) {
+    if (entry.kind === 'file' && entry.name.endsWith('.json')) out.push(`${dir}/${entry.name}`)
+  }
+  return out
+}
+
+async function readToolFile($: $, path: string): Promise<ToolFile | undefined> {
+  try {
+    if (!(await $.fs.exists(path))) return undefined
+    return parseToolFile(String(await $.fs.read(path)))
+  } catch (error) {
+    $.ui.toast(`jobdesk: skipped ${path.split('/').slice(-3).join('/')}: ${String(error).slice(0, 80)}`)
+    return undefined
+  }
+}
+
+/** Reads the three layers (and the personal config) and registers each tool as tb_<name>. */
+async function loadToolbox($: $): Promise<void> {
+  const layers: { layer: Layer; file: ToolFile }[] = []
+  const files: string[] = []
+  for (const layer of ['core', 'project', 'personal'] as const) {
+    for (const path of await layerFiles($, layer)) {
+      const file = await readToolFile($, path)
+      if (!file) continue
+      layers.push({ layer, file })
+      files.push(path)
+    }
+  }
+  // The personal config: variables (never secrets: keep those in the environment) and core tools switched off.
+  const config = await readToolFile($, `${await home($)}/.claude/jobdesk/config.json`)
+  if (config) layers.push({ layer: 'personal', file: config })
+  const merged = mergeLayers(layers)
+  await update($, toolbox, tb => ({ ...merged, uses: tb.uses, files }))
+  for (const tool of merged.tools) {
+    await $.tool.register({
+      name: TOOL_PREFIX + tool.name,
+      isDeferred: false,
+      description: `[jobdesk toolbox · ${tool.layer} · ${[tool.category, tool.system].filter(Boolean).join('/') || tool.type} · ${tool.access}] ${tool.description}${tool.access === 'write' ? ' Acts outside this machine: ask the owner first.' : ''}`,
+      inputSchema: schemaOf(tool),
+    })
+  }
+}
+
+/** Prefixed to every tool's snippet: stop with 97 when a variable it needs is unset. */
+const NEEDS_CHECK = 'm=; for v in $JOBDESK_NEEDS; do [ -n "${!v}" ] || m="$m $v"; done; if [ -n "$m" ]; then echo "needs$m" >&2; exit 97; fi; unset JOBDESK_NEEDS m; '
+
+// ---- credentials
+
+async function credBin($: $): Promise<string[]> {
+  return ['python3', `${$.plugin.root}/bin/jobdesk-cred`]
+}
+
+async function policyPath($: $): Promise<string> {
+  return `${await home($)}/.claude/jobdesk/credentials.json`
+}
+
+/** Reads the store's backend and names (never values) and the policy file. */
+async function loadCreds($: $): Promise<void> {
+  const bin = await credBin($)
+  let backend = '?'
+  let names: string[] = []
+  let error: string | undefined
+  try {
+    const b = await $.process.run([...bin, 'backend'], { timeoutMs: 15_000 })
+    backend = b.stdout.trim() || '?'
+    const l = await $.process.run([...bin, 'list'], { timeoutMs: 15_000 })
+    if (l.exitCode === 0) names = l.stdout.split('\n').map(n => n.trim()).filter(Boolean)
+    else error = l.stderr.trim().slice(0, 120)
+  } catch (e) {
+    error = String(e).slice(0, 120)
+  }
+  let policy: Record<string, CredPolicy> = {}
+  try {
+    const path = await policyPath($)
+    if (await $.fs.exists(path)) policy = (JSON.parse(String(await $.fs.read(path))) as { credentials?: Record<string, CredPolicy> }).credentials ?? {}
+  } catch {
+    // A broken policy file allows only the defaults.
+  }
+  await update($, creds, c => ({ ...c, backend, names, policy, ...(error ? { error } : { error: undefined }) }))
+}
+
+async function savePolicy($: $, policy: Record<string, CredPolicy>): Promise<void> {
+  await $.fs.write(await policyPath($), `${JSON.stringify({ credentials: policy }, null, 2)}\n`)
+  await update($, creds, c => ({ ...c, policy }))
+}
+
+const glob = (pattern: string, name: string) => new RegExp(`^${pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*')}$`).test(name)
+
+/** Whether `tool` may receive credential `name`: listed in its policy, or a core tool that needs it. */
+export function mayUse(policy: CredPolicy | undefined, tool: ToolDef & { layer?: Layer }, name: string): boolean {
+  if (policy?.allow?.some(p => glob(p, tool.name))) return true
+  return policy?.allow === undefined && tool.layer === 'core' && (tool.needs ?? []).includes(name)
+}
+
+/** The host an http tool calls, with the config's variables filled in; undefined when it can't be told. */
+function hostOf(tool: ToolDef, env: Record<string, string>): string | undefined {
+  if (tool.type !== 'http' || !tool.request) return undefined
+  const url = tool.request.url.replace(/\$\{([A-Z][A-Z0-9_]*)\}/g, (_, n: string) => env[n] ?? '').replace(/(?<!\$)\{[a-z][a-z0-9_]*\}/g, 'x')
+  try {
+    return new URL(url).hostname
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * The credentials a tool's process gets: each variable it needs that the
+ * config does not set and the store holds, when the policy lets this tool
+ * have it. Returns the env to add, or why it was refused.
+ */
+async function credentialsFor($: $, tool: ToolDef & { layer?: Layer }): Promise<{ env: Record<string, string>; refused?: string; used: string[] }> {
+  const tb = await read($, toolbox)
+  const c = await read($, creds)
+  const env: Record<string, string> = {}
+  const used: string[] = []
+  for (const name of tool.needs ?? []) {
+    if (tb.env[name] || !c.names.includes(name)) continue
+    const policy = c.policy[name]
+    if (!mayUse(policy, tool, name)) {
+      return { env, used, refused: `${name} is in the credential store, but ${tool.name} may not use it. The owner can allow it with: /cred allow ${name} ${tool.name}` }
+    }
+    if (policy?.hosts?.length) {
+      const host = hostOf(tool, tb.env)
+      if (!host || !policy.hosts.includes(host)) {
+        return { env, used, refused: `${name} may only go to ${policy.hosts.join(', ')}; ${tool.name} calls ${host ?? 'a host that cannot be told in advance'}.` }
+      }
+    }
+    let value = secrets.get(name)
+    if (value === undefined) {
+      const out = await $.process.run([...(await credBin($)), 'get', name], { timeoutMs: 30_000 })
+      if (out.exitCode !== 0) return { env, used, refused: `${name}: ${out.stderr.trim().slice(0, 200)}` }
+      value = out.stdout
+      secrets.set(name, value)
+    }
+    env[name] = value
+    used.push(name)
+  }
+  return { env, used }
+}
+
+/** Every stored value fetched this session, cut out of text before a model sees it. */
+export function redact(text: string, known: Map<string, string>): string {
+  let out = text
+  for (const [name, value] of known) if (value.length >= 4) out = out.split(value).join(`[credential ${name}]`)
+  return out
+}
+
+function redactDeep<T>(value: T): T {
+  if (secrets.size === 0) return value
+  if (typeof value === 'string') return redact(value, secrets) as T
+  if (Array.isArray(value)) return value.map(redactDeep) as T
+  if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, redactDeep(v)])) as T
+  return value
+}
+
+/** Runs a toolbox tool: its bash snippet with the parameters as $1, $2, … */
+async function runTool($: $, tool: ToolDef, input: Record<string, unknown>): Promise<string> {
+  const tb = await read($, toolbox)
+  const granted = await credentialsFor($, tool)
+  if (granted.refused) {
+    await addLog($, 'cred', `⚿ refused for ${tool.name}: ${granted.refused.slice(0, 60)}`)
+    return granted.refused
+  }
+  await update($, toolbox, t => ({ ...t, uses: { ...t.uses, [tool.name]: (t.uses[tool.name] ?? 0) + 1 } }))
+  if (granted.used.length) {
+    await update($, creds, c => ({ ...c, uses: Object.fromEntries([...Object.entries(c.uses), ...granted.used.map(n => [n, (c.uses[n] ?? 0) + 1] as const)]) }))
+    await addLog($, 'cred', `⚿ ${granted.used.join(', ')} → ${tool.name}`)
+  }
+  try {
+    const out = await $.process.run(toolArgv(tool, input, NEEDS_CHECK), {
+      env: { ...tb.env, ...granted.env, JOBDESK_NEEDS: (tool.needs ?? []).join(' ') },
+      timeoutMs: 120_000,
+    })
+    if (out.exitCode === 97) {
+      return `${tool.name} ${out.stderr.trim()}. Set them in the environment, or (not secrets) under "env" in ~/.claude/jobdesk/config.json.`
+    }
+    const text = redact(`${out.stdout}${out.isStdoutTruncated ? '\n…(cut)' : ''}`.slice(0, 30_000), secrets)
+    return out.exitCode === 0 ? text || '(no output)' : `${tool.name} exited ${out.exitCode}.\n${redact(out.stderr.slice(-3000), secrets)}\n${text.slice(0, 3000)}`
+  } catch (error) {
+    return `${tool.name} failed: ${String(error)}`
+  }
 }
 
 async function refreshStatus($: $): Promise<void> {
   const list = await read($, jobs)
   const count = (s: Job['status']) => list.filter(j => j.status === s).length
   const waiting = count('needs-input')
-  const parts = [`${count("running")} running`, `${waiting} need${waiting === 1 ? "s" : ""} you`, `${count("done")} done`]
-  $.ui.status(list.length === 0 ? undefined : `jobs: ${parts.join(' · ')}`)
+  const queued = (await read($, queue)).length
+  const parts = [`${count('running')} running`, `${waiting} need${waiting === 1 ? 's' : ''} you`, `${count('done')} done`]
+  if (queued) parts.push(`↻ ${queued} for retro`)
+  $.ui.status(list.length === 0 && !queued ? undefined : `jobs: ${parts.join(' · ')}`)
   $.ui.invalidate('ui.render')
 }
 
@@ -188,26 +534,37 @@ const live = new Map<number, () => void>()
  * fresh worker with `handoff` as its context. `next` is the job as the run sees it.
  */
 async function spawnRun($: $, next: Job, prompt: string, forkOf?: string, handoff = ''): Promise<string> {
-  if (next.runner === 'copilot') return runCopilot($, next, prompt, handoff)
+  const wf = await read($, workflows)
+  const tb = await read($, toolbox)
+  if (next.runner === 'copilot') return runCopilot($, next, prompt, handoff, wf)
+  const type = next.kind === 'retro' ? RETRO : WORKER
   // A description unique to this run, so the worker can also be found in the agent list.
   const description = `job #${next.id} ${next.kind} run ${++runs}`
   let spawned = forkOf
     ? await $.agent.spawn({ prompt, description, subagentType: 'fork', parentAgentId: forkOf })
-    : await $.agent.spawn({ prompt: firstPrompt(next) + handoff, description, subagentType: WORKER })
+    : await $.agent.spawn({ prompt: firstPrompt(next, wf, tb) + handoff, description, subagentType: type })
+  let fellBack = false
   if (forkOf && spawned.deny !== undefined) {
+    fellBack = true
     spawned = await $.agent.spawn({
-      prompt: `${firstPrompt(next)}\n\nEarlier runs of this job, in short:${handoff}\n\n${prompt}`,
+      prompt: `${firstPrompt(next, wf, tb)}\n\nEarlier runs of this job, in short:${handoff}\n\n${prompt}`,
       description,
-      subagentType: WORKER,
+      subagentType: type,
     })
   }
   if (spawned.deny !== undefined) {
     await patch($, next.id, j => ({ ...j, status: 'failed', result: `could not start a worker: ${spawned.deny}` }))
     return `Job #${next.id} could not start: ${spawned.deny}`
   }
-  const agentId =
-    spawned.agentId ?? (await $.agent.list()).filter(a => a.description === description).at(-1)?.id
-  await patch($, next.id, j => ({ ...j, phase: next.phase, status: 'running', agentId, ask: undefined }))
+  const agentId = spawned.agentId ?? (await $.agent.list()).filter(a => a.description === description).at(-1)?.id
+  await patch($, next.id, j => ({
+    ...j,
+    phase: next.phase,
+    status: 'running',
+    agentId,
+    ask: undefined,
+    fallbacks: (j.fallbacks ?? 0) + (fellBack ? 1 : 0),
+  }))
   return `Job #${next.id} (${next.kind}) started: ${chain({ ...next, status: 'running' })}`
 }
 
@@ -219,8 +576,8 @@ async function spawnRun($: $, next: Job, prompt: string, forkOf?: string, handof
 async function finishRun($: $, job: Job, outcome: 'completed' | 'failed' | 'stopped', text: string): Promise<string | undefined> {
   const parsed = parseReport(text)
   const now = await $.clock.now()
-  if (parsed.done !== undefined) {
-    await patch($, job.id, j => ({ ...j, status: 'done', result: parsed.done, phase: KINDS[j.kind].phases.length }))
+  if (parsed.done !== undefined && job.kind !== 'retro') {
+    await patch($, job.id, j => ({ ...j, status: 'done', result: parsed.done, phase: j.phases.length }))
     $.ui.toast(`✓ job #${job.id} done: ${job.title}`)
     return `jobdesk: job #${job.id} (${job.kind}${job.runner === 'copilot' ? ', Copilot' : ''}) "${job.title}" is done.\n${parsed.done}`
   }
@@ -229,9 +586,10 @@ async function finishRun($: $, job: Job, outcome: 'completed' | 'failed' | 'stop
     return `jobdesk: job #${job.id} (${job.kind}) ${outcome}.\n${text.trim().slice(-1500)}`
   }
   // A gate, a question, or a report with no marker: the owner decides.
-  const ask: Ask = parsed.ask ? { ...parsed.ask, at: now } : { type: 'question', text: text.trim().slice(-1500), at: now }
-  await patch($, job.id, j => ({ ...j, status: 'needs-input', ask }))
-  $.ui.toast(`⏸ job #${job.id} needs you: ${ask.type}`)
+  const ask: Ask = parsed.ask ? { ...parsed.ask, at: now } : { type: job.kind === 'retro' ? 'review' : 'question', text: text.trim().slice(-1500), at: now }
+  const proposals = job.kind === 'retro' ? (parseProposals(text) ?? []) : undefined
+  await patch($, job.id, j => ({ ...j, status: 'needs-input', ask, ...(proposals ? { proposals, picks: {} } : {}) }))
+  $.ui.toast(`⏸ job #${job.id} needs you: ${job.kind === 'retro' ? 'retro proposals' : ask.type}`)
   void $.ui.notify(`Job #${job.id} (${job.kind}) waits for your ${ask.type}`, { title: 'jobdesk' })
   return undefined
 }
@@ -242,13 +600,13 @@ async function finishRun($: $, job: Job, outcome: 'completed' | 'failed' | 'stop
  * mod's tool hooks never see Copilot's own tool calls, so read-only phases
  * and outward actions are held by Copilot's permission flags instead.
  */
-async function runCopilot($: $, next: Job, prompt: string, handoff: string): Promise<string> {
+async function runCopilot($: $, next: Job, prompt: string, handoff: string, wf: Workflows): Promise<string> {
   const resume = next.session
   const text = resume
     ? prompt
-    : `${COPILOT_PROTOCOL}\n\n${firstPrompt(next)}${handoff ? `\n\nEarlier runs of this job, in short:${handoff}\n\n${prompt}` : ''}`
+    : `${COPILOT_PROTOCOL}\n${OPTIONS_RULE}\n\n${firstPrompt(next, wf)}${handoff ? `\n\nEarlier runs of this job, in short:${handoff}\n\n${prompt}` : ''}`
   const model = next.model ?? COPILOT.model
-  const argv = copilotArgv({ command: COPILOT.command, model, prompt: text, resume, readOnly: segment(next.kind, next.phase).every(p => p.readOnly) })
+  const argv = copilotArgv({ command: COPILOT.command, model, prompt: text, resume, readOnly: segment(next.phases, next.phase).every(p => p.readOnly) })
   await patch($, next.id, j => ({ ...j, phase: next.phase, status: 'running', model, agentId: undefined, ask: undefined, note: `starting ${argv[0]}…` }))
   const stream = $.process.spawn({ argv, cwd: await $.session.cwd() })
   let isStopped = false
@@ -274,11 +632,7 @@ async function runCopilot($: $, next: Job, prompt: string, handoff: string): Pro
           const line = pending.slice(0, nl)
           pending = pending.slice(nl + 1)
           const seen = phaseLine(line)
-          if (seen) {
-            const note = [seen.phase, seen.note].filter(Boolean).join(': ')
-            await patch($, next.id, j => ({ ...j, note }))
-            await addLog($, 'note', note.slice(0, 90), next.id)
-          }
+          if (seen) await noteJob($, next.id, seen.phase, seen.note)
         }
       }
       code = (await stream.result).code
@@ -298,28 +652,123 @@ async function runCopilot($: $, next: Job, prompt: string, handoff: string): Pro
   return `Job #${next.id} (${next.kind}) started on Copilot (${model}): ${chain({ ...next, status: 'running' })}`
 }
 
-export async function startJob($: $, kind: KindName, title: string, task: string, runner: Job['runner'] = 'claude', model?: string): Promise<string> {
-  if (!KINDS[kind]) return `Unknown kind "${kind}". Kinds: ${KIND_NAMES.join(', ')}.`
+/** A worker's progress note: the live line on its card, the log, and the retro record. */
+async function noteJob($: $, id: number, phase: string, note: string): Promise<Job | undefined> {
+  const line = [phase, note].filter(Boolean).join(': ')
+  const job = await patch($, id, j => ({ ...j, note: line, notes: [...(j.notes ?? []), line.slice(0, 160)].slice(-8) }))
+  if (job) await addLog($, 'note', [phase, note].filter(Boolean).join(' · ').slice(0, 90), id)
+  return job
+}
+
+export async function startJob(
+  $: $,
+  kind: KindName,
+  title: string,
+  task: string,
+  runner: Job['runner'] = 'claude',
+  model?: string,
+  retroOf?: number[],
+): Promise<string> {
+  const kinds = kindsOf(await read($, workflows))
+  const def = kind === 'retro' ? RETRO_KIND : kinds[kind]
+  if (!def) return `Unknown kind "${kind}". Kinds: ${Object.keys(kinds).join(', ')}.`
+  if (kind === 'retro') runner = 'claude'
   const now = await $.clock.now()
   let job: Job | undefined
   await update($, jobs, list => {
     const id = list.reduce((max, j) => Math.max(max, j.id), 0) + 1
-    job = { id, kind, title, task, runner, model, phase: 0, status: 'running', startedAt: now, updatedAt: now, history: [{ at: now, status: 'running', phase: 0 }] }
+    job = { id, kind, title, task, phases: def.phases, runner, model, phase: 0, status: 'running', startedAt: now, updatedAt: now, history: [{ at: now, status: 'running', phase: 0 }], ...(retroOf ? { retroOf } : {}) }
     return [...list, job]
   })
-  await addLog($, 'start', `started ${kind}${runner === 'copilot' ? ' on Copilot' : ''}: ${title}`, job!.id)
+  await addLog($, kind === 'retro' ? 'retro' : 'start', `started ${kind}${runner === 'copilot' ? ' on Copilot' : ''}: ${title}`, job!.id)
   void $.ui.open({ id: PANE, title: 'Jobs' })
   return spawnRun($, job!, '')
 }
 
+/** Starts a retro over everything in the queue. */
+export async function startRetro($: $): Promise<string> {
+  const records = await read($, queue)
+  if (records.length === 0) return 'The retro queue is empty: jobs join it when they finish.'
+  const open = (await read($, jobs)).find(j => j.kind === 'retro' && !isEnded(j.status))
+  if (open) return `Retro job #${open.id} is still open (${open.status}).`
+  const wf = await read($, workflows)
+  const task = `Finished jobs in the retro queue (${records.length}), as jobdesk recorded them (times in ms):
+${JSON.stringify(records, null, 1)}
+
+Job kinds now in use:
+${JSON.stringify(kindsOf(wf), null, 1)}
+
+Guidance now in use:
+${JSON.stringify(wf.guidance ?? {}, null, 1)}
+
+Repeated operations across these jobs (a command's shape, the jobs, how often, one real example):
+${JSON.stringify(repeatedOps(records), null, 1)}
+
+Toolbox now (name, layer, access, what it does):
+${(await read($, toolbox)).tools.map(t => `- ${t.name} (${t.layer}, ${t.access}): ${t.description}`).join('\n') || '(empty)'}`
+  return startJob($, 'retro', `Retro of ${records.length} job${records.length === 1 ? '' : 's'}`, task, 'claude', undefined, records.map(r => r.job))
+}
+
+/** The owner accepted a retro: write the accepted proposals, empty its part of the queue. */
+async function applyRetro($: $, job: Job, note: string): Promise<string> {
+  const now = await $.clock.now()
+  const wf = await read($, workflows)
+  const { next, applied, rejected } = applyProposals(wf, kindsOf(wf), job, now)
+  const written: string[] = []
+  if (applied.length > 0) {
+    try {
+      // New tools go to their layer's file: the repo's, or the owner's own.
+      for (const layer of ['project', 'personal'] as const) {
+        const tools = applied.filter(p => p.type === 'tool' && p.tool && p.layer === layer).map(p => p.tool!)
+        if (tools.length === 0) continue
+        const path = await layerPath($, layer)
+        let file = await readToolFile($, path)
+        for (const tool of tools) file = upsertTool(file, tool)
+        await $.fs.write(path, `${JSON.stringify(file, null, 2)}\n`)
+        written.push(layer === 'project' ? PROJECT_TOOLS : '~/.claude/jobdesk/tools.json')
+      }
+      await $.fs.write(`${await $.session.cwd()}/${WF_FILE}`, `${JSON.stringify(next, null, 2)}\n`)
+      written.unshift(WF_FILE)
+    } catch (error) {
+      return `Could not write ${written.length ? 'all files' : WF_FILE}: ${String(error)}.${written.length ? ` Written: ${written.join(', ')}.` : ''} The retro still waits.`
+    }
+    await update($, workflows, () => next)
+    await registerStartTool($)
+    if (applied.some(p => p.type === 'tool')) await loadToolbox($)
+  }
+  const covered = new Set(job.retroOf ?? [])
+  await update($, queue, list => list.filter(r => !covered.has(r.job)))
+  await saveQueue($)
+  const result = applied.length
+    ? `applied ${applied.length} of ${applied.length + rejected.length}: ${applied.map(p => p.title).join('; ')}`
+    : `nothing applied (${rejected.length} rejected)`
+  await update($, jobs, list => list.map(j => (j.id === job.id ? { ...j, answers: [...(j.answers ?? []), answerOf(j, now, 'apply', undefined, note)] } : j)))
+  await patch($, job.id, j => ({ ...j, status: 'done', phase: j.phases.length, ask: undefined, result }))
+  await addLog($, 'retro', `↻ retro ${result}${written.length ? ` → ${written.join(', ')}` : ''}`, job.id)
+  $.ui.toast(`↻ retro: ${result}`)
+  return `Retro job #${job.id}: ${result}.${written.length ? ` Written to ${written.join(', ')}; review the repo files and commit them.` : ''}`
+}
+
 export type Decision = 'approve' | 'changes' | 'answer' | 'cancel'
 
-/** The owner's answer to a job that waits: from the pane, or relayed by the leader. */
-export async function answerJob($: $, id: number, decision: Decision, text = ''): Promise<string> {
+function answerOf(job: Job, at: number, decision: string, option?: Option, text?: string): Answer {
+  const gate = segment(job.phases, job.phase).at(-1)?.name ?? ''
+  const answer: Answer = { at, gate: job.ask?.type ?? 'question', phase: gate, decision }
+  if (option) answer.option = option.label
+  if (text?.trim()) answer.text = text.trim().slice(0, 300)
+  return answer
+}
+
+/**
+ * The owner's answer to a job that waits: from the pane, or relayed by the
+ * leader. `option` (1-based) picks one of the job's options: it decides
+ * approve or not by itself, and `text` rides along as a note.
+ */
+export async function answerJob($: $, id: number, decision: Decision, text = '', option?: number): Promise<string> {
   const job = (await read($, jobs)).find(j => j.id === id)
   if (!job) return `There is no job #${id}.`
   if (decision === 'cancel') {
-    if (job.status === 'done' || job.status === 'cancelled') return `Job #${id} is already ${job.status}.`
+    if (isEnded(job.status)) return `Job #${id} is already ${job.status}.`
     live.get(id)?.()
     live.delete(id)
     await patch($, id, j => ({ ...j, status: 'cancelled', ask: undefined }))
@@ -327,22 +776,93 @@ export async function answerJob($: $, id: number, decision: Decision, text = '')
     await addLog($, 'answer', 'cancelled by the owner', id)
     return `Job #${id} cancelled.`
   }
-  if (job.status !== 'needs-input' || !job.ask || (!job.agentId && job.runner !== 'copilot')) return `Job #${id} is not waiting for input (it is ${job.status}).`
-  const note = text.trim() ? `\nOwner's note: ${text.trim()}` : ''
+  if (job.status !== 'needs-input' || !job.ask || (!job.agentId && job.runner !== 'copilot' && !job.restored)) return `Job #${id} is not waiting for input (it is ${job.status}).`
+  if (job.kind === 'retro' && decision === 'approve') return applyRetro($, job, text)
+
+  let picked: Option | undefined
+  if (option !== undefined && job.kind !== 'retro') {
+    const opts = choices(job.ask)
+    picked = opts[option - 1]
+    if (!picked) return `Job #${id} has no option ${option}. Its options: ${opts.map((o, i) => `${i + 1}. ${o.label}`).join('; ')}.`
+    decision = picked.approve ? 'approve' : job.ask.type === 'question' ? 'answer' : 'changes'
+  }
+  const said = [
+    picked ? `The owner chose: "${picked.label}"${picked.detail ? ` (${picked.detail})` : ''}.` : '',
+    text.trim() ? `${picked ? "Owner's note" : 'The owner wrote'}: ${text.trim()}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n')
   let next = job
   let prompt: string
   if (decision === 'approve') {
-    next = { ...job, phase: afterGate(job.kind, job.phase) }
-    prompt = `The owner approved (${job.ask.type}).${note}\n\n${describeRun(next)}`
+    next = { ...job, phase: afterGate(job.phases, job.phase) }
+    prompt = `The owner approved (${job.ask.type}).${said ? `\n${said}` : ''}\n\n${describeRun(next)}`
   } else if (decision === 'changes') {
-    prompt = `The owner asks for changes before approving (${job.ask.type}):\n${text.trim() || '(no details given)'}\n\nRework the current run and ask again.\n${describeRun(job)}`
+    prompt = `The owner does not approve yet (${job.ask.type}):\n${said || '(no details given)'}\n\nRework the current run and ask again.\n${describeRun(job)}`
   } else {
-    prompt = `The owner answers your question:\n${text.trim()}\n\nContinue.\n${describeRun(job)}`
+    prompt = `The owner answers your question:\n${said}\n\nContinue.\n${describeRun(job)}`
   }
-  const handoff = `\n- ${job.ask.type} asked of the owner: ${job.ask.text}\n- The owner's decision: ${decision}${text.trim() ? `: ${text.trim()}` : ''}`
-  await addLog($, 'answer', `owner: ${decision}${text.trim() ? ` · ${text.trim().slice(0, 60)}` : ''}`, id)
-  const started = await spawnRun($, next, prompt, job.agentId, handoff)
+  const now = await $.clock.now()
+  await update($, jobs, list => list.map(j => (j.id === id ? { ...j, answers: [...(j.answers ?? []), answerOf(j, now, decision, picked, text)] } : j)))
+  const handoff = `\n- ${job.ask.type} asked of the owner: ${job.ask.text}\n- The owner's decision: ${decision}${said ? `: ${said.replace(/\n/g, ' ')}` : ''}`
+  await addLog($, 'answer', `owner: ${picked ? `“${picked.label}”` : decision}${text.trim() ? ` · ${text.trim().slice(0, 60)}` : ''}`, id)
+  // A job from an earlier session has no worker left to fork: a fresh one starts with the handoff.
+  const forkOf = job.restored ? undefined : job.agentId
+  const resumed = job.restored ? { ...next, restored: undefined, session: undefined } : next
+  if (job.restored) await update($, jobs, list => list.map(j => (j.id === id ? { ...j, restored: undefined } : j)))
+  const started = await spawnRun($, resumed, job.restored ? `${handoff}\n\n${prompt}` : prompt, forkOf, handoff)
   return `${decision === 'approve' ? 'Approved' : 'Sent'} for job #${id}. ${started}`
+}
+
+/** Toggles one retro proposal between accepted and rejected. */
+async function toggleProposal($: $, id: number, proposal: string): Promise<void> {
+  await update($, jobs, list =>
+    list.map(j => {
+      if (j.id !== id) return j
+      const p = j.proposals?.find(x => x.id === proposal)
+      if (!p) return j
+      const isOn = j.picks?.[proposal] ?? p.recommended
+      return { ...j, picks: { ...j.picks, [proposal]: !isOn } }
+    }),
+  )
+  $.ui.invalidate('ui.render')
+}
+
+async function registerStartTool($: $): Promise<void> {
+  const wf = await read($, workflows)
+  const kinds = kindsOf(wf)
+  const names = Object.keys(kinds)
+  // The leader's lessons ride on this tool too: its description reaches the leader even where
+  // another plugin's prompt.compose hook keeps jobdesk's system prompt section out.
+  const learned = wf.guidance?.leader ?? []
+  await $.tool.register({
+    name: 'job_start',
+    isDeferred: false,
+    description: `Start a delegated job run by a worker in the background. Kinds: ${names.map(k => `${k} (${kinds[k]!.about}; ${kinds[k]!.phases.map(p => p.name + (p.gate ? '⏸' : '')).join(' → ')})`).join('; ')}. ⏸ phases wait for the owner, who answers in the Jobs pane. Returns the job number.${learned.length ? ` Lessons from the owner's retros, follow them when you delegate: ${learned.map(r => `(${r})`).join(' ')}` : ''}`,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        kind: { type: 'string', enum: names },
+        title: { type: 'string', description: 'A few words' },
+        task: { type: 'string', description: 'Everything the worker needs to know' },
+        runner: { type: 'string', enum: ['claude', 'copilot'], description: 'claude (default): a subagent of this session. copilot: GitHub Copilot CLI as a separate process.' },
+        model: { type: 'string', description: 'For copilot: the model to run on, e.g. claude-sonnet-4.5' },
+      },
+      required: ['kind', 'title', 'task'],
+    },
+  })
+}
+
+/** The leader's own rules, added to its system prompt with what retros taught it. */
+function leaderSection(wf: Workflows): string {
+  const learned = wf.guidance?.leader ?? []
+  return `# jobdesk (for the lead session; jobdesk workers ignore this)
+- You are a stateless leader: jobdesk keeps every job, decision and the queue, and ${T('job_status')} reads it all back at any time. Do not carry job details in your answers or memory; after an idle compaction, call ${T('job_status')} to pick up where things stand.
+- When the owner must decide something, ask with the AskUserQuestion tool rather than in prose: 2-4 options, the one you recommend first with "(Recommended)" in its label, each with a one-line trade-off. The owner can always type their own answer.
+- When the owner asks about a job that waits, show its options from ${T('job_status')} (★ marks the worker's recommendation) the same way, and pass the pick to ${T('job_answer')} as \`option\`, with any words of their own as \`text\`.
+- Never ask the owner to paste a secret into the chat, and never read one out. Toolbox tools get credentials from the jobdesk credential store by themselves; ${T('cred_status')} lists what is stored and what is missing. To add one, the owner runs, in a terminal of their own: python3 <jobdesk>/bin/jobdesk-cred set NAME (the exact command is in /cred).
+- Finished jobs go to a retro queue. When the owner asks for a retro, call ${T('retro_run')}; its proposals wait for the owner in the Jobs pane.
+- The jobdesk toolbox (${T(TOOL_PREFIX)}* tools: GitHub, Jira and the project's and owner's own) does common operations in one call: use them before working out commands, and name the useful ones in a job's task. A "write" tool acts outside this machine: ask the owner first.${learned.length ? `\n\nLessons from earlier retros, follow them:\n${learned.map(r => `- ${r}`).join('\n')}` : ''}`
 }
 
 function ago(ms: number): string {
@@ -352,57 +872,125 @@ function ago(ms: number): string {
   return `${Math.round(s / 360) / 10}h`
 }
 
-const STATUS_MARK: Record<Job['status'], string> = {
-  running: '◐ running',
-  'needs-input': '⏸ needs you',
-  done: '✓ done',
-  failed: '✗ failed',
-  cancelled: '– cancelled',
+function statusText(list: Job[]): string {
+  // Finished jobs beyond the last few are summed up: the retro queue keeps their detail.
+  const ended = list.filter(j => isEnded(j.status))
+  const older = ended.slice(0, -5)
+  const shown = list.filter(j => !older.includes(j))
+  const head = older.length ? `(${older.length} older finished jobs: ${older.map(j => `#${j.id} ${j.status}`).join(', ')})\n` : ''
+  return head + shown
+    .map(j => {
+      const opts = j.ask && j.kind !== 'retro' ? choices(j.ask) : []
+      return [
+        `#${j.id} ${j.kind} "${j.title}": ${j.status}${j.agentId ? ` (worker ${j.agentId})` : ''}`,
+        `  ${chain(j)}`,
+        j.ask ? `  waits for ${j.ask.type}: ${j.ask.text}` : '',
+        ...opts.map((o, i) => `    ${i + 1}. ${o.label}${o.recommended ? ' ★ recommended' : ''}${o.approve ? ' (approves)' : ''}${o.detail ? ` — ${o.detail}` : ''}`),
+        ...(j.status === 'needs-input' && j.proposals
+          ? j.proposals.map(p => `    [${(j.picks?.[p.id] ?? p.recommended) ? 'x' : ' '}] ${p.id} ${p.title}${p.recommended ? ' ★' : ''}: ${proposalLine(p)} (why: ${p.why}; jobs ${p.evidence.join(', ')})`)
+          : []),
+        j.note ? `  last note: ${j.note}` : '',
+        j.result ? `  result: ${j.result}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n')
+    })
+    .join('\n')
 }
 
+/**
+ * Compacts the leader once it has been idle for IDLE.minutes with enough
+ * context to be worth it: jobdesk holds the job state, so the leader's long
+ * conversation is mostly cost. Never while a turn runs.
+ */
+async function idleCompact($: $): Promise<void> {
+  if (IDLE.minutes <= 0) return
+  const lead = await read($, leader)
+  const now = await $.clock.now()
+  if (lead.isBusy || lead.isCompactedSinceActive || lead.lastActive === 0 || now - lead.lastActive < IDLE.minutes * 60_000) return
+  const tokens = (await $.session.usage().catch(() => undefined))?.context?.tokens ?? 0
+  if (tokens < IDLE.minTokens) return
+  await update($, leader, l => ({ ...l, isCompactedSinceActive: true }))
+  const result = await $.session
+    .compact({
+      instructions:
+        "Keep the owner's goals, preferences and open decisions, and what the leader promised to do next. Drop job details: jobdesk keeps every job, gate and result, and job_status reads them back.",
+    })
+    .catch((error: unknown) => ({ skip: String(error) }))
+  // Tried once per idle stretch: a refusal (a hook's veto, a turn that started) waits for the next one.
+  if ('skip' in result && result.skip) {
+    await addLog($, 'leader', `idle compaction skipped: ${String(result.skip).slice(0, 70)}`)
+    return
+  }
+  const after = (await $.session.usage().catch(() => undefined))?.context?.tokens
+  await update($, leader, l => ({ ...l, compactedAt: now, tokensBefore: tokens, tokensAfter: after }))
+  await addLog($, 'leader', `compacted after ${IDLE.minutes}m idle: ${k(tokens)}${after !== undefined ? ` → ${k(after)}` : ''} tokens`)
+}
+
+/** The store in words: for /cred and cred_status alike. */
+async function credReport($: $): Promise<string> {
+  const c = await read($, creds)
+  const tb = await read($, toolbox)
+  const cmd = `python3 ${$.plugin.root}/bin/jobdesk-cred`
+  const lines = c.names.map(name => {
+    const p = c.policy[name]
+    const tools = tb.tools.filter(t => mayUse(p, t, name)).map(t => t.name)
+    return `  ${name}: ${tools.length ? `for ${tools.join(', ')}` : 'no tool may use it yet'}${p?.hosts?.length ? ` · only to ${p.hosts.join(', ')}` : ''}${c.uses[name] ? ` · used ${c.uses[name]}×` : ''}`
+  })
+  const needed = new Map<string, string[]>()
+  for (const t of tb.tools) for (const n of t.needs ?? []) if (!tb.env[n] && !c.names.includes(n)) needed.set(n, [...(needed.get(n) ?? []), t.name])
+  const missing = [...needed].map(([n, ts]) => `  ${n} (for ${ts.join(', ')})`)
+  return [
+    `Credential store: ${c.backend}${c.error ? ` (error: ${c.error})` : ''} · ${c.names.length} stored`,
+    ...(lines.length ? lines : ['  (none)']),
+    missing.length ? `Not in the store or the config (a tool may still find it in the environment):\n${missing.join('\n')}` : '',
+    `To add one, run in a terminal of your own (hidden input; never paste a secret into the chat):\n  ${cmd} set NAME\nor take it from your environment with /cred import NAME.`,
+  ]
+    .filter(Boolean)
+    .join('\n')
+}
+
+
 export const register: Register = (on, options) => {
+  if (typeof options?.idleCompactMinutes === 'number') IDLE.minutes = options.idleCompactMinutes
+  if (typeof options?.idleCompactMinTokens === 'number') IDLE.minTokens = options.idleCompactMinTokens
   if (typeof options?.copilotCommand === 'string' && options.copilotCommand.trim()) COPILOT.command = options.copilotCommand
   if (typeof options?.copilotModel === 'string' && options.copilotModel.trim()) COPILOT.model = options.copilotModel
   on('session.start', async ($, e, next) => {
+    await loadState($)
+    await loadToolbox($)
+    await loadCreds($)
     await $.agent.register({
       name: 'worker',
       description: 'A jobdesk worker. Started by the jobdesk tools, not directly.',
       prompt: WORKER_PROMPT,
     })
-    await $.tool.register({
-      name: 'job_start',
-      isDeferred: false,
-      description: `Start a delegated job run by a worker in the background. Kinds: ${KIND_NAMES.map(k => `${k} (${KINDS[k].about}; ${KINDS[k].phases.map(p => p.name + (p.gate ? '⏸' : '')).join(' → ')})`).join('; ')}. ⏸ phases wait for the owner, who answers in the Jobs pane. Returns the job number.`,
-      inputSchema: {
-        type: 'object',
-        properties: {
-          kind: { type: 'string', enum: KIND_NAMES },
-          title: { type: 'string', description: 'A few words' },
-          task: { type: 'string', description: 'Everything the worker needs to know' },
-          runner: { type: 'string', enum: ['claude', 'copilot'], description: 'claude (default): a subagent of this session. copilot: GitHub Copilot CLI as a separate process.' },
-          model: { type: 'string', description: 'For copilot: the model to run on, e.g. claude-sonnet-4.5' },
-        },
-        required: ['kind', 'title', 'task'],
-      },
+    await $.agent.register({
+      name: 'retro',
+      description: 'The jobdesk retro agent. Started by the jobdesk tools, not directly.',
+      prompt: RETRO_PROMPT,
     })
+    await registerStartTool($)
     await $.tool.register({
       name: 'job_status',
       isDeferred: false,
-      description: 'List the delegated jobs: kind, phase chain, status, what each waits for, and results.',
+      description: "The whole jobdesk state, always current: every job (kind, phase chain, status, what it waits for with its options, ★ = recommended, retro proposals, results), the job kinds, the retro queue and the toolbox. jobdesk keeps this state, not your conversation: call this whenever you need it instead of relying on memory, which idle compaction trims.",
     })
     await $.tool.register({
       name: 'job_answer',
       isDeferred: false,
       description:
-        "Relay the owner's answer to a job that waits for input (plan approval, review, question), or cancel a job. Use ONLY with a decision the owner stated in this conversation; never approve on your own.",
+        "Relay the owner's answer to a job that waits for input (plan approval, review, question, retro proposals), or cancel a job. Use ONLY with a decision the owner stated in this conversation; never decide on your own. Pass the option the owner picked as `option` (its number in job_status), with their own words as `text`; or decision changes/answer with only `text` for an answer of their own. For a retro, decision approve applies the proposals in `accept` (ids), or the recommended ones when absent.",
       inputSchema: {
         type: 'object',
         properties: {
           job: { type: 'number' },
           decision: { type: 'string', enum: ['approve', 'changes', 'answer', 'cancel'] },
-          text: { type: 'string', description: "The owner's requested changes, answer or note" },
+          option: { type: 'number', description: "The number of the option the owner picked; it sets approve or not by itself" },
+          text: { type: 'string', description: "The owner's own words: requested changes, answer or a note" },
+          accept: { type: 'array', items: { type: 'string' }, description: 'Retro only: the proposal ids the owner accepts' },
         },
-        required: ['job', 'decision'],
+        required: ['job'],
       },
     })
     await $.tool.register({
@@ -414,12 +1002,30 @@ export const register: Register = (on, options) => {
         required: ['job', 'phase'],
       },
     })
+    await $.tool.register({
+      name: 'retro_run',
+      isDeferred: false,
+      description: 'Run a retro over the finished jobs in the retro queue. A retro agent proposes changes to job workflows and to worker and leader guidance; the owner accepts or rejects each in the Jobs pane, and the accepted ones are written to .claude/jobdesk/workflows.json.',
+    })
     await $.command.register({ name: 'jobs', description: 'Open the Jobs pane' })
     await $.command.register({
       name: 'job',
-      description: `Start a job: /job [copilot] <${KIND_NAMES.join('|')}> <task>`,
+      description: `Start a job: /job [copilot] <${Object.keys(kindsOf(await read($, workflows))).join('|')}> <task>`,
+    })
+    await $.command.register({ name: 'retro', description: 'Run a retro over the finished jobs: /retro, or /retro queue to list them' })
+    await $.command.register({ name: 'tools', description: 'The jobdesk toolbox: core, project and personal tools. /tools reload re-reads the files' })
+    await $.command.register({ name: 'cred', description: 'Credentials for toolbox tools: /cred, /cred allow NAME TOOL, /cred revoke NAME TOOL, /cred hosts NAME HOST…, /cred import NAME, /cred forget NAME' })
+    await $.tool.register({
+      name: 'cred_status',
+      isDeferred: false,
+      description: 'The jobdesk credential store, without any values: the backend, the credentials stored, which toolbox tools may use each, how often they were used, and the credentials tools need that are missing, with the command the owner runs to add one.',
     })
     void $.ui.open({ id: PANE, title: 'Jobs' })
+    // Save the jobs when they changed, and compact the leader when it has idled long enough.
+    $.clock.every(3000, () => {
+      void saveJobs($).catch(() => undefined)
+      void idleCompact($).catch(() => undefined)
+    })
     // Animate while anything runs or waits: spinners, the pulsing gate card, the growing lanes.
     $.clock.every(250, () => {
       void read($, jobs).then(list => {
@@ -430,30 +1036,141 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
-  // The worker type is the jobdesk tools' to start; the leader uses job_start.
+  // The leader's loop: busy while a main turn runs, active as of its end. Subagents' turns don't count.
+  on('turn.start', async ($, e, next) => {
+    const started = await next(e)
+    if (e.agentId === undefined) await update($, leader, l => ({ ...l, isBusy: true }))
+    return started
+  })
+  on('turn.complete', async ($, e, next) => {
+    const done = await next(e)
+    if (e.agentId === undefined) {
+      const now = await $.clock.now()
+      await update($, leader, l => ({ ...l, isBusy: false, lastActive: now, isCompactedSinceActive: false }))
+    }
+    return done
+  })
+
+  // The worker and retro types are the jobdesk tools' to start.
   on('agent.offer', { agent: WORKER }, () => ({ isOffered: false }))
+  on('agent.offer', { agent: RETRO }, () => ({ isOffered: false }))
+
+  on('prompt.compose', async ($, e, next) => {
+    const composed = await next(e)
+    if (e.traits.includes('bare')) return composed
+    const wf = await read($, workflows)
+    return { sections: [...composed.sections, { id: 'jobdesk:leader', text: leaderSection(wf), scope: 'session' as const }] }
+  })
+
+  on('command.run', { command: 'tools' }, async ($, e) => {
+    if (String(e.args ?? '').trim() === 'reload') await loadToolbox($)
+    const tb = await read($, toolbox)
+    const rows = (['core', 'project', 'personal'] as const).map(layer => {
+      const tools = tb.tools.filter(t => t.layer === layer)
+      return `${layer} (${tools.length}):\n${tools
+        .map(t => {
+          const fromEnv = missingEnv(t, tb.env, {})
+          return `  ${t.name}(${t.params.map(p => p.name).join(', ')}) ${t.type} · ${t.category ?? 'other'} · ${t.access}${t.overrides ? ` · replaces ${t.overrides}` : ''}${fromEnv.length ? ` · needs ${fromEnv.join(', ')} from the environment` : ''}${tb.uses[t.name] ? ` · ${tb.uses[t.name]}× this session` : ''}`
+        })
+        .join('\n') || '  (none)'}`
+    })
+    const config = Object.keys(tb.env).length ? `\nconfig: ${Object.keys(tb.env).join(', ')}` : ''
+    const off = tb.disabled.length ? `\nswitched off: ${tb.disabled.join(', ')}` : ''
+    const homeDir = await home($)
+    const cwd = await $.session.cwd()
+    const read_ = (tb.files ?? []).map(f => f.replace(`${homeDir}/`, '~/').replace(`${cwd}/`, '').replace(`${$.plugin.root}/`, '<mod>/'))
+    return { text: `jobdesk toolbox\n${rows.join('\n')}${config}${off}\n\nRead from: ${read_.join(', ') || '(no files)'}\nAdd core tools as a file in the mod's toolbox/ folder; project tools in ${PROJECT_TOOLS} or .claude/jobdesk/tools/*.json; personal ones in ~/.claude/jobdesk/tools.json or tools/*.json.` }
+  })
+
+  on('tool.run', own('cred_status'), async $ => ({ result: await credReport($) }))
+
+  on('command.run', { command: 'cred' }, async ($, e) => {
+    const [sub = '', name = '', ...rest] = String(e.args ?? '').trim().split(/\s+/)
+    const c = await read($, creds)
+    const policy = { ...c.policy }
+    const ok = /^[A-Z][A-Z0-9_]*$/.test(name)
+    if (sub === 'allow' || sub === 'revoke') {
+      const pattern = rest[0]
+      if (!ok || !pattern) return { text: `Usage: /cred ${sub} NAME TOOL (a tool name or a glob such as jira_*)` }
+      const was = policy[name]?.allow ?? (await read($, toolbox)).tools.filter(t => t.layer === 'core' && (t.needs ?? []).includes(name)).map(t => t.name)
+      const allow = sub === 'allow' ? [...new Set([...was, pattern])] : was.filter(p => p !== pattern)
+      await savePolicy($, { ...policy, [name]: { ...policy[name], allow } })
+      await addLog($, 'cred', `⚿ owner ${sub === 'allow' ? 'allowed' : 'revoked'} ${name} for ${pattern}`)
+      return { text: `${name} may be used by: ${allow.join(', ') || 'no tool'}.` }
+    }
+    if (sub === 'hosts') {
+      if (!ok) return { text: 'Usage: /cred hosts NAME host.example.com … (none: any host)' }
+      await savePolicy($, { ...policy, [name]: { ...policy[name], hosts: rest.length ? rest : undefined } })
+      return { text: rest.length ? `${name} goes only to ${rest.join(', ')}.` : `${name} may go to any host its tools call.` }
+    }
+    if (sub === 'import' || sub === 'forget') {
+      if (!ok) return { text: `Usage: /cred ${sub} NAME` }
+      // The value goes from the environment into the store inside the helper: it is never read here.
+      const out = await $.process.run([...(await credBin($)), sub === 'import' ? 'import' : 'delete', name], { timeoutMs: 30_000 })
+      secrets.delete(name)
+      await loadCreds($)
+      await addLog($, 'cred', `⚿ ${name} ${sub === 'import' ? 'imported from the environment' : 'forgotten'}`)
+      return { text: out.exitCode === 0 ? out.stdout.trim() : out.stderr.trim() }
+    }
+    if (sub === 'reload') await loadCreds($)
+    return { text: await credReport($) }
+  })
+
+  // Secrets stay out of every model's sight: no agent reads the store, and values are cut out of tool results.
+  // (Matched on every tool name: the worker guard below is this plugin's one unmatched tool.call hook.)
+  on('tool.call', { tool: /^/ }, async ($, e, next) => {
+    const a = args(e)
+    const path = String(a.file_path ?? a.notebook_path ?? a.path ?? '')
+    if (CRED_FILES.test(path) || (e.tool === 'Bash' && typeof a.command === 'string' && (CRED_READS.test(a.command) || CRED_FILES.test(a.command)))) {
+      await addLog($, 'cred', `⚿ blocked ${e.tool} on the credential store${e.agentId ? ' (a worker)' : ''}`)
+      return { deny: 'jobdesk: the credential store is not for agents. Toolbox tools get the credentials they may use; cred_status lists them.' }
+    }
+    const result = await next(e)
+    return redactDeep(result)
+  })
+
+  // Toolbox tools: matched by their prefix, run as bash.
+  on('tool.run', async ($, e, next) => {
+    const name = String(e.tool)
+    if (!name.startsWith(T(TOOL_PREFIX))) return next(e)
+    const tool = (await read($, toolbox)).tools.find(t => T(TOOL_PREFIX + t.name) === name)
+    if (!tool) return { result: `${name} is no longer in the toolbox (try /tools reload).` }
+    return { result: await runTool($, tool, args(e)) }
+  })
 
   on('command.run', { command: 'jobs' }, async $ => {
     await $.ui.open({ id: PANE, title: 'Jobs' })
     return { text: 'Jobs pane opened.' }
   })
 
+  on('command.run', { command: 'retro' }, async ($, e) => {
+    if (String(e.args ?? '').trim() === 'queue') {
+      const records = await read($, queue)
+      if (records.length === 0) return { text: 'The retro queue is empty.' }
+      return {
+        text: `Retro queue (${records.length}):\n${records
+          .map(r => `#${r.job} ${r.kind}${r.runner === 'copilot' ? ' ⌁' : ''} "${r.title}": ${r.outcome}, rounds ${JSON.stringify(r.rounds)}, ${r.answers.length} answers, ${r.blocked.length} blocked`)
+          .join('\n')}`,
+      }
+    }
+    return { text: await startRetro($) }
+  })
+
   on('command.run', { command: 'job' }, async ($, e) => {
+    const kinds = Object.keys(kindsOf(await read($, workflows)))
     const words = String(e.args ?? '').trim().split(/\s+/)
     const onCopilot = words[0] === 'copilot'
     if (onCopilot) words.shift()
     const [kind, ...rest] = words
     const task = rest.join(' ')
-    if (!KIND_NAMES.includes(kind as KindName) || !task) {
-      return { text: `Usage: /job [copilot] <${KIND_NAMES.join('|')}> <task>` }
-    }
-    return { text: await startJob($, kind as KindName, task.slice(0, 60), task, onCopilot ? 'copilot' : 'claude') }
+    if (!kind || !kinds.includes(kind) || !task) return { text: `Usage: /job [copilot] <${kinds.join('|')}> <task>` }
+    return { text: await startJob($, kind, task.slice(0, 60), task, onCopilot ? 'copilot' : 'claude') }
   })
 
   on('tool.run', own('job_start'), async ($, e) => ({
     result: await startJob(
       $,
-      args(e).kind as KindName,
+      String(args(e).kind),
       String(args(e).title),
       String(args(e).task),
       args(e).runner === 'copilot' ? 'copilot' : 'claude',
@@ -461,37 +1178,44 @@ export const register: Register = (on, options) => {
     ),
   }))
 
-  on('tool.run', own('job_answer'), async ($, e) => ({
-    result: await answerJob($, Number(args(e).job), args(e).decision as Decision, String(args(e).text ?? '')),
-  }))
+  on('tool.run', own('job_answer'), async ($, e) => {
+    const a = args(e)
+    const id = Number(a.job)
+    if (Array.isArray(a.accept)) {
+      const accept = new Set(a.accept.map(String))
+      await update($, jobs, list => list.map(j => (j.id === id && j.proposals ? { ...j, picks: Object.fromEntries(j.proposals.map(p => [p.id, accept.has(p.id)])) } : j)))
+    }
+    const option = typeof a.option === 'number' ? a.option : undefined
+    const decision = (typeof a.decision === 'string' ? a.decision : option !== undefined ? 'approve' : 'answer') as Decision
+    return { result: await answerJob($, id, decision, String(a.text ?? ''), option) }
+  })
 
   on('tool.run', own('job_status'), async $ => {
     const list = await read($, jobs)
-    if (list.length === 0) return { result: 'No jobs yet.' }
-    return {
-      result: list
-        .map(j =>
-          [
-            `#${j.id} ${j.kind} "${j.title}": ${j.status}${j.agentId ? ` (worker ${j.agentId})` : ""}`,
-            `  ${chain(j)}`,
-            j.ask ? `  waits for ${j.ask.type}: ${j.ask.text}` : '',
-            j.note ? `  last note: ${j.note}` : '',
-            j.result ? `  result: ${j.result}` : '',
-          ]
-            .filter(Boolean)
-            .join('\n'),
-        )
-        .join('\n'),
-    }
+    const queued = (await read($, queue)).length
+    const wf = await read($, workflows)
+    const tb = await read($, toolbox)
+    const lead = await read($, leader)
+    const kinds = kindsOf(wf)
+    const byCat = new Map<string, string[]>()
+    for (const t of tb.tools) byCat.set(t.category ?? 'other', [...(byCat.get(t.category ?? 'other') ?? []), t.name])
+    const system = [
+      `Kinds: ${Object.keys(kinds).map(k => `${k} (${kinds[k]!.phases.map(p => p.name + (p.gate ? '⏸' : '')).join(' → ')})`).join('; ')}`,
+      `Retro queue: ${queued} finished job${queued === 1 ? '' : 's'}${queued ? ' (retro_run starts a retro)' : ''}; ${wf.retros?.length ?? 0} retros applied so far`,
+      `Toolbox (${tb.tools.length}): ${[...byCat].map(([c, names]) => `${c}: ${names.join(', ')}`).join(' · ')}`,
+      lead.compactedAt ? `Leader: compacted after idle at ${clock(lead.compactedAt)}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n')
+    return { result: `${list.length === 0 ? 'No jobs yet.' : statusText(list)}\n\n${system}` }
   })
+
+  on('tool.run', own('retro_run'), async $ => ({ result: await startRetro($) }))
 
   on('tool.run', own('job_progress'), async ($, e) => {
     const a = args(e)
     const id = Number(a.job)
-    const phase = String(a.phase ?? '')
-    const note = String(a.note ?? '')
-    const job = await patch($, id, j => ({ ...j, note: [phase, note].filter(Boolean).join(': ') }))
-    if (job) await addLog($, 'note', [phase, note].filter(Boolean).join(' · ').slice(0, 90), id)
+    const job = await noteJob($, id, String(a.phase ?? ''), String(a.note ?? ''))
     return { result: job ? 'Noted.' : `There is no job #${id}.` }
   })
 
@@ -503,15 +1227,33 @@ export const register: Register = (on, options) => {
     if (job.status === 'cancelled') {
       return { deny: `jobdesk: job #${job.id} was cancelled by the owner. Stop now; reply with one line.` }
     }
-    const run = segment(job.kind, job.phase)
+    const blocked = async (what: string) => {
+      await addLog($, 'deny', what, job.id)
+      await patch($, job.id, j => ({ ...j, blocked: [...(j.blocked ?? []), what].slice(-10) }))
+    }
+    const run = segment(job.phases, job.phase)
+    if (String(e.tool).startsWith(T(TOOL_PREFIX))) {
+      const name = String(e.tool).slice(T(TOOL_PREFIX).length)
+      const tool = (await read($, toolbox)).tools.find(t => t.name === name)
+      if (tool?.access === 'write') {
+        await blocked(`blocked toolbox ${name}: write tool`)
+        return { deny: `jobdesk: ${name} acts outside this machine. Put it in your <job-input> options for the owner instead.` }
+      }
+      await patch($, job.id, j => ({ ...j, toolsUsed: { ...j.toolsUsed, [name]: (j.toolsUsed?.[name] ?? 0) + 1 } }))
+      return next(e)
+    }
+    if (e.tool === 'Bash' && typeof e.command === 'string') {
+      const command = e.command
+      await patch($, job.id, j => ({ ...j, ops: countOp(j.ops, command) }))
+    }
     if (WRITE_TOOLS.has(e.tool) && run.every(p => p.readOnly)) {
-      await addLog($, 'deny', `blocked ${e.tool}: read-only phase`, job.id)
+      await blocked(`blocked ${e.tool}: read-only phase ${run.map(p => p.name).join('/')}`)
       return {
         deny: `jobdesk: job #${job.id} is in read-only phases (${run.map(p => p.name).join(' → ')}). Files change only after the owner approves.`,
       }
     }
     if (e.tool === 'Bash' && typeof e.command === 'string' && OUTWARD.test(e.command)) {
-      await addLog($, 'deny', `blocked: ${e.command.slice(0, 50)}`, job.id)
+      await blocked(`blocked: ${e.command.slice(0, 50)}`)
       return { deny: `jobdesk: "${e.command.slice(0, 60)}" reaches outside the machine. Ask the owner with a <job-input> block instead.` }
     }
     return next(e)
@@ -536,10 +1278,15 @@ export const register: Register = (on, options) => {
     const waiting = (await read($, jobs)).filter(j => j.status === 'needs-input')
     if (waiting.length === 0 || e.props.hasSurvey) return next(e)
     const { Box, Text } = $.ui.resolve(e)
+    const what = (j: Job) => {
+      if (j.kind === 'retro') return `#${j.id} retro proposals`
+      const best = j.ask ? choices(j.ask).find(o => o.recommended) : undefined
+      return `#${j.id} ${j.ask?.type}${best ? ` (★ ${best.label})` : ''}`
+    }
     return (
       <Box>
         <Text color="warning">⏸ {waiting.length > 1 ? `${waiting.length} jobs need` : '1 job needs'} you: </Text>
-        <Text>{waiting.map(j => `#${j.id} ${j.ask?.type}`).join(', ')}</Text>
+        <Text>{waiting.map(what).join(', ')}</Text>
         <Text dimColor> · answer in the Jobs pane, or tell me</Text>
       </Box>
     )
@@ -549,6 +1296,7 @@ export const register: Register = (on, options) => {
     const { Box, Text, Button, Input } = $.ui.resolve(e)
     const list = await read($, jobs)
     const entries = await read($, log)
+    const queued = await read($, queue)
     const now = await $.clock.now()
     const model = await $.session.model().catch(() => 'leader')
     const usage = await $.session.usage().catch(() => undefined)
@@ -558,6 +1306,13 @@ export const register: Register = (on, options) => {
     const count = (st: Job['status']) => list.filter(j => j.status === st).length
     const running = list.filter(j => j.status === 'running')
     const waiting = list.filter(j => j.status === 'needs-input')
+    const openRetro = list.find(j => j.kind === 'retro' && !isEnded(j.status))
+    const tb = await read($, toolbox)
+    const lead = await read($, leader)
+    const cr = await read($, creds)
+    const credUses = Object.values(cr.uses).reduce((a, b) => a + b, 0)
+    const calls = Object.values(tb.uses).reduce((a, b) => a + b, 0)
+    const inLayer = (layer: Layer) => tb.tools.filter(t => t.layer === layer).length
 
     /** A bar of `width` cells, `filled` of 0..1 in `color`. */
     const bar = (filled: number, width: number, color: string) => {
@@ -572,11 +1327,10 @@ export const register: Register = (on, options) => {
 
     /** The phase pipeline of a job: done ✓, current animated, gate ⏸, later ○. */
     const pipeline = (job: Job) => {
-      const phases = KINDS[job.kind].phases
-      const end = afterGate(job.kind, job.phase)
+      const end = afterGate(job.phases, job.phase)
       return (
         <Text wrap="wrap">
-          {phases.map((p, i) => {
+          {job.phases.map((p, i) => {
             const done = job.status === 'done' || i < job.phase || (job.status === 'needs-input' && i < end - 1)
             const isGate = job.status === 'needs-input' && i === end - 1
             const isNow = job.status === 'running' && i >= job.phase && i < end
@@ -614,11 +1368,21 @@ export const register: Register = (on, options) => {
           <Text color={C.amber}>■</Text><Text color={C.dim}> needs you  </Text>
           <Text color={C.green}>■</Text><Text color={C.dim}> done  </Text>
           <Text color={C.teal}>⌁</Text><Text color={C.dim}> copilot  </Text>
-          <Text color={C.red}>■</Text><Text color={C.dim}> blocked</Text>
+          <Text color={C.violet}>↻</Text><Text color={C.dim}> retro</Text>
         </Text>
       </Box>
     )
     const barW = Math.max(8, Math.min(24, cols - 40))
+    const retroRow = (queued.length > 0 || openRetro) && (
+      <Box justifyContent="space-between">
+        <Text>
+          <Text color={C.violet} bold>↻ retro </Text>
+          <Text color={C.text}>{queued.length} queued</Text>
+          <Text color={C.dim}>{openRetro ? ` · #${openRetro.id} ${openRetro.status === 'running' ? 'analysing' : 'waits for you'}` : ' · finished jobs to learn from'}</Text>
+        </Text>
+        {!openRetro && queued.length > 0 && <Button key="retro-run" label="Run retro" onPress={() => startRetro($)} />}
+      </Box>
+    )
     const session = (
       <Box flexDirection="column" borderStyle="round" borderColor={C.accent} paddingX={1}>
         <Box justifyContent="space-between">
@@ -655,6 +1419,34 @@ export const register: Register = (on, options) => {
           <Text color={C.green}>{count('done')} done</Text>
           {count('failed') + count('cancelled') > 0 && <Text color={C.red}> · {count('failed') + count('cancelled')} stopped</Text>}
         </Text>
+        {IDLE.minutes > 0 && lead.lastActive > 0 && (
+          <Text>
+            <Text color={C.dim}>leader </Text>
+            {lead.isBusy ? (
+              <Text color={C.accent}>busy</Text>
+            ) : lead.isCompactedSinceActive && lead.compactedAt ? (
+              <Text color={C.green}>compacted {clock(lead.compactedAt)}{lead.tokensBefore ? ` · ${k(lead.tokensBefore)}${lead.tokensAfter !== undefined ? ` → ${k(lead.tokensAfter)}` : ''}` : ''}</Text>
+            ) : (
+              <Text color={C.text}>idle {ago(now - lead.lastActive)}</Text>
+            )}
+            <Text color={C.dim}> · stateless · compacts after {IDLE.minutes}m idle</Text>
+          </Text>
+        )}
+        <Text>
+          <Text color={C.amber} bold>⚿ credentials </Text>
+          <Text color={C.text}>{cr.names.length} stored</Text>
+          <Text color={C.dim}> · {cr.backend}{credUses ? ` · ${credUses} use${credUses === 1 ? '' : 's'}` : ''} · /cred</Text>
+        </Text>
+        <Text>
+          <Text color={C.cyan} bold>⚒ toolbox </Text>
+          <Text color={C.text}>{inLayer('core')} core</Text>
+          <Text color={C.dim}> · </Text>
+          <Text color={C.text}>{inLayer('project')} project</Text>
+          <Text color={C.dim}> · </Text>
+          <Text color={C.text}>{inLayer('personal')} personal</Text>
+          <Text color={C.dim}>{calls ? ` · ${calls} call${calls === 1 ? '' : 's'}` : ''} · /tools</Text>
+        </Text>
+        {retroRow}
       </Box>
     )
 
@@ -664,60 +1456,118 @@ export const register: Register = (on, options) => {
           {header}
           {session}
           <Text color={C.dim}>No jobs yet. Ask the leader to delegate, or type /job {'<kind>'} {'<task>'}.</Text>
-          <Text color={C.dim}>Kinds: {KIND_NAMES.join(' · ')}</Text>
+          <Text color={C.dim}>Kinds: {Object.keys(kindsOf(await read($, workflows))).join(' · ')}</Text>
         </Box>
       )
     }
 
-    // ---- gate cards: pulse while they wait
-    const gates = waiting.map(job => (
-      <Box flexDirection="column" borderStyle="round" borderColor={pulse(frame)} paddingX={1}>
-        <Box justifyContent="space-between">
-          <Text bold color={pulse(frame)}>⏸ {(job.ask?.type ?? 'input').toUpperCase().replace('-', ' ')}</Text>
-          <Text color={C.dim}>#{job.id} · waiting {ago(now - (job.ask?.at ?? job.updatedAt))}</Text>
+    // ---- gate cards: pulse while they wait. Options first, the recommended one marked; then the owner's own answer.
+    const gateCard = (job: Job) => {
+      const opts = job.ask ? choices(job.ask) : []
+      const ownAnswer = (value: string) => {
+        const pick = pickOf(value, opts.length)
+        if (pick.option !== undefined) return void answerJob($, job.id, 'approve', pick.text, pick.option)
+        if (pick.text) void answerJob($, job.id, job.ask?.type === 'question' ? 'answer' : 'changes', pick.text)
+      }
+      return (
+        <Box flexDirection="column" borderStyle="round" borderColor={pulse(frame)} paddingX={1}>
+          <Box justifyContent="space-between">
+            <Text bold color={pulse(frame)}>⏸ {(job.ask?.type ?? 'input').toUpperCase().replace('-', ' ')}</Text>
+            <Text color={C.dim}>#{job.id} · waiting {ago(now - (job.ask?.at ?? job.updatedAt))}</Text>
+          </Box>
+          <Text bold>
+            {job.runner === 'copilot' && <Text color={C.teal}>⌁ COPILOT · {job.model} · </Text>}
+            <Text color={C.text}>{job.kind} · {job.title}</Text>
+          </Text>
+          {pipeline(job)}
+          <Text color={C.text} wrap="wrap" maxLines={6}>{job.ask?.text}</Text>
+          {opts.map((o, i) => (
+            <Box flexDirection="column">
+              <Button
+                key={`opt-${job.id}-${i + 1}`}
+                label={`${i + 1}. ${o.label}${o.recommended ? '  ★ recommended' : ''}`}
+                variant={o.recommended ? 'primary' : undefined}
+                onPress={() => answerJob($, job.id, 'approve', '', i + 1)}
+              />
+              {o.detail && <Text color={C.dim} wrap="wrap">{'   '}{o.detail}</Text>}
+            </Box>
+          ))}
+          <Input
+            key={`reply-${job.id}`}
+            placeholder={`${opts.length + 1}. Your own answer…${opts.length ? `  (or "2: note" picks 2 with a note)` : ''}`}
+            submitLabel="send"
+            onSubmit={ownAnswer}
+          />
+          <Box>
+            <Button key={`cancel-${job.id}`} label="Cancel job" onPress={() => answerJob($, job.id, 'cancel')} />
+          </Box>
         </Box>
-        <Text bold>
-          {job.runner === 'copilot' && <Text color={C.teal}>⌁ COPILOT · {job.model} · </Text>}
-          <Text color={C.text}>{job.kind} · {job.title}</Text>
-        </Text>
-        {pipeline(job)}
-        <Text color={C.text} wrap="wrap" maxLines={6}>{job.ask?.text}</Text>
-        <Box gap={1}>
-          {job.ask?.type !== 'question' && (
-            <Button key={`approve-${job.id}`} label="Approve" variant="primary" onPress={() => answerJob($, job.id, 'approve')} />
-          )}
-          <Button key={`cancel-${job.id}`} label="Cancel job" onPress={() => answerJob($, job.id, 'cancel')} />
+      )
+    }
+
+    // ---- the retro's proposals: each accepted or rejected, the recommended ones accepted to start with
+    const retroCard = (job: Job) => {
+      const props = job.proposals ?? []
+      const isOn = (id: string, rec: boolean) => job.picks?.[id] ?? rec
+      const n = props.filter(p => isOn(p.id, p.recommended)).length
+      return (
+        <Box flexDirection="column" borderStyle="round" borderColor={C.violet} paddingX={1}>
+          <Box justifyContent="space-between">
+            <Text bold color={C.violet}>↻ RETRO PROPOSALS</Text>
+            <Text color={C.dim}>#{job.id} · {job.retroOf?.length ?? 0} jobs · waiting {ago(now - (job.ask?.at ?? job.updatedAt))}</Text>
+          </Box>
+          <Text color={C.text} wrap="wrap" maxLines={4}>{job.ask?.text}</Text>
+          {props.length === 0 && <Text color={C.dim}>No proposals: nothing stood out.</Text>}
+          {props.map(p => (
+            <Box flexDirection="column">
+              <Button
+                key={`prop-${job.id}-${p.id}`}
+                label={`${isOn(p.id, p.recommended) ? '☑' : '☐'} ${p.title}${p.recommended ? '  ★ recommended' : ''}`}
+                onPress={() => toggleProposal($, job.id, p.id)}
+              />
+              <Text color={C.cyan} wrap="wrap">{'   '}{proposalLine(p)}</Text>
+              <Text color={C.dim} wrap="wrap">{'   '}why: {p.why}{p.evidence.length ? ` · jobs ${p.evidence.map(x => `#${x}`).join(' ')}` : ''}</Text>
+            </Box>
+          ))}
+          <Box gap={1}>
+            <Button key={`apply-${job.id}`} label={n ? `Apply ${n} accepted` : 'Close retro, apply nothing'} variant="primary" onPress={() => answerJob($, job.id, 'approve')} />
+            <Button key={`cancel-${job.id}`} label="Cancel retro" onPress={() => answerJob($, job.id, 'cancel')} />
+          </Box>
+          <Input
+            key={`reply-${job.id}`}
+            placeholder="Your own comment: ask the retro to rework its proposals…"
+            submitLabel="send"
+            onSubmit={value => {
+              if (value.trim()) void answerJob($, job.id, 'changes', value)
+            }}
+          />
         </Box>
-        <Input
-          key={`reply-${job.id}`}
-          placeholder={job.ask?.type === 'question' ? 'Your answer…' : 'Request changes…'}
-          submitLabel="send"
-          onSubmit={value => {
-            if (value.trim()) void answerJob($, job.id, job.ask?.type === 'question' ? 'answer' : 'changes', value)
-          }}
-        />
-      </Box>
-    ))
+      )
+    }
+    const gates = waiting.map(job => (job.kind === 'retro' ? retroCard(job) : gateCard(job)))
 
     // ---- running job cards
-    const workers = running.slice(-2).map(job => (
-      <Box flexDirection="column" borderStyle="round" borderColor={C.blue} paddingX={1}>
-        <Box justifyContent="space-between">
-          <Text>
-            {job.runner === 'copilot' && <Text color={C.teal} bold>COPILOT </Text>}
-            <Text color={job.runner === 'copilot' ? C.teal : C.blue} bold>{job.kind.toUpperCase()}</Text>
-            <Text color={C.dim}> · </Text>
-            <Text color={C.text}>{job.title}</Text>
+    const workers = running.slice(-2).map(job => {
+      const tint = job.kind === 'retro' ? C.violet : job.runner === 'copilot' ? C.teal : C.blue
+      return (
+        <Box flexDirection="column" borderStyle="round" borderColor={tint} paddingX={1}>
+          <Box justifyContent="space-between">
+            <Text>
+              {job.runner === 'copilot' && <Text color={C.teal} bold>COPILOT </Text>}
+              <Text color={tint} bold>{job.kind === 'retro' ? '↻ RETRO' : job.kind.toUpperCase()}</Text>
+              <Text color={C.dim}> · </Text>
+              <Text color={C.text}>{job.title}</Text>
+            </Text>
+            <Text color={C.dim}>#{job.id} · {ago(now - job.startedAt)}</Text>
+          </Box>
+          {pipeline(job)}
+          <Text color={C.dim} wrap="truncate-end">
+            {spin} {job.note ?? 'starting…'}
+            {job.runner === 'copilot' && <Text color={C.teal}>  · {job.model}</Text>}
           </Text>
-          <Text color={C.dim}>#{job.id} · {ago(now - job.startedAt)}</Text>
         </Box>
-        {pipeline(job)}
-        <Text color={C.dim} wrap="truncate-end">
-          {spin} {job.note ?? 'starting…'}
-          {job.runner === 'copilot' && <Text color={C.teal}>  · {job.model}</Text>}
-        </Text>
-      </Box>
-    ))
+      )
+    })
 
     // ---- lanes: one timeline per job, coloured by what it was doing when
     const shownJobs = list.slice(-8)
@@ -735,10 +1585,11 @@ export const register: Register = (on, options) => {
           continue
         }
         const at = [...hist].reverse().find(h => h.at <= t) ?? hist[0]!
-        const ended = (at.status === 'done' || at.status === 'failed' || at.status === 'cancelled') && t > at.at + span / laneW
+        const ended = isEnded(at.status) && t > at.at + span / laneW
         if (ended) cells.push({ ch: '·', color: C.faint })
         else if (at.status === 'needs-input') cells.push({ ch: '▒', color: C.amber })
-        else if (at.status === 'running') cells.push({ ch: job.runner === 'copilot' ? '═' : '━', color: PHASE[at.phase % PHASE.length]! })
+        else if (at.status === 'running')
+          cells.push({ ch: job.runner === 'copilot' ? '═' : job.kind === 'retro' ? '┅' : '━', color: job.kind === 'retro' ? C.violet : PHASE[at.phase % PHASE.length]! })
         else if (at.status === 'done') cells.push({ ch: '●', color: C.green })
         else cells.push({ ch: '✗', color: C.red })
       }
@@ -754,7 +1605,7 @@ export const register: Register = (on, options) => {
       return runsOf.map(r => <Text color={r.color}>{r.text}</Text>)
     }
     const glyph = (job: Job) =>
-      job.status === 'running' ? <Text color={C.blue}>{spin}</Text>
+      job.status === 'running' ? <Text color={job.kind === 'retro' ? C.violet : C.blue}>{spin}</Text>
       : job.status === 'needs-input' ? <Text color={pulse(frame)}>⏸</Text>
       : job.status === 'done' ? <Text color={C.green}>✓</Text>
       : <Text color={C.red}>✗</Text>
@@ -770,7 +1621,9 @@ export const register: Register = (on, options) => {
         {shownJobs.map(job => (
           <Text wrap="truncate-end">
             {glyph(job)}
-            <Text color={job.runner === 'copilot' ? C.teal : C.text}> {`#${job.id}${job.runner === 'copilot' ? '⌁' : ''} ${job.title}`.slice(0, titleW).padEnd(titleW)} </Text>
+            <Text color={job.kind === 'retro' ? C.violet : job.runner === 'copilot' ? C.teal : C.text}>
+              {' '}{`#${job.id}${job.runner === 'copilot' ? '⌁' : job.kind === 'retro' ? '↻' : ''} ${job.title}`.slice(0, titleW).padEnd(titleW)}{' '}
+            </Text>
             {lane(job)}
             <Text color={C.dim}> {ago((job.status === 'running' || job.status === 'needs-input' ? now : job.updatedAt) - job.startedAt).padStart(4)}</Text>
           </Text>
@@ -780,9 +1633,10 @@ export const register: Register = (on, options) => {
 
     // ---- session log
     const LOGC: Record<LogEntry['kind'], string> = {
-      start: C.cyan, phase: C.blue, gate: C.amber, answer: C.violet, done: C.green, fail: C.red, deny: C.red, note: C.dim,
+      start: C.cyan, phase: C.blue, gate: C.amber, answer: C.violet, done: C.green, fail: C.red, deny: C.red, note: C.dim, retro: C.violet, leader: C.accent, cred: C.amber,
     }
-    const room = (e.props.scroll?.bodyRows ?? 40) - 14 - waiting.length * 9 - Math.min(2, running.length) * 5 - shownJobs.length
+    const gateRows = waiting.reduce((n, j) => n + 8 + (j.kind === 'retro' ? (j.proposals?.length ?? 0) * 3 : (j.ask ? choices(j.ask).length * 2 : 0)), 0)
+    const room = (e.props.scroll?.bodyRows ?? 40) - 18 - gateRows - Math.min(2, running.length) * 5 - shownJobs.length
     const logLines = entries.slice(-Math.max(3, Math.min(10, room)))
     const sessionLog = (
       <Box flexDirection="column" borderStyle="round" borderColor={C.dim} paddingX={1}>
@@ -833,3 +1687,4 @@ function clock(ms: number): string {
   const d = new Date(ms)
   return [d.getHours(), d.getMinutes(), d.getSeconds()].map(n => String(n).padStart(2, '0')).join(':')
 }
+

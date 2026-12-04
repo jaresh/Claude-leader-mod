@@ -1,0 +1,216 @@
+// The pure parts of decisions and retros: options a worker offers at a gate,
+// the record a finished job leaves in the retro queue, a retro's proposals
+// and how accepted ones change the workflows file.
+
+import type { Ask, Job, Kind, Option, Phase, Proposal, RetroRecord, Workflows } from '../types'
+import { toolOf, toolSummary } from './toolbox'
+
+/** The phases one run covers: from `from` up to and including the first gate. */
+export function segment(phases: Phase[], from: number): Phase[] {
+  const out: Phase[] = []
+  for (let i = from; i < phases.length; i++) {
+    const phase = phases[i]!
+    out.push(phase)
+    if (phase.gate) break
+  }
+  return out
+}
+
+/** The index of the phase after the current run's gate. */
+export function afterGate(phases: Phase[], from: number): number {
+  return from + segment(phases, from).length
+}
+
+const OPTION = /<option\b([^>]*)>([\s\S]*?)<\/option>/g
+
+/** A `<job-input>` body: its text, and the `<option>` lines in it. */
+export function parseAsk(body: string): { text: string; options: Option[] } {
+  const options: Option[] = []
+  for (const m of body.matchAll(OPTION)) {
+    const attrs = m[1] ?? ''
+    const [label = '', ...rest] = (m[2] ?? '').trim().split(/\s+(?:—|--|–)\s+/)
+    if (!label.trim()) continue
+    const option: Option = { label: label.trim() }
+    if (rest.length) option.detail = rest.join(' — ').trim()
+    if (/\brecommended\b/.test(attrs)) option.recommended = true
+    if (/\bapprove\b/.test(attrs)) option.approve = true
+    options.push(option)
+  }
+  return { text: body.replace(OPTION, '').replace(/\n{3,}/g, '\n\n').trim(), options: options.slice(0, 6) }
+}
+
+/**
+ * The options the owner sees for an ask: the worker's, with an "Approve"
+ * first at a gate that offers none, and exactly one marked recommended
+ * when any is.
+ */
+export function choices(ask: Ask): Option[] {
+  const opts = [...(ask.options ?? [])]
+  if (ask.type !== 'question' && !opts.some(o => o.approve)) {
+    const approve: Option = { label: ask.type === 'plan-approval' ? 'Approve the plan' : 'Approve', detail: 'go on to the next phases', approve: true }
+    if (!opts.some(o => o.recommended)) approve.recommended = true
+    opts.unshift(approve)
+  }
+  let seen = false
+  return opts.map(o => {
+    if (!o.recommended) return o
+    if (seen) return { ...o, recommended: undefined }
+    seen = true
+    return o
+  })
+}
+
+/** `2`, `2: note` or `2. note`: option 2, with a note. Anything else is the owner's own answer. */
+export function pickOf(value: string, count: number): { option?: number; text: string } {
+  const m = /^\s*(\d+)\s*(?:[:.)\-]\s*([\s\S]*))?$/.exec(value)
+  const n = m ? Number(m[1]) : NaN
+  if (m && n >= 1 && n <= count) return { option: n, text: (m[2] ?? '').trim() }
+  return { text: value.trim() }
+}
+
+/** What the retro learns from one finished job. */
+export function recordOf(job: Job): RetroRecord {
+  const hist = job.history ?? []
+  let runMs = 0
+  let waitMs = 0
+  const rounds: Record<string, number> = {}
+  hist.forEach((h, i) => {
+    const ms = Math.max(0, (hist[i + 1]?.at ?? job.updatedAt) - h.at)
+    if (h.status === 'running') runMs += ms
+    if (h.status === 'needs-input') {
+      waitMs += ms
+      const gate = segment(job.phases, h.phase).at(-1)?.name ?? '?'
+      rounds[gate] = (rounds[gate] ?? 0) + 1
+    }
+  })
+  return {
+    job: job.id,
+    kind: job.kind,
+    runner: job.runner ?? 'claude',
+    model: job.model,
+    title: job.title,
+    task: job.task.slice(0, 400),
+    outcome: job.status === 'done' ? 'done' : job.status === 'cancelled' ? 'cancelled' : 'failed',
+    result: job.result?.slice(0, 400),
+    phases: job.phases.map(p => p.name + (p.gate ? '⏸' : '')).join(' → '),
+    runMs,
+    waitMs,
+    rounds,
+    answers: job.answers ?? [],
+    blocked: job.blocked ?? [],
+    notes: job.notes ?? [],
+    fallbacks: job.fallbacks ?? 0,
+    ops: job.ops,
+    toolsUsed: job.toolsUsed,
+    endedAt: job.updatedAt,
+  }
+}
+
+const KIND_NAME = /^[a-z][a-z0-9-]{1,30}$/
+const GATES = new Set(['plan-approval', 'review'])
+
+function phasesOf(raw: unknown): Phase[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > 10) return undefined
+  const out: Phase[] = []
+  for (const r of raw) {
+    const p = r as Record<string, unknown>
+    if (typeof p?.name !== 'string' || !p.name.trim() || p.name.length > 30) return undefined
+    if (p.gate !== undefined && !GATES.has(String(p.gate))) return undefined
+    const phase: Phase = { name: p.name.trim() }
+    if (p.gate) phase.gate = p.gate as Phase['gate']
+    if (p.readOnly === true) phase.readOnly = true
+    out.push(phase)
+  }
+  return out
+}
+
+/** A retro's `<retro-proposals>` JSON, each proposal checked; undefined when the block is missing. */
+export function parseProposals(text: string): Proposal[] | undefined {
+  const m = /<retro-proposals>([\s\S]*?)<\/retro-proposals>/.exec(text)
+  if (!m) return undefined
+  let raw: unknown
+  try {
+    raw = JSON.parse((m[1] ?? '').trim())
+  } catch {
+    return []
+  }
+  if (!Array.isArray(raw)) return []
+  const out: Proposal[] = []
+  raw.slice(0, 8).forEach((r, i) => {
+    const p = r as Record<string, unknown>
+    const type = p?.type
+    if (type !== 'workflow' && type !== 'worker-guidance' && type !== 'leader-guidance' && type !== 'tool') return
+    const base: Proposal = {
+      id: `p${i + 1}`,
+      type,
+      title: String(p.title ?? '').slice(0, 80) || type,
+      why: String(p.why ?? '').slice(0, 400),
+      evidence: Array.isArray(p.evidence) ? p.evidence.map(Number).filter(n => Number.isInteger(n)) : [],
+      recommended: p.recommended === true,
+    }
+    if (type === 'tool') {
+      const tool = toolOf(p.tool ?? p)
+      if (!tool) return
+      out.push({ ...base, tool, layer: p.layer === 'personal' || p.scope === 'personal' ? 'personal' : 'project' })
+    } else if (type === 'workflow') {
+      const phases = phasesOf(p.phases)
+      const kind = String(p.kind ?? '')
+      if (!phases || !KIND_NAME.test(kind) || kind === 'retro') return
+      out.push({ ...base, kind, phases, ...(typeof p.about === 'string' ? { about: p.about.slice(0, 120) } : {}) })
+    } else {
+      const text = String(p.text ?? '').trim().slice(0, 400)
+      if (!text) return
+      out.push({ ...base, text, ...(type === 'worker-guidance' ? { scope: String(p.scope ?? 'all') } : {}) })
+    }
+  })
+  return out
+}
+
+/** The workflows file after the accepted proposals of retro job `job`. */
+export function applyProposals(
+  wf: Workflows,
+  kinds: Record<string, Kind>,
+  job: Job,
+  at: number,
+): { next: Workflows; applied: Proposal[]; rejected: Proposal[] } {
+  const next: Workflows = JSON.parse(JSON.stringify(wf)) as Workflows
+  const picks = job.picks ?? {}
+  const all = job.proposals ?? []
+  const applied = all.filter(p => picks[p.id] ?? p.recommended)
+  const rejected = all.filter(p => !applied.includes(p))
+  for (const p of applied) {
+    if (p.type === 'tool') continue // a tool goes to its layer's tools.json: see register.tsx
+    if (p.type === 'workflow' && p.kind && p.phases) {
+      next.kinds = { ...next.kinds, [p.kind]: { about: p.about ?? kinds[p.kind]?.about ?? p.title, phases: p.phases } }
+    } else if (p.type === 'worker-guidance' && p.text) {
+      const scope = p.scope || 'all'
+      const worker = { ...next.guidance?.worker }
+      worker[scope] = [...(worker[scope] ?? []), p.text]
+      next.guidance = { ...next.guidance, worker }
+    } else if (p.type === 'leader-guidance' && p.text) {
+      next.guidance = { ...next.guidance, leader: [...(next.guidance?.leader ?? []), p.text] }
+    }
+  }
+  next.retros = [
+    ...(next.retros ?? []),
+    {
+      at,
+      job: job.id,
+      jobs: job.retroOf ?? [],
+      applied: applied.map(p => ({ id: p.id, type: p.type, title: p.title, why: p.why })),
+      rejected: rejected.map(p => ({ id: p.id, title: p.title })),
+    },
+  ]
+  return { next, applied, rejected }
+}
+
+/** One line on what a proposal changes. */
+export function proposalLine(p: Proposal): string {
+  if (p.type === 'tool' && p.tool) {
+    const params = p.tool.params.map(x => x.name).join(', ')
+    return `${p.tool.type} tool ${p.tool.name}(${params}) · ${p.layer} · ${p.tool.access}: ${toolSummary(p.tool).slice(0, 140)}`
+  }
+  if (p.type === 'workflow') return `${p.kind}: ${(p.phases ?? []).map(ph => ph.name + (ph.gate ? '⏸' : '') + (ph.readOnly ? '(ro)' : '')).join(' → ')}`
+  if (p.type === 'worker-guidance') return `workers (${p.scope || 'all'}): ${p.text}`
+  return `leader: ${p.text}`
+}

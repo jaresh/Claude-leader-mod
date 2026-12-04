@@ -1,0 +1,44 @@
+{
+  "about": "Finding information for jobs: code in the repo, and pages in the team's docs (Confluence Cloud: CONFLUENCE_URL in config, CONFLUENCE_EMAIL and CONFLUENCE_TOKEN in the environment).",
+  "tools": [
+    {
+      "name": "code_search",
+      "type": "shell",
+      "category": "search",
+      "access": "read",
+      "description": "Search the repo for a pattern (ripgrep, falling back to git grep): file, line and text, at most 100 hits.",
+      "params": [
+        {
+          "name": "pattern",
+          "description": "A regular expression"
+        },
+        {
+          "name": "path",
+          "description": "A folder or glob to search in",
+          "optional": true
+        }
+      ],
+      "run": "if command -v rg >/dev/null; then rg -n --max-count 5 -e \"$1\" ${2:+\"$2\"}; else git grep -n -e \"$1\" -- ${2:+\"$2\"}; fi | head -100"
+    },
+    {
+      "name": "docs_search",
+      "type": "http",
+      "category": "search",
+      "system": "confluence",
+      "access": "read",
+      "description": "Search the team's docs: page titles, links and excerpts for a text query.",
+      "params": [
+        {
+          "name": "text",
+          "description": "What to look for"
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "url": "${CONFLUENCE_URL}/wiki/rest/api/search?limit=10&cql=text%20~%20%22{text}%22",
+        "auth": "basic:${CONFLUENCE_EMAIL}:${CONFLUENCE_TOKEN}"
+      },
+      "pick": "[.results[] | {title: .content.title, url: ._links.webui, excerpt}]"
+    }
+  ]
+}

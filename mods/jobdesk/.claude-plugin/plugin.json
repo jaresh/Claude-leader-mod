@@ -1,8 +1,7 @@
 {
   "name": "jobdesk",
   "version": "0.1.0",
-  "license": "MIT",
-  "description": "Leader delegates typed jobs to workers; live job pane beside the chat and an inbox to answer plan approvals, reviews and questions",
+  "description": "Leader delegates typed jobs to workers; live job pane, gates with options, retro queue, toolbox and credential store",
   "types": "./types/index.d.ts",
   "userConfig": {
     "copilotCommand": {
@@ -16,6 +15,19 @@
       "title": "Copilot model",
       "description": "The model Copilot jobs run on unless the leader names one",
       "default": "claude-sonnet-4.5"
+    },
+    "idleCompactMinutes": {
+      "type": "number",
+      "title": "Idle compaction (minutes)",
+      "description": "Compact the leader's conversation after it has been idle this long; jobdesk keeps the job state. 0 turns it off.",
+      "default": 5
+    },
+    "idleCompactMinTokens": {
+      "type": "number",
+      "title": "Idle compaction threshold (tokens)",
+      "description": "Only compact when the leader's context holds at least this many tokens",
+      "default": 40000
     }
-  }
+  },
+  "license": "MIT"
 }

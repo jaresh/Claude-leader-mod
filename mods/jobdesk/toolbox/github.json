@@ -1,0 +1,99 @@
+{
+  "about": "GitHub, through the gh CLI (logged in with gh auth login).",
+  "tools": [
+    {
+      "name": "gh_pr_view",
+      "system": "github",
+      "access": "read",
+      "description": "A pull request's title, state, body, files and review decision.",
+      "params": [
+        {
+          "name": "pr",
+          "description": "PR number or URL"
+        }
+      ],
+      "run": "gh pr view \"$1\" --json number,title,state,body,files,reviewDecision,headRefName,baseRefName",
+      "category": "code",
+      "type": "shell"
+    },
+    {
+      "name": "gh_pr_diff",
+      "system": "github",
+      "access": "read",
+      "description": "A pull request's diff.",
+      "params": [
+        {
+          "name": "pr",
+          "description": "PR number or URL"
+        }
+      ],
+      "run": "gh pr diff \"$1\"",
+      "category": "code",
+      "type": "shell"
+    },
+    {
+      "name": "gh_pr_checks",
+      "system": "github",
+      "access": "read",
+      "description": "A pull request's CI checks and their state.",
+      "params": [
+        {
+          "name": "pr",
+          "description": "PR number or URL"
+        }
+      ],
+      "run": "gh pr checks \"$1\" || true",
+      "category": "code",
+      "type": "shell"
+    },
+    {
+      "name": "gh_pr_review_comments",
+      "system": "github",
+      "access": "read",
+      "description": "The review comments on a pull request, with path and line.",
+      "params": [
+        {
+          "name": "pr",
+          "description": "PR number"
+        }
+      ],
+      "run": "gh api \"repos/{owner}/{repo}/pulls/$1/comments\" --jq '.[] | \"\\(.path):\\(.line // .original_line) \\(.user.login): \\(.body)\"'",
+      "category": "code",
+      "type": "shell"
+    },
+    {
+      "name": "gh_issue_view",
+      "system": "github",
+      "access": "read",
+      "description": "An issue's title, state, body and comments.",
+      "params": [
+        {
+          "name": "issue",
+          "description": "Issue number or URL"
+        }
+      ],
+      "run": "gh issue view \"$1\" --comments",
+      "category": "code",
+      "type": "shell"
+    },
+    {
+      "name": "gh_pr_comment",
+      "system": "github",
+      "access": "write",
+      "description": "Post a comment on a pull request.",
+      "params": [
+        {
+          "name": "pr",
+          "description": "PR number"
+        },
+        {
+          "name": "body",
+          "description": "The comment, markdown"
+        }
+      ],
+      "run": "gh pr comment \"$1\" --body \"$2\"",
+      "category": "code",
+      "type": "shell"
+    }
+  ]
+}

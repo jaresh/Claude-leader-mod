@@ -1,0 +1,48 @@
+{
+  "about": "The project's test framework. Set TEST_CMD (config) to how the project runs its tests, e.g. \"npm test --\" or \"pytest\"; JUNIT_DIR to where it writes JUnit XML; TEST_REPORTS_URL and TEST_REPORTS_TOKEN for a test reporting service.",
+  "tools": [
+    {
+      "name": "test_run",
+      "type": "shell",
+      "category": "tests",
+      "access": "read",
+      "description": "Run the project's tests, all or those matching a filter, and show the last 150 lines. Uses TEST_CMD (default: npm test --).",
+      "params": [
+        {
+          "name": "filter",
+          "description": "A test name or file to narrow the run",
+          "optional": true
+        }
+      ],
+      "run": "cmd=${TEST_CMD:-npm test --}; if [ -n \"$1\" ]; then $cmd \"$1\"; else $cmd; fi 2>&1 | tail -150; exit ${PIPESTATUS[0]}"
+    },
+    {
+      "name": "test_failures",
+      "type": "shell",
+      "category": "tests",
+      "access": "read",
+      "description": "The failed tests from the JUnit XML reports of the last run: name, file and message.",
+      "params": [],
+      "run": "python3 - \"${JUNIT_DIR:-test-results}\" <<'PY'\nimport glob, os, sys, xml.etree.ElementTree as ET\nn = 0\nfor f in glob.glob(os.path.join(sys.argv[1], '**', '*.xml'), recursive=True):\n    for case in ET.parse(f).iter('testcase'):\n        for bad in list(case.findall('failure')) + list(case.findall('error')):\n            n += 1\n            print(f\"{case.get('classname','')}::{case.get('name')}  ({os.path.relpath(f)})\\n  {(bad.get('message') or bad.text or '').strip()[:300]}\")\nprint(f'{n} failing' if n else 'no failures in the reports')\nPY"
+    },
+    {
+      "name": "test_report_run",
+      "type": "http",
+      "category": "tests",
+      "access": "read",
+      "description": "A run from the test reporting service: its results by test, for flaky or failing tests seen in CI.",
+      "params": [
+        {
+          "name": "run",
+          "description": "The run id"
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "url": "${TEST_REPORTS_URL}/api/runs/{run}",
+        "auth": "bearer:${TEST_REPORTS_TOKEN}"
+      },
+      "pick": "{id, status, failed: [.results[]? | select(.status != \"passed\") | {test: .name, status, message}]}"
+    }
+  ]
+}

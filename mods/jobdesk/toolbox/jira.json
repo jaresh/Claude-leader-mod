@@ -1,0 +1,70 @@
+{
+  "about": "Jira Cloud REST API. Set JIRA_URL (config) and JIRA_EMAIL, JIRA_TOKEN (environment).",
+  "tools": [
+    {
+      "name": "jira_issue",
+      "type": "http",
+      "category": "tracker",
+      "system": "jira",
+      "access": "read",
+      "description": "A Jira issue's summary, status, assignee, priority and description.",
+      "params": [
+        {
+          "name": "key",
+          "description": "Issue key, e.g. ABC-123"
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "url": "${JIRA_URL}/rest/api/3/issue/{key}?fields=summary,status,assignee,description,issuetype,priority",
+        "auth": "basic:${JIRA_EMAIL}:${JIRA_TOKEN}"
+      },
+      "pick": "{key, summary: .fields.summary, status: .fields.status.name, assignee: .fields.assignee.displayName, priority: .fields.priority.name, description: .fields.description}"
+    },
+    {
+      "name": "jira_search",
+      "type": "http",
+      "category": "tracker",
+      "system": "jira",
+      "access": "read",
+      "description": "Issues matching a JQL query: key, summary and status.",
+      "params": [
+        {
+          "name": "jql",
+          "description": "A JQL query"
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "url": "${JIRA_URL}/rest/api/3/search/jql?jql={jql}&fields=summary,status&maxResults=25",
+        "auth": "basic:${JIRA_EMAIL}:${JIRA_TOKEN}"
+      },
+      "pick": "[.issues[] | {key, summary: .fields.summary, status: .fields.status.name}]"
+    },
+    {
+      "name": "jira_comment",
+      "type": "http",
+      "category": "tracker",
+      "system": "jira",
+      "access": "write",
+      "description": "Add a comment to a Jira issue.",
+      "params": [
+        {
+          "name": "key",
+          "description": "Issue key"
+        },
+        {
+          "name": "text",
+          "description": "The comment, plain text"
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "url": "${JIRA_URL}/rest/api/3/issue/{key}/comment",
+        "auth": "basic:${JIRA_EMAIL}:${JIRA_TOKEN}",
+        "body": "{\"body\":{\"type\":\"doc\",\"version\":1,\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":{text}}]}]}}"
+      },
+      "pick": "{id, created}"
+    }
+  ]
+}

@@ -1,0 +1,48 @@
+{
+  "about": "Internal service APIs to gather data for jobs. Set SERVICE_API_URL (config) and SERVICE_API_TOKEN (environment), or copy these tools into your project or personal file, one per service, with their own names and variables.",
+  "tools": [
+    {
+      "name": "service_get",
+      "type": "http",
+      "category": "data",
+      "system": "service",
+      "access": "read",
+      "description": "GET a path of the service API and return its JSON, e.g. /v1/orders/123.",
+      "params": [
+        {
+          "name": "path",
+          "description": "The path, starting with /",
+          "raw": true
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "url": "${SERVICE_API_URL}{path}",
+        "auth": "bearer:${SERVICE_API_TOKEN}",
+        "headers": {
+          "Accept": "application/json"
+        }
+      }
+    },
+    {
+      "name": "service_search",
+      "type": "http",
+      "category": "data",
+      "system": "service",
+      "access": "read",
+      "description": "Search the service's records with a query and return the matches.",
+      "params": [
+        {
+          "name": "query",
+          "description": "What to search for"
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "url": "${SERVICE_API_URL}/search",
+        "auth": "bearer:${SERVICE_API_TOKEN}",
+        "body": "{\"query\": {query}, \"limit\": 20}"
+      }
+    }
+  ]
+}

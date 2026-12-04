@@ -16,11 +16,16 @@ This is a proof of concept. Screenshots are from real CLI sessions; personal det
   - A session log lists starts, phase moves, gates, your answers, blocked tool calls and worker notes.
 
   See `docs/screenshots/deck-running.gif`.
-- **Inbox for your input.** Jobs waiting on a plan approval, a review or a question appear at the top of the pane with **Approve**, **Cancel job** and a *Request changes / answer* field. A row above the prompt says how many jobs need you. You also get a toast and a notification.
+- **Inbox for your input, with options.** Jobs waiting on a plan approval, a review or a question appear at the top of the pane, like a question in Claude Code's interactive mode:
+  - The worker offers 2 to 4 numbered options, each with a one-line trade-off. It marks the one it recommends (★). Options that accept the plan or the work pass the gate; the others send the job back with your choice.
+  - The last field is your own answer. Type `2: also update the docs` to pick option 2 and add a note.
+  - **Cancel job** stops the job.
+  - A row above the prompt says which jobs need you and what is recommended. You also get a toast and a notification.
 - **Leader tools:**
   - `job_start` starts a job.
   - `job_status` lists the jobs.
-  - `job_answer` relays a decision you stated in the chat, for example "approve the plan for job 1".
+  - `job_answer` relays a decision you stated in the chat, for example "option 2 for job 1", with your own words as a note.
+  - The leader is told (in its system prompt) to ask you with `AskUserQuestion`: options, the recommended one first, and room for your own answer.
 - **Workers:**
   - Each job runs as a background `jobdesk:worker` subagent.
   - It reports progress with `job_progress`.
@@ -30,7 +35,7 @@ This is a proof of concept. Screenshots are from real CLI sessions; personal det
   - Read-only phases can't Edit or Write.
   - Workers can't `git push`, `gh pr` or `gh api`.
   - Cancelled jobs are refused any further tool calls.
-- **Commands:** `/jobs` opens the pane. `/job <kind> <task>` starts a job without asking the leader.
+- **Commands:** `/jobs` opens the pane. `/job <kind> <task>` starts a job without asking the leader. `/retro` runs a retro, and `/retro queue` lists the queue.
 
 ### Copilot CLI jobs
 
@@ -44,6 +49,95 @@ The leader can also hand a job to GitHub Copilot CLI: `job_start` with `runner: 
 - Settings: `copilotCommand` (default `copilot`; e.g. `gh copilot --`) and `copilotModel` (default `claude-sonnet-4.5`).
 - `tools/fake-copilot` is a stand-in that prints the protocol without doing any work, for trying the flow without Copilot installed. Point `copilotCommand` at it.
 
+### Toolbox: core, project and personal tools
+
+Tools the leader and workers call instead of working out the same commands again. Each is registered as `mcp__jobdesk__tb_<name>`. There are two types:
+
+- **shell:** a bash snippet, with parameters passed as `$1`, `$2`, …
+- **http:** a request (method, URL, auth, body, plus a `jq` filter to trim the answer). jobdesk builds the curl command, so service APIs need no hand-written curl.
+
+Tools come in three layers. A later layer replaces an earlier one's tool of the same name.
+
+| Layer | Where | What it's for |
+|---|---|---|
+| core | `mods/jobdesk/toolbox/*.json`, one file per system, shipped with the mod | The team's setup |
+| project | `.claude/jobdesk/tools.json` or `.claude/jobdesk/tools/*.json` in the repo | Tools for this repo, committed with it |
+| personal | `~/.claude/jobdesk/tools.json` or `~/.claude/jobdesk/tools/*.json` | Your own tools, never in the repo |
+
+The core toolbox starts with these categories:
+
+| Category | File | Tools |
+|---|---|---|
+| code | `github.json` | `gh_pr_view`, `gh_pr_diff`, `gh_pr_checks`, `gh_pr_review_comments`, `gh_issue_view`, `gh_pr_comment` |
+| tracker | `jira.json` | `jira_issue`, `jira_search`, `jira_comment` (http) |
+| tests | `tests.json` | `test_run` (`TEST_CMD`), `test_failures` (JUnit XML), `test_report_run` (a test reporting service, http) |
+| data | `services.json` | `service_get`, `service_search` (an internal service API, http) |
+| search | `search.json` | `code_search` (ripgrep), `docs_search` (Confluence, http) |
+
+To add a core tool, add it to a file there, or add a new file for a new system. `mods/jobdesk/toolbox/README.md` documents the format.
+
+- **Personal config** goes in `~/.claude/jobdesk/config.json`:
+  - `env` holds settings the tools read, for example `JIRA_URL`, `TEST_CMD` or `SERVICE_API_URL`.
+  - `disable` switches off core or project tools you don't use.
+  - Keep secrets such as `JIRA_TOKEN` in your environment, not in files. A tool stops with a clear message when a variable it needs is missing.
+- **Parameters are never run.** A value like `$(…)` or `${HOME}` reaches the tool or service as typed.
+- **Access:** `read` tools only look. `write` tools act outside the machine (a PR comment, a Jira comment):
+  - Workers can't call them. They offer the action as an option at their next gate instead.
+  - The leader asks you before using one.
+- **Workers** find the read tools listed in their first prompt.
+- `/tools` lists every tool by layer, with its type, category, what it replaces, the variables it needs and how often it was called. `/tools reload` re-reads the files.
+- **Repeated operations become tools.**
+  - jobdesk records the shape of each shell command a worker runs. Inputs are reduced to placeholders: `gh run view 4411 --log-failed` counts as `gh run view N --log-failed`. It also records the toolbox tools the worker called.
+  - The retro gets the operations that repeat across queued jobs, plus the current toolbox. It can propose a shell or http **tool**, with its command shown in full on the proposal.
+  - An accepted tool goes into the project file or your personal file, as proposed, and is available right away.
+
+### Credential store
+
+Secrets for toolbox tools, such as `JIRA_TOKEN` or `SERVICE_API_TOKEN`, stay encrypted outside the repo, and no model ever sees one.
+
+- **Adding one.** Run this in a terminal of your own; the input is hidden:
+  `python3 mods/jobdesk/bin/jobdesk-cred set JIRA_TOKEN`
+  `/cred import JIRA_TOKEN` takes the value from an environment variable instead. In both cases the value goes straight into the store and never through the chat or a pane.
+- **Where it's kept.** The first backend that works, unless `JOBDESK_CRED_BACKEND` names one:
+  - **macOS Keychain** (`security`);
+  - **Linux Secret Service**, i.e. GNOME Keyring or KWallet (`secret-tool`);
+  - an **encrypted vault**, `~/.claude/jobdesk/vault.json`, with mode 0600. It uses only the Python standard library: an HMAC-SHA256 keystream with encrypt-then-MAC, so a changed entry fails to decrypt.
+    - The vault's key comes from `JOBDESK_VAULT_PASSPHRASE` (PBKDF2, 600k rounds) or from a random key file next to it.
+    - With the key file, the vault protects against the file being copied, committed or read on its own. It can't protect against someone who can read your home folder. Use a passphrase or an OS keychain for that.
+- **Who gets what.** When a toolbox tool runs, jobdesk reads the credentials the tool `needs` from the store. It puts them in that tool's process environment only, never on a command line.
+  - **Default access.** A core tool that declares a credential in `needs` may use it. A project, personal or retro-proposed tool may use it only after `/cred allow JIRA_TOKEN my_tool`; globs such as `jira_*` work too.
+  - **Hosts.** `/cred hosts JIRA_TOKEN acme.atlassian.net` limits a credential to one host: an http tool gets it only for that host.
+  - Every use is logged in the pane (`⚿ JIRA_TOKEN → jira_issue`). Use counts show in `/cred`.
+- **Agents never see a value.** The leader and workers get names and policy only, from `cred_status`.
+  - jobdesk cuts every value it has fetched out of all tool results, replacing it with `[credential JIRA_TOKEN]`. That covers toolbox output, Bash output and the rest.
+  - No agent, the leader included, can read the vault, its key, the index or the policy, or run `jobdesk-cred get`. The guard refuses it.
+  - Workers are told to ask for a missing credential at their next gate, not to look for one. The leader is told never to ask you to paste a secret into the chat.
+- **Commands:**
+  - `/cred` shows the store: names, which tools may use each, uses, and which credentials tools need that are missing.
+  - `/cred allow|revoke NAME TOOL` and `/cred hosts NAME HOST…` change the policy, kept in `~/.claude/jobdesk/credentials.json`.
+  - `/cred import NAME` and `/cred forget NAME` add or remove a credential.
+- **Not covered:**
+  - A Copilot worker runs outside Claude Code's hooks. It gets no credentials, and its output is not redacted.
+  - The macOS Keychain and Secret Service backends were written from their documentation and have not been run here. The vault backend was tested.
+
+### A stateless leader
+
+The leader holds no job state of its own; jobdesk does.
+
+- **Status at any time.** `job_status` returns the whole system:
+  - every job, with its phases, what it waits for and its options;
+  - the job kinds and the retro queue;
+  - the toolbox by category.
+  The leader is told to call it instead of relying on memory.
+- **Jobs outlive the session.** jobdesk saves the jobs per project.
+  - A restart brings them back.
+  - A job that was running when the session ended returns as a question: **Resume** (a fresh worker continues from its phase, with a summary of the earlier runs) or cancel.
+- **Idle compaction.** After 5 minutes idle, once the context holds at least 40k tokens, jobdesk compacts the leader's conversation.
+  - The summary keeps your goals and open decisions and drops job details, which jobdesk already holds.
+  - It runs once per idle stretch and never while a turn runs.
+  - The pane shows `leader idle 3m` and then `compacted 14:05 · 120k → 18k`.
+  - The settings are `idleCompactMinutes` (0 turns it off) and `idleCompactMinTokens`.
+
 ### Job kinds
 
 | Kind | Phases (⏸ = waits for you) |
@@ -52,7 +146,35 @@ The leader can also hand a job to GitHub Copilot CLI: `job_start` with `runner: 
 | investigation | Plan ⏸ → Reproduce → Analyse → Findings ⏸ → Conclusion (all read-only) |
 | review-followup | Intake ⏸ → Fix → Verify → Reply ⏸ → Done |
 
-Kinds are data (`KINDS` in `mods/jobdesk/hooks/register.tsx`). To add one, add an entry there.
+The built-in kinds are data (`KINDS` in `mods/jobdesk/hooks/register.tsx`). A retro can change them or add new ones in the project's `.claude/jobdesk/workflows.json`.
+
+### Retro queue
+
+Every job that finishes (done, failed or cancelled) joins a retro queue. jobdesk writes the record itself from what it tracked, so workers report nothing extra:
+
+- the time workers ran and the time the job waited on you;
+- how many rounds each gate took;
+- every answer you gave: the option you picked, and your own words;
+- tool calls the guard blocked, the workers' notes, and fallbacks from a fork to a fresh worker.
+
+The queue is kept per project in the mod's store, so it builds up across sessions. The pane shows `↻ retro N queued` with a **Run retro** button.
+
+When you want a retro, press that button, type `/retro`, or ask the leader (`retro_run`). It runs as a job of its own: **Gather → Analyse → Proposals ⏸ → Apply**.
+
+- A read-only `jobdesk:retro` agent looks for patterns across the queued jobs. Examples: a gate you keep sending back, changes you keep asking for, blocked tools, or cancelled jobs.
+- It proposes at most 6 changes, each with the jobs that show the pattern:
+  - **workflow**: a kind's new phase list, or a new kind;
+  - **worker guidance**: a rule for all workers or for one kind;
+  - **leader guidance**: a rule for how the leader splits, words or routes jobs;
+  - **tool**: a new toolbox tool for an operation the workers repeat (see below).
+- At the Proposals gate you accept or reject each proposal. The recommended ones start accepted. You can also type a comment to have the agent rework them.
+- **Apply** is done by the mod, not by the agent. It writes the accepted changes to `.claude/jobdesk/workflows.json` in the project, so you review and commit them like code.
+  - Workflow changes apply to new jobs.
+  - Worker rules go into each worker's prompt.
+  - Leader rules go into the leader's system prompt, and into the `job_start` description, in case another plugin keeps jobdesk out of the system prompt.
+  - Tools go to the project's or your personal `tools.json`.
+  - The file also keeps a history of each retro: what was applied and why.
+- The reviewed jobs then leave the queue.
 
 ### Run it
 
@@ -74,6 +196,9 @@ claude plugin test mods/jobdesk
 These were captured with `tools/cli_screenshot.py`, which runs `claude` in a pseudo-terminal. The font used there lacks the ⏸ glyph, so it shows as a box. A real terminal draws it correctly.
 
 1. [Plan gate waiting for approval](docs/screenshots/1-plan-gate.png)
+   - [Gates with options, one recommended (★), and your own answer](docs/screenshots/11-gate-options.png)
+   - [Retro proposals from two real jobs](docs/screenshots/12-retro-proposals.png)
+   - [The leader applies them; workflows.json is written](docs/screenshots/13-retro-applied.png)
 2. [After approval: findings waiting for review](docs/screenshots/2-review-gate.png)
 3. [Job done](docs/screenshots/3-done.png)
 

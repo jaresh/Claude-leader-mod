@@ -41,9 +41,16 @@ done
 
 if [ -n "$gate" ]; then
   if [ "$gate" = plan-approval ]; then
-    echo "<job-input type=\"plan-approval\">(fake Copilot, model $model) Plan for \"$title\": 1. read the code involved, 2. make the smallest change, 3. run the tests. Approve?</job-input>"
+    echo "<job-input type=\"plan-approval\">(fake Copilot, model $model) Plan for \"$title\": 1. read the code involved, 2. make the smallest change, 3. run the tests."
+    echo "<option approve recommended>Approve the plan — smallest change, with tests</option>"
+    echo "<option approve>Approve, skip the tests — faster, riskier</option>"
+    echo "<option>Split it into two jobs — easier to review</option>"
+    echo "</job-input>"
   else
-    echo "<job-input type=\"$gate\">(fake Copilot, model $model) Done with ${phases[*]}. Summary of \"$title\" ready for your review. Approve?</job-input>"
+    echo "<job-input type=\"$gate\">(fake Copilot, model $model) Done with ${phases[*]}. Summary of \"$title\" ready for your review."
+    echo "<option approve recommended>Approve — the tests pass</option>"
+    echo "<option>Ask for another pass — something is missing</option>"
+    echo "</job-input>"
   fi
 else
   echo "<job-done>(fake Copilot, model $model) \"$title\" finished.</job-done>"
