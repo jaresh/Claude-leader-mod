@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# A stand-in for GitHub Copilot CLI, to test jobdesk's Copilot runner without
+# installing or logging in to Copilot. It is NOT Copilot: it does no work. It
+# reads the arguments jobdesk passes (-p, --model, --resume, --deny-tool),
+# prints the JOB-PHASE progress lines the worker protocol asks for, waits a
+# little in each phase, and ends with the block the run calls for.
+#
+#   jobdesk option copilotCommand = /path/to/tools/fake-copilot
+#   FAKE_COPILOT_STEP=3   seconds per phase (default 3)
+#   FAKE_COPILOT_FAIL=1   exit 1 after the first phase, to test failures
+set -u
+prompt=""; model=""; resume=""; denied=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -p) prompt="$2"; shift 2 ;;
+    --model) model="$2"; shift 2 ;;
+    --resume) resume="$2"; shift 2 ;;
+    --deny-tool) denied+=("$2"); shift 2 ;;
+    *) shift ;;
+  esac
+done
+step="${FAKE_COPILOT_STEP:-3}"
+echo "fake-copilot: model=$model resume=${resume:-none} denied=[${denied[*]}]" >&2
+
+# The phases of this run: "Run now: Plan (read-only) → Implement → Verify."
+run=$(printf '%s\n' "$prompt" | grep -m1 '^Run now:' | sed -e 's/^Run now: //' -e 's/\.$//' -e 's/ (read-only)//g')
+gate=$(printf '%s\n' "$prompt" | grep -o 'End this run with <job-input type="[a-z-]*"' | head -1 | sed 's/.*type="\([a-z-]*\)"/\1/')
+title=$(printf '%s\n' "$prompt" | grep -m1 '^Job #' | sed 's/^Job #[0-9]* ([a-z-]*): //')
+
+IFS=$'\n' read -r -d '' -a phases < <(printf '%s' "$run" | sed 's/ → /\n/g'; printf '\0')
+n=0
+for phase in "${phases[@]}"; do
+  [ -z "$phase" ] && continue
+  echo "JOB-PHASE: $phase · working on: $title"
+  sleep "$step"
+  echo "  (fake) $phase step output"
+  n=$((n + 1))
+  if [ "${FAKE_COPILOT_FAIL:-0}" = 1 ]; then echo "fake-copilot: failing on purpose" >&2; exit 1; fi
+  sleep "$step"
+done
+
+if [ -n "$gate" ]; then
+  if [ "$gate" = plan-approval ]; then
+    echo "<job-input type=\"plan-approval\">(fake Copilot, model $model) Plan for \"$title\": 1. read the code involved, 2. make the smallest change, 3. run the tests. Approve?</job-input>"
+  else
+    echo "<job-input type=\"$gate\">(fake Copilot, model $model) Done with ${phases[*]}. Summary of \"$title\" ready for your review. Approve?</job-input>"
+  fi
+else
+  echo "<job-done>(fake Copilot, model $model) \"$title\" finished.</job-done>"
+fi

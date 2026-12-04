@@ -1,0 +1,20 @@
+{
+  "name": "jobdesk",
+  "version": "0.1.0",
+  "description": "Leader delegates typed jobs to workers; live job pane beside the chat and an inbox to answer plan approvals, reviews and questions",
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "copilotCommand": {
+      "type": "string",
+      "title": "Copilot command",
+      "description": "How to start Copilot CLI for Copilot jobs: copilot, or gh copilot --",
+      "default": "copilot"
+    },
+    "copilotModel": {
+      "type": "string",
+      "title": "Copilot model",
+      "description": "The model Copilot jobs run on unless the leader names one",
+      "default": "claude-sonnet-4.5"
+    }
+  }
+}
