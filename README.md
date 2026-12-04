@@ -102,3 +102,7 @@ Screenshots:
 4. [Agent findings on their lines](docs/screenshots/4-review-findings.png)
 5. [Your own comment next to a finding](docs/screenshots/5-review-your-comment.png)
 6. [Review sent as a fix job](docs/screenshots/6-review-sent.png)
+
+## License
+
+MIT, see [LICENSE](LICENSE).

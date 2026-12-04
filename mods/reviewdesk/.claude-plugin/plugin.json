@@ -1,6 +1,7 @@
 {
   "name": "reviewdesk",
   "version": "0.1.0",
+  "license": "MIT",
   "description": "Code review with an agent: diff in a pane, findings and your comments on lines, then hand the review to a fix job",
   "types": "./types/index.d.ts"
 }

@@ -1,6 +1,7 @@
 {
   "name": "jobdesk",
   "version": "0.1.0",
+  "license": "MIT",
   "description": "Leader delegates typed jobs to workers; live job pane beside the chat and an inbox to answer plan approvals, reviews and questions",
   "types": "./types/index.d.ts",
   "userConfig": {
