@@ -63,9 +63,16 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(404, {'error': 'no such path'})
 
     def do_POST(self):
+        # The body is read before any reply: answering first and closing would break the client's write.
+        raw = self.rfile.read(int(self.headers.get('Content-Length') or 0))
         if self.path != '/result':
             return self.reply(404, {'error': 'no such path'})
-        body = json.loads(self.rfile.read(int(self.headers.get('Content-Length') or 0)) or b'{}')
+        try:
+            body = json.loads(raw or b'{}')
+        except ValueError:
+            return self.reply(400, {'error': 'the body is not JSON'})
+        if not isinstance(body, dict):
+            return self.reply(400, {'error': 'the body is not a JSON object'})
         # Taken out as it is answered: a second answer for the same call finds nothing.
         with lock:
             w = waiting.pop(body.get('id'), None)
