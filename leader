@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# The leader: Claude Code in this folder, with jobdesk and reviewdesk from it. Start it here, each morning: ./leader
+# (Anything you pass goes on to claude, e.g. ./leader --continue.) Run ./setup.sh once first.
+set -euo pipefail
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$here"
+if [ ! -f local/config.json ]; then
+  echo "The leader is not set up yet: run ./setup.sh here first." >&2
+  exit 1
+fi
+exec claude --plugin-dir "$here/mods/jobdesk" --plugin-dir "$here/mods/reviewdesk" "$@"

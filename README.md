@@ -9,23 +9,32 @@ This is a proof of concept. Screenshots are from real CLI sessions; personal det
 ```sh
 git clone https://github.com/jaresh/Claude-leader-mod.git
 cd Claude-leader-mod
-./setup.sh
+./setup.sh        # once
+./leader          # each morning
 ```
 
-Then, in any project: `claude-leader`.
+The leader is one session you start at the beginning of the day, in this repo. It manages every job you need done, on any project on disk.
 
-`./setup.sh` does the whole setup in one go:
-1. **Checks the machine:** Claude Code, `python3` and `git` are required; `gh`, `curl`, `jq`, `rg` and Copilot CLI are used when present. It also checks where credentials will be kept (your OS keychain or keyring, or an encrypted file) and that both mods validate.
-2. **Writes your settings** to `~/.claude/jobdesk/config.json`, asking a few questions: spend limits for Claude and Copilot, and the leader's model. An existing file is kept as it is; `--reconfigure` asks again and keeps your values.
+**Everything lives in this repo,** ignored by git, and nothing is installed outside it:
+
+| Folder | What it holds |
+|---|---|
+| `local/` | your settings (`config.json`), your own tools, the credential policy and vault, the leader's workflows, run files, worktrees |
+| `projects/<name>/` | each project's setup and knowledge: `project.json`, `knowledge.md`, `workflows.json`, `tools.json` (see [projects/README.md](projects/README.md)) |
+| `repos/` | projects cloned for the leader from a git URL |
+| `mods/` | the leader itself, jobdesk and reviewdesk: the only part in git, so `git pull` updates it |
+
+`./setup.sh` does the setup in one go:
+1. **Checks the machine:** Claude Code, `python3` and `git` are required; `gh`, `curl`, `jq`, `rg` and Copilot CLI are used when present. It also checks that both mods validate.
+2. **Writes your settings** to `local/config.json`, asking a few questions: spend limits for Claude and Copilot, and the leader's model. An existing file is kept; `--reconfigure` asks again and keeps your values. A first run copies what an earlier version kept in `~/.claude/jobdesk` into `local/`.
 3. **Connects your systems,** if you want: Jira, Confluence, a service API, test reports. URLs and emails go into the config; tokens go into the credential store, typed hidden.
-4. **Installs `claude-leader`** in `~/.local/bin`. It starts Claude Code with jobdesk and reviewdesk loaded from this folder, so `git pull` updates them. Plain `claude` sessions stay as they are.
+4. **Adds your projects:** a folder, or a git URL cloned into `repos/` (`--project PATH|URL`, repeatable). The leader scans each one and starts its onboarding job when it next starts.
 
-Options:
-- `--yes` takes every default and asks nothing.
-- `--global` also installs both mods into every Claude Code session, from this folder (`.claude-plugin/marketplace.json`).
-- `--uninstall` removes `claude-leader`; with `--global`, the global install too. Your config and credentials stay.
+`--yes` takes every default and asks nothing.
 
-Inside the leader, `/jobdesk doctor` checks everything again from within.
+`./leader` starts Claude Code in this folder, from wherever you run it, with both mods loaded from `mods/`. jobdesk turns itself on only there: loaded in a session anywhere else, it leaves the model, compaction and the pane alone, and keeps only its credential guard.
+
+Inside the leader, `/jobdesk doctor` checks everything again; `/project` lists your projects, and `/project add <path or git URL>` adds one.
 
 ## jobdesk mod
 
@@ -68,7 +77,7 @@ The leader can also hand a job to GitHub Copilot CLI: `job_start` with `runner: 
 - **One session per job.** jobdesk names the job's Copilot session at its first run (`--session-id`). After you answer a gate, the same id resumes it, so Copilot keeps its whole conversation.
 - Cancelling kills the process.
 - **Toolbox and credentials through a bridge.** Each Copilot run gets the jobdesk toolbox as an MCP server, `bin/jobdesk-bridge`, passed with `--additional-mcp-config`.
-  - The bridge holds no tools and no credentials. It hands each call back to jobdesk over a Unix socket in `~/.claude/jobdesk/run` (folder 0700, socket 0600). jobdesk runs the tool exactly as it would for a Claude worker: read tools only, the credential policy, values cut out of the answer.
+  - The bridge holds no tools and no credentials. It hands each call back to jobdesk over a Unix socket in `local/run` (folder 0700, socket 0600). jobdesk runs the tool exactly as it would for a Claude worker: read tools only, the credential policy, values cut out of the answer.
   - Copilot's environment has every stored credential's name and `JOBDESK_VAULT_PASSPHRASE` blanked, so a value exported in your shell doesn't reach it. `COPILOT_GITHUB_TOKEN`, `GH_TOKEN` and `GITHUB_TOKEN` are left alone, since Copilot logs in with them.
   - Copilot's output is redacted too: every value jobdesk has handed out this session is cut from its progress notes, gates and results.
 - **Copilot's own limits.** Copilot's tool calls don't pass through Claude Code, so jobdesk sets Copilot's own flags for each run:
@@ -97,8 +106,8 @@ Tools come in three layers. A later layer replaces an earlier one's tool of the 
 | Layer | Where | What it's for |
 |---|---|---|
 | core | `mods/jobdesk/toolbox/*.json`, one file per system, shipped with the mod | The team's setup |
-| project | `.claude/jobdesk/tools.json` or `.claude/jobdesk/tools/*.json` in the repo | Tools for this repo, committed with it |
-| personal | `~/.claude/jobdesk/tools.json` or `~/.claude/jobdesk/tools/*.json` | Your own tools, never in the repo |
+| project | `projects/<name>/tools.json` in the leader's folder | A project's own tools, offered as `tb_<name>_<tool>` and run in that project |
+| personal | `local/tools.json` or `local/tools/*.json` in the leader's folder | Your own tools, for every project |
 
 The core toolbox starts with these categories:
 
@@ -112,7 +121,7 @@ The core toolbox starts with these categories:
 
 To add a core tool, add it to a file there, or add a new file for a new system. `mods/jobdesk/toolbox/README.md` documents the format.
 
-- **Personal config** goes in `~/.claude/jobdesk/config.json`:
+- **Personal config** goes in `local/config.json`:
   - `env` holds settings the tools read, for example `JIRA_URL`, `TEST_CMD` or `SERVICE_API_URL`.
   - `disable` switches off core or project tools you don't use.
   - Keep secrets such as `JIRA_TOKEN` in your environment, not in files. A tool stops with a clear message when a variable it needs is missing.
@@ -137,7 +146,7 @@ Secrets for toolbox tools, such as `JIRA_TOKEN` or `SERVICE_API_TOKEN`, stay enc
 - **Where it's kept.** The first backend that works, unless `JOBDESK_CRED_BACKEND` names one:
   - **macOS Keychain** (`security`);
   - **Linux Secret Service**, i.e. GNOME Keyring or KWallet (`secret-tool`);
-  - an **encrypted vault**, `~/.claude/jobdesk/vault.json`, with mode 0600. It uses only the Python standard library: an HMAC-SHA256 keystream with encrypt-then-MAC, so a changed entry fails to decrypt.
+  - an **encrypted vault**, `local/vault.json`, with mode 0600. It uses only the Python standard library: an HMAC-SHA256 keystream with encrypt-then-MAC, so a changed entry fails to decrypt.
     - The vault's key comes from `JOBDESK_VAULT_PASSPHRASE` (PBKDF2, 600k rounds) or from a random key file next to it.
     - With the key file, the vault protects against the file being copied, committed or read on its own. It can't protect against someone who can read your home folder. Use a passphrase or an OS keychain for that.
 - **Who gets what.** When a toolbox tool runs, jobdesk reads the credentials the tool `needs` from the store. It puts them in that tool's process environment only, never on a command line.
@@ -146,11 +155,11 @@ Secrets for toolbox tools, such as `JIRA_TOKEN` or `SERVICE_API_TOKEN`, stay enc
   - Every use is logged in the pane (`⚿ JIRA_TOKEN → jira_issue`). Use counts show in `/cred`.
 - **Agents never see a value.** The leader and workers get names and policy only, from `cred_status`.
   - jobdesk cuts every value it has fetched out of all tool results, replacing it with `[credential JIRA_TOKEN]`. That covers toolbox output, Bash output and the rest.
-  - No agent, the leader included, can read the vault, its key, the index or the policy, or run `jobdesk-cred get`. The guard refuses it, and refuses the store's folder itself or a wildcard in it (`cat ~/.claude/jobdesk/*`, a Grep or Glob over the folder). If the guard itself fails, it refuses the call rather than letting it through.
+  - No agent, the leader included, can read the vault, its key, the index or the policy, or run `jobdesk-cred get`. The guard refuses it, and refuses the store's folder itself or a wildcard in it (`cat local/*`, a Grep or Glob over the folder). If the guard itself fails, it refuses the call rather than letting it through.
   - Workers are told to ask for a missing credential at their next gate, not to look for one. The leader is told never to ask you to paste a secret into the chat.
 - **Commands:**
   - `/cred` shows the store: names, which tools may use each, uses, and which credentials tools need that are missing.
-  - `/cred allow|revoke NAME TOOL` and `/cred hosts NAME HOST…` change the policy, kept in `~/.claude/jobdesk/credentials.json`.
+  - `/cred allow|revoke NAME TOOL` and `/cred hosts NAME HOST…` change the policy, kept in `local/credentials.json`.
   - `/cred import NAME` and `/cred forget NAME` add or remove a credential.
 - **Not covered:**
   - A Copilot worker gets credentials only through toolbox tools, by way of the bridge (see [Copilot CLI jobs](#copilot-cli-jobs)). Its own shell commands run outside Claude Code's hooks: the store is kept from it by Copilot's deny flags and a blanked environment, not by jobdesk's guard.
@@ -167,7 +176,7 @@ The leader holds no job state of its own; jobdesk does.
   - the retro queue;
   - one line of spend against the limits.
   Ended jobs it has already seen are counted, not listed again. `full: true` adds every earlier job, the job kinds and the toolbox.
-- **A small leader model, set by each developer.** The leader dispatches and relays; the work happens in workers. So jobdesk sets the model and effort of the leader's own requests, and workers keep theirs. Each developer sets these in `~/.claude/jobdesk/config.json`, over the plugin's options:
+- **A small leader model, set by each developer.** The leader dispatches and relays; the work happens in workers. So jobdesk sets the model and effort of the leader's own requests, and workers keep theirs. Each developer sets these in `local/config.json`, over the plugin's options:
   ```json
   "leader": { "model": "claude-haiku-5-5", "effort": "medium", "compactAt": 140000, "idleMinutes": 5 }
   ```
@@ -191,7 +200,7 @@ The leader plans once and jobdesk runs the plan, so no leader turn is spent per 
 
 - **One call for a plan.** `jobs_start` takes several jobs. `afterItems` orders them by position in the list, and `after` waits for jobs that already exist; `job_start` takes `after` too.
 - **Queued jobs start by themselves.** A job waits as `queued` until the jobs it depends on are done and its runner has a free slot. The runner is chosen by the spend limits when the job starts, not when it was queued.
-- **Slots.** `"parallel": { "claude": 3, "copilot": 2 }` in `~/.claude/jobdesk/config.json`; those are the defaults. A job waiting on you at a gate holds no slot.
+- **Slots.** `"parallel": { "claude": 3, "copilot": 2 }` in `local/config.json`; those are the defaults. A job waiting on you at a gate holds no slot.
 - **Broken dependencies.** A job whose dependency failed or was cancelled is cancelled too, with the reason (`not started: #2 cancelled`).
 - **Where you see it.** The pane and status line show the queued count. Each queued job says what it waits for: `waits for #1`, `waits for a free claude slot (3 running)`, or `waits: no runner has budget left`.
 
@@ -200,7 +209,7 @@ The leader plans once and jobdesk runs the plan, so no leader turn is spent per 
 Each developer sets their own limits, and the leader delegates by them: when one runner nears a limit, jobs go to the other.
 
 ```jsonc
-// ~/.claude/jobdesk/config.json (personal, not in the repo)
+// local/config.json in the leader's folder (yours, ignored by git)
 {
   "budgets": {
     "claude":  { "daily": 25, "monthly": 400 },
@@ -245,13 +254,13 @@ Each developer sets their own limits, and the leader delegates by them: when one
 | investigation | Plan ⏸ → Reproduce → Analyse → Findings ⏸ → Conclusion (all read-only) |
 | review-followup | Intake ⏸ → Fix → Verify → Reply ⏸ → Done |
 
-The built-in kinds are data (`KINDS` in `mods/jobdesk/hooks/register.tsx`). A retro can change them or add new ones in the project's `.claude/jobdesk/workflows.json`.
+The built-in kinds are data (`KINDS` in `mods/jobdesk/hooks/register.tsx`). A retro can change them or add new ones: for one project in `projects/<name>/workflows.json`, for the leader in `local/workflows.json`.
 
 - **A model per phase.** A phase can name the model Claude workers run it on: `{ "name": "Reproduce", "model": "haiku" }`.
   - Use a cheap model where the work is simple, and a strong one where gates get sent back. A retro can propose this from each job's cost and how many rounds each gate took.
   - jobdesk sets the model on each request, from the phase the worker last reported.
   - While Claude is past its spend `switchAt` share, workers run one tier down (opus → sonnet → haiku); `"downgrade": false` under `budgets` turns that off.
-- **A worktree per job that changes code.** Jobs whose phases aren't all read-only run in a git worktree and branch of their own, `jobdesk/job-<n>-<stamp>`, under `~/.claude/jobdesk/worktrees`. Parallel jobs never touch each other's files, or yours.
+- **A worktree per job that changes code.** Jobs whose phases aren't all read-only run in a git worktree and branch of their own, `jobdesk/job-<n>-<stamp>`, under `local/worktrees`. Parallel jobs never touch each other's files, or yours.
   - The review gate and the result show what the job changed on its branch: commits, files and untracked files.
   - Merging is your call; the leader is told to name the branch and never merge it.
   - `/jobs clean` removes the worktrees of ended jobs and keeps their branches. A worktree with uncommitted work is kept.
@@ -287,7 +296,7 @@ When you want a retro, press that button, type `/retro`, or ask the leader (`ret
   - **leader guidance**: a rule for how the leader splits, words or routes jobs;
   - **tool**: a new toolbox tool for an operation the workers repeat (see below).
 - At the Proposals gate you accept or reject each proposal. The recommended ones start accepted. You can also type a comment to have the agent rework them.
-- **Apply** is done by the mod, not by the agent. It writes the accepted changes to `.claude/jobdesk/workflows.json` in the project, so you review and commit them like code.
+- **Apply** is done by the mod, not by the agent. It writes the accepted changes into the leader's folder: the project's `projects/<name>/workflows.json` (and `tools.json`), and lessons for the leader to `local/workflows.json`. They're yours to read and edit; none of it is committed.
   - Workflow changes apply to new jobs.
   - Worker rules go into each worker's prompt.
   - Leader rules go into the leader's system prompt, and into the `job_start` description, in case another plugin keeps jobdesk out of the system prompt.
@@ -298,14 +307,14 @@ When you want a retro, press that button, type `/retro`, or ask the leader (`ret
 **Auto-gates.** jobdesk records whether you approved a gate with the worker's recommended option, unchanged.
 - **What the retro sees.** It gets those counts per job kind and gate. For a gate you approved as recommended every time, at least 3 times, it may propose an auto-gate.
 - **What changes once you accept.** jobdesk approves that gate by itself with the recommended option, notes it in the log (`⏩ auto-gate`), and keeps the job moving with no wait for you or the leader. Questions are never auto-answered.
-- **Seeing and removing them.** `/gates` lists the rules; `/gates off N` makes that gate ask you again. The rules live in `.claude/jobdesk/workflows.json`, in the repo for review.
+- **Seeing and removing them.** `/gates` lists the rules; `/gates off N` makes that gate ask you again. The rules live with the project, in `projects/<name>/workflows.json` in the leader's folder.
 
 ### Run it
 
-`./setup.sh`, then `claude-leader` in a project (see [Quick start](#quick-start)). Without the setup: `claude --plugin-dir mods/jobdesk --plugin-dir mods/reviewdesk`.
+`./setup.sh` once, then `./leader` (see [Quick start](#quick-start)).
 
 Then:
-1. **Set up:** `./setup.sh` writes `~/.claude/jobdesk/config.json`; inside a session, `/jobdesk init` writes a starting one if there is none.
+1. **Set up:** `./setup.sh` writes `local/config.json`; inside a session, `/jobdesk init` writes a starting one if there is none.
 2. **Check:** `/jobdesk doctor` checks your setup, one line each:
    - git, `gh` (installed and logged in), `jq`, `curl`, `rg` and `python3`;
    - Copilot CLI, with every flag jobdesk passes checked against your `copilot --help`;

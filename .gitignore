@@ -3,7 +3,8 @@ mods/*/.claude-plugin/types/
 mods/*/tsconfig.json
 __pycache__/
 
-# The leader's own data, in its folder: each project's setup and knowledge, and its workflows. Yours, not the repo's.
+# The leader's own data, in its folder: yours, not the repo's.
+local/
 projects/*
 !projects/README.md
-.claude/jobdesk/
+repos/

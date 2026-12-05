@@ -1,27 +1,27 @@
 #!/usr/bin/env python3
-"""Sets up the lead session in one go: ./setup.sh
+"""Sets up the leader in one go: ./setup.sh   Then, each morning: ./leader
 
-The leader lives in this folder and works on any project on disk: each project's
-setup and knowledge are kept here, under projects/<name>/ (ignored by git).
+The leader lives in this repo and works on any project on disk. Everything it keeps
+is here too, ignored by git: local/ (your config, tools, credential policy and vault,
+run files, worktrees), projects/ (each project's setup and knowledge) and repos/
+(projects cloned for it). Nothing is installed outside this folder.
 
-  ./setup.sh               check the machine, write your config, add projects (asking a few questions), install `claude-leader`
-  ./setup.sh --project PATH  add a project without asking (repeat for more); its onboarding job runs at the leader's first start
-  ./setup.sh --yes         the same with every default, asking nothing
-  ./setup.sh --global      also install jobdesk and reviewdesk into every Claude Code session
-  ./setup.sh --reconfigure ask the config questions again (your answers are merged into the file)
-  ./setup.sh --uninstall   remove `claude-leader` (and the global install); your config and credentials stay
-  options: --bin-dir DIR (where claude-leader goes; ~/.local/bin)
+  ./setup.sh                    check the machine, write your config, connect your systems, add projects (asking)
+  ./setup.sh --project PATH|URL add a project without asking (repeat for more): a folder, or a git URL cloned into repos/
+  ./setup.sh --yes              every default, asking nothing
+  ./setup.sh --reconfigure      ask the config questions again (your answers are merged into the file)
 
-`claude-leader` starts the leader in this folder, from anywhere, with the two mods loaded from it: `git pull` updates them.
-Plain `claude` sessions are left as they are unless you pass --global.
+A first run copies what an earlier version kept in ~/.claude/jobdesk into local/ (the old folder stays).
 Python standard library only.
 """
 import argparse, getpass, json, os, re, shutil, subprocess, sys
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MODS = ['jobdesk', 'reviewdesk']
-MARKETPLACE = 'claude-leader-mod'
 SECRET = re.compile(r'_(TOKEN|KEY|SECRET|PASSWORD)$')
+GIT_URL = re.compile(r'^(https?://|ssh://|git@|file://)')
+# What an earlier version kept in ~/.claude/jobdesk, copied into local/ once.
+CARRIED = ['config.json', 'tools.json', 'tools', 'credentials.json', 'credentials-index.json', 'vault.json', 'vault.key']
 SYSTEMS = {  # the core toolbox files, and what each one is
     'jira.json': 'Jira',
     'search.json': 'Confluence (docs search)',
@@ -33,10 +33,10 @@ SYSTEMS = {  # the core toolbox files, and what each one is
 class Setup:
     def __init__(self, opts):
         self.o = opts
-        self.home = os.path.expanduser('~')
-        self.dir = os.path.join(self.home, '.claude', 'jobdesk')
-        self.config_path = os.path.join(self.dir, 'config.json')
-        self.cred = os.path.join(ROOT, 'mods', 'jobdesk', 'bin', 'jobdesk-cred')
+        self.root = os.path.realpath(opts.root)
+        self.local = os.path.join(self.root, 'local')
+        self.config_path = os.path.join(self.local, 'config.json')
+        self.cred = os.path.join(REPO, 'mods', 'jobdesk', 'bin', 'jobdesk-cred')
         self.problems = 0
         self.ask_ok = not opts.yes and sys.stdin.isatty()
 
@@ -65,11 +65,14 @@ class Setup:
             print('  a number of dollars, 0 for none')
 
     def yes(self, question, default=False):
-        got = self.ask(f'{question} (y/n)', 'y' if default else 'n').lower()
-        return got.startswith('y')
+        return self.ask(f'{question} (y/n)', 'y' if default else 'n').lower().startswith('y')
 
     def run(self, argv, **kw):
         return subprocess.run(argv, capture_output=True, text=True, **kw)
+
+    def cred_run(self, *argv, **kw):
+        """The credential helper, working in the leader's local/."""
+        return self.run([sys.executable, self.cred, *argv], env={**os.environ, 'JOBDESK_DIR': self.local}, **kw)
 
     # ---- the steps
 
@@ -78,7 +81,7 @@ class Setup:
         for tool, why, needed in (
             ('claude', 'Claude Code: the leader runs in it', True),
             ('python3', 'the credential store and the Copilot bridge', True),
-            ('git', 'worktrees for jobs that change code', True),
+            ('git', 'projects, worktrees for jobs that change code', True),
             ('gh', 'the GitHub tools', False),
             ('curl', 'http tools (Jira, Confluence, service APIs)', False),
             ('jq', 'trimming http tool answers', False),
@@ -90,20 +93,37 @@ class Setup:
                 self.say('✗' if needed else '!', f'{tool} not found: needed for {why}')
         self.copilot = bool(shutil.which('copilot'))
         self.say('✓' if self.copilot else '!', 'Copilot CLI found: jobs can run on Copilot too' if self.copilot else 'Copilot CLI not found: jobs run on Claude only')
-        b = self.run([sys.executable, self.cred, 'backend'])
-        backend = b.stdout.strip() or '?'
-        where = {'keychain': 'the macOS Keychain', 'secret': 'the Secret Service (your keyring)', 'vault': 'an encrypted file, ~/.claude/jobdesk/vault.json'}.get(backend, backend)
-        self.say('✓', f'credential store: {where}')
-        self.backend = backend
         for mod in MODS:
-            v = self.run(['claude', 'plugin', 'validate', os.path.join(ROOT, 'mods', mod)]) if shutil.which('claude') else None
-            if v is None:
+            if not shutil.which('claude'):
+                break
+            v = self.run(['claude', 'plugin', 'validate', os.path.join(REPO, 'mods', mod)])
+            self.say('✓' if v.returncode == 0 else '✗', f'{mod} validates' if v.returncode == 0 else f'{mod} does not validate: {(v.stdout + v.stderr).strip().splitlines()[-1:]}')
+
+    def carry_over(self):
+        """What an earlier version kept in ~/.claude/jobdesk, copied into local/ where local/ lacks it."""
+        old = os.path.join(os.path.expanduser('~'), '.claude', 'jobdesk')
+        if os.path.realpath(old) == os.path.realpath(self.local) or not os.path.isdir(old):
+            return
+        copied = []
+        for name in CARRIED:
+            src, dst = os.path.join(old, name), os.path.join(self.local, name)
+            if not os.path.exists(src) or os.path.exists(dst):
                 continue
-            ok = v.returncode == 0
-            self.say('✓' if ok else '✗', f'{mod} validates' if ok else f'{mod} does not validate: {(v.stdout + v.stderr).strip().splitlines()[-1:]}')
+            os.makedirs(self.local, mode=0o700, exist_ok=True)
+            (shutil.copytree if os.path.isdir(src) else shutil.copy2)(src, dst)
+            copied.append(name)
+        if copied:
+            self.say('✓', f'copied from ~/.claude/jobdesk into local/: {", ".join(copied)} (the old folder stays)')
+
+    def store_status(self):
+        os.makedirs(self.local, mode=0o700, exist_ok=True)
+        os.chmod(self.local, 0o700)
+        b = self.cred_run('backend').stdout.strip() or '?'
+        where = {'keychain': 'the macOS Keychain', 'secret': 'the Secret Service (your keyring)', 'vault': 'an encrypted file, local/vault.json'}.get(b, b)
+        self.say('✓', f'credential store: {where}')
 
     def write_config(self):
-        print('\nYour settings: ~/.claude/jobdesk/config.json')
+        print('\nYour settings: local/config.json')
         exists = os.path.exists(self.config_path)
         config = {}
         if exists:
@@ -142,7 +162,7 @@ class Setup:
         return config
 
     def save(self, config):
-        os.makedirs(self.dir, mode=0o700, exist_ok=True)
+        os.makedirs(self.local, mode=0o700, exist_ok=True)
         tmp = self.config_path + '.tmp'
         with open(tmp, 'w') as f:
             json.dump(config, f, indent=2)
@@ -153,10 +173,10 @@ class Setup:
         """For each core system: its plain settings into the config, its secrets into the credential store."""
         print('\nSystems the core tools reach (GitHub uses the gh login)')
         env = dict(config.get('env', {}))
-        stored = set(self.run([sys.executable, self.cred, 'list']).stdout.split())
+        stored = set(self.cred_run('list').stdout.split())
         changed = False
         for file, label in SYSTEMS.items():
-            names = needs_of(os.path.join(ROOT, 'mods', 'jobdesk', 'toolbox', file))
+            names = needs_of(os.path.join(REPO, 'mods', 'jobdesk', 'toolbox', file))
             settings = [n for n in names if not SECRET.search(n)]
             secrets = [n for n in names if SECRET.search(n)]
             missing = [n for n in settings if not env.get(n)] + [n for n in secrets if n not in stored]
@@ -179,7 +199,7 @@ class Setup:
                     if not value:
                         self.say('!', f'{n} not stored: nothing typed')
                         continue
-                    r = self.run([sys.executable, self.cred, 'set', n], input=value)
+                    r = self.cred_run('set', n, input=value)
                     self.say('✓' if r.returncode == 0 else '✗', f'{n} stored' if r.returncode == 0 else f'{n} not stored')
         if changed:
             self.save({**config, 'env': env})
@@ -188,7 +208,7 @@ class Setup:
     def add_projects(self):
         """Projects for the leader: projects/<name>/project.json, onboarded at the leader's next start."""
         print('\nProjects the leader works on')
-        root = os.path.join(ROOT, 'projects')
+        root = os.path.join(self.root, 'projects')
         known = {}
         if os.path.isdir(root):
             for name in sorted(os.listdir(root)):
@@ -199,16 +219,18 @@ class Setup:
                     pass
         for path, name in known.items():
             self.say('✓', f'{name}: {path}')
-        paths = list(self.o.project or [])
+        wanted = list(self.o.project or [])
         if self.ask_ok:
-            print('  Folders of projects to add, one per line (an empty line ends):')
+            print('  Projects to add: a folder, or a git URL to clone into repos/ (an empty line ends):')
             while True:
-                got = self.ask('project folder')
+                got = self.ask('project')
                 if not got:
                     break
-                paths.append(got)
-        for raw in paths:
-            path = os.path.realpath(os.path.expanduser(raw))
+                wanted.append(got)
+        for raw in wanted:
+            path = self.clone(raw) if GIT_URL.match(raw) else os.path.realpath(os.path.expanduser(raw))
+            if path is None:
+                continue
             if not os.path.isdir(path):
                 self.say('✗', f'{raw}: no such folder')
                 continue
@@ -216,8 +238,9 @@ class Setup:
                 self.say('✓', f'{known[path]}: already a project')
                 continue
             name = project_name(path)
+            base, n = name, 2
             while os.path.exists(os.path.join(root, name)):
-                name = f'{name[:28]}-{len(known) + 2}'
+                name, n = f'{base[:28]}-{n}', n + 1
             os.makedirs(os.path.join(root, name), exist_ok=True)
             with open(os.path.join(root, name, 'project.json'), 'w') as f:
                 json.dump({'path': path, 'onboarding': 'pending'}, f, indent=2)
@@ -225,40 +248,20 @@ class Setup:
             known[path] = name
             self.say('✓', f'{name}: {path} (the leader scans it and onboards it when it starts)')
         if not known:
-            self.say('!', 'no projects yet: add some with ./setup.sh --project PATH, or ask the leader to add one')
+            self.say('!', 'no projects yet: ./setup.sh --project <folder or git URL>, or ask the leader to add one')
 
-    def install_launcher(self):
-        print('\nThe leader')
-        os.makedirs(self.o.bin_dir, exist_ok=True)
-        path = os.path.join(self.o.bin_dir, 'claude-leader')
-        dirs = ' '.join(f'--plugin-dir "{os.path.join(ROOT, "mods", m)}"' for m in MODS)
-        with open(path, 'w') as f:
-            f.write(f'#!/usr/bin/env bash\n# Written by {os.path.join(ROOT, "setup.sh")}: the leader, in that folder, with jobdesk and reviewdesk from it.\ncd "{ROOT}" || exit 1\nexec claude {dirs} "$@"\n')
-        os.chmod(path, 0o755)
-        self.say('✓', f'claude-leader installed: {path}')
-        on_path = os.path.realpath(self.o.bin_dir) in [os.path.realpath(p) for p in os.environ.get('PATH', '').split(os.pathsep) if p]
-        if not on_path:
-            self.say('!', f'{self.o.bin_dir} is not on your PATH: add it, or run {path} directly')
-
-    def install_global(self):
-        print('\nEvery Claude Code session (--global)')
-        add = self.run(['claude', 'plugin', 'marketplace', 'add', ROOT])
-        self.say('✓' if add.returncode == 0 else '✗', 'marketplace added: this folder' if add.returncode == 0 else f'marketplace not added: {(add.stdout + add.stderr).strip()[-200:]}')
-        for mod in MODS:
-            r = self.run(['claude', 'plugin', 'install', f'{mod}@{MARKETPLACE}', '--scope', 'user'])
-            self.say('✓' if r.returncode == 0 else '✗', f'{mod} installed for every session' if r.returncode == 0 else f'{mod} not installed: {(r.stdout + r.stderr).strip()[-200:]}')
-
-    def uninstall(self):
-        path = os.path.join(self.o.bin_dir, 'claude-leader')
-        if os.path.exists(path):
-            os.remove(path)
-            self.say('✓', f'removed {path}')
-        if self.o.global_:
-            for mod in MODS:
-                self.run(['claude', 'plugin', 'uninstall', f'{mod}@{MARKETPLACE}'])
-            self.run(['claude', 'plugin', 'marketplace', 'remove', MARKETPLACE])
-            self.say('✓', 'global install removed')
-        self.say('✓', 'your config (~/.claude/jobdesk/config.json) and credentials are kept')
+    def clone(self, url):
+        """A project's repo cloned into repos/<name> in the leader's folder: its path, or None when it failed."""
+        into = os.path.join(self.root, 'repos', project_name(re.sub(r'\.git$', '', url.rstrip('/'))))
+        if os.path.isdir(into):
+            return into
+        os.makedirs(os.path.dirname(into), exist_ok=True)
+        r = self.run(['git', 'clone', url, into])
+        if r.returncode != 0:
+            self.say('✗', f'{url}: could not clone ({(r.stderr.strip().splitlines() or ["?"])[-1]})')
+            return None
+        self.say('✓', f'cloned {url} into repos/{os.path.basename(into)}')
+        return into
 
 
 def project_name(path):
@@ -282,31 +285,25 @@ def needs_of(path):
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(description='Sets up the lead session: ./setup.sh')
+    p = argparse.ArgumentParser(description='Sets up the leader: ./setup.sh, then ./leader')
     p.add_argument('--yes', action='store_true', help='take every default, ask nothing')
-    p.add_argument('--global', dest='global_', action='store_true', help='install the mods into every Claude Code session')
     p.add_argument('--reconfigure', action='store_true', help='ask the config questions again')
-    p.add_argument('--uninstall', action='store_true', help='remove claude-leader (and the global install with --global)')
-    p.add_argument('--bin-dir', default=os.path.join(os.path.expanduser('~'), '.local', 'bin'))
-    p.add_argument('--project', action='append', metavar='PATH', help='a project folder to add (repeat for more)')
+    p.add_argument('--project', action='append', metavar='PATH|URL', help='a project to add: a folder, or a git URL cloned into repos/ (repeat for more)')
+    p.add_argument('--root', default=REPO, help=argparse.SUPPRESS)  # where local/, projects/ and repos/ go: the repo (tests use another)
     o = p.parse_args(argv)
     s = Setup(o)
-    if o.uninstall:
-        s.uninstall()
-        return 0
     s.check_machine()
     if not shutil.which('claude') or not shutil.which('git'):
         print('\nInstall what is missing above, then run ./setup.sh again.')
         return 1
+    s.carry_over()
+    s.store_status()
     config = s.write_config()
     s.connect_systems(config)
     s.add_projects()
-    s.install_launcher()
-    if o.global_:
-        s.install_global()
-    print(f'\n{"Done" if not s.problems else f"Done, with {s.problems} problem(s) above"}. Start the leader, from anywhere:')
-    print('  claude-leader')
-    print('Then: /jobdesk doctor checks everything from inside; "add the project ~/work/app" or /project add <path> adds one;')
+    print(f'\n{"Done" if not s.problems else f"Done, with {s.problems} problem(s) above"}. Start the leader from this folder, each morning:')
+    print('  ./leader')
+    print('Then: /jobdesk doctor checks everything from inside; "add the project ~/work/app" or /project add <path or URL> adds one;')
     print('"on app, find out why invoices are slow" delegates a job.')
     return 0 if not s.problems else 1
 

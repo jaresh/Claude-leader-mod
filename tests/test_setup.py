@@ -1,23 +1,24 @@
-"""Tests for ./setup.sh, standard library only: python3 -m unittest discover -s tests
+"""Tests for ./setup.sh and ./leader, standard library only: python3 -m unittest discover -s tests
 
-Each runs in a throwaway HOME with a stand-in `claude` on PATH that records how
-it was called, and the vault backend, so nothing real is installed or stored.
+Each runs with a throwaway HOME and leader folder (setup's hidden --root), a stand-in
+`claude` on PATH that records how it was called, so nothing real is installed or stored.
 """
 import importlib.util, json, os, shutil, stat, subprocess, sys, tempfile, unittest
 from unittest import mock
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SETUP = os.path.join(ROOT, 'setup.sh')
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SETUP = os.path.join(REPO, 'setup.sh')
+LEADER = os.path.join(REPO, 'leader')
 
 FAKE_CLAUDE = r'''#!/usr/bin/env python3
 import json, os, sys
 with open(os.environ['FAKE_LOG'], 'a') as f:
-    f.write(json.dumps(sys.argv[1:]) + '\n')
+    f.write(json.dumps({'argv': sys.argv[1:], 'cwd': os.getcwd()}) + '\n')
 '''
 
 
 def load_setup():
-    spec = importlib.util.spec_from_file_location('jobdesk_setup', os.path.join(ROOT, 'tools', 'setup.py'))
+    spec = importlib.util.spec_from_file_location('jobdesk_setup', os.path.join(REPO, 'tools', 'setup.py'))
     m = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(m)
     return m
@@ -25,25 +26,22 @@ def load_setup():
 
 class Base(unittest.TestCase):
     def setUp(self):
-        self.home = tempfile.mkdtemp(prefix='jds-')
-        self.bin = os.path.join(self.home, 'tools-bin')
-        self.out = os.path.join(self.home, 'out-bin')
-        self.log = os.path.join(self.home, 'claude.log')
-        os.makedirs(self.bin)
+        self.tmp = tempfile.mkdtemp(prefix='jds-')
+        self.home = os.path.join(self.tmp, 'home')
+        self.root = os.path.join(self.tmp, 'leader')
+        self.bin = os.path.join(self.tmp, 'bin')
+        self.log = os.path.join(self.tmp, 'claude.log')
+        for d in (self.home, self.root, self.bin):
+            os.makedirs(d)
         self.tool('claude', FAKE_CLAUDE)
         # PATH holds only this folder: the stand-in claude, and links to exactly the real tools allowed.
         # (A system folder would bring every tool in it, a real claude or copilot included.)
         for t in ('python3', 'git', 'bash', 'env', 'dirname'):
             os.symlink(shutil.which(t), os.path.join(self.bin, t))
-        self.env = {
-            'HOME': self.home,
-            'PATH': self.bin,
-            'FAKE_LOG': self.log,
-            'JOBDESK_CRED_BACKEND': 'vault',
-        }
+        self.env = {'HOME': self.home, 'PATH': self.bin, 'FAKE_LOG': self.log, 'JOBDESK_CRED_BACKEND': 'vault'}
 
     def tearDown(self):
-        shutil.rmtree(self.home, ignore_errors=True)
+        shutil.rmtree(self.tmp, ignore_errors=True)
 
     def tool(self, name, text='#!/bin/sh\nexit 0\n'):
         path = os.path.join(self.bin, name)
@@ -52,7 +50,7 @@ class Base(unittest.TestCase):
         os.chmod(path, 0o755)
 
     def setup_sh(self, *argv):
-        return subprocess.run([SETUP, '--bin-dir', self.out, *argv], capture_output=True, text=True, env=self.env, stdin=subprocess.DEVNULL, timeout=120)
+        return subprocess.run([SETUP, '--root', self.root, *argv], capture_output=True, text=True, env=self.env, stdin=subprocess.DEVNULL, timeout=120)
 
     def calls(self):
         if not os.path.exists(self.log):
@@ -60,80 +58,67 @@ class Base(unittest.TestCase):
         with open(self.log) as f:
             return [json.loads(l) for l in f]
 
-    def config(self):
-        with open(os.path.join(self.home, '.claude', 'jobdesk', 'config.json')) as f:
+    def read(self, *parts):
+        with open(os.path.join(self.root, *parts)) as f:
             return json.load(f)
 
 
 class Setup(Base):
-    def test_one_command_sets_up_the_leader(self):
+    def test_one_command_sets_up_the_leader_in_its_folder_and_nothing_outside(self):
         r = self.setup_sh('--yes')
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        # The launcher: Claude Code with both mods from this folder, passing its arguments on.
-        launcher = os.path.join(self.out, 'claude-leader')
-        self.assertTrue(os.stat(launcher).st_mode & stat.S_IXUSR)
-        with open(launcher) as f:
-            text = f.read()
-        # It starts the leader in this folder, wherever it is run from.
-        self.assertIn(f'cd "{ROOT}" || exit 1\nexec claude --plugin-dir "{ROOT}/mods/jobdesk" --plugin-dir "{ROOT}/mods/reviewdesk" "$@"', text)
-        # The config, with no Copilot section when Copilot is not installed.
-        c = self.config()
+        c = self.read('local', 'config.json')
         self.assertEqual(c['budgets'], {'claude': {'daily': 0, 'monthly': 0}, 'switchAt': 0.7})
         self.assertEqual(c['parallel'], {'claude': 3})
         self.assertEqual(c['leader'], {'model': 'claude-haiku-5-5', 'effort': 'medium', 'compactAt': 140000, 'idleMinutes': 5})
         self.assertEqual((c['worktrees'], c['digest'], c['env']), (True, '18:00', {}))
-        self.assertEqual(stat.S_IMODE(os.stat(os.path.join(self.home, '.claude', 'jobdesk')).st_mode), 0o700)
-        # Both mods were validated; nothing was installed for every session.
-        self.assertEqual(self.calls(), [['plugin', 'validate', f'{ROOT}/mods/jobdesk'], ['plugin', 'validate', f'{ROOT}/mods/reviewdesk']])
-        self.assertIn('Copilot CLI not found', r.stdout)
-        self.assertIn('is not on your PATH', r.stdout)
+        self.assertEqual(stat.S_IMODE(os.stat(os.path.join(self.root, 'local')).st_mode), 0o700)
+        # Nothing was written to HOME, and nothing was installed into Claude Code: both mods were only validated.
+        self.assertEqual(os.listdir(self.home), [])
+        self.assertEqual([c['argv'] for c in self.calls()], [['plugin', 'validate', f'{REPO}/mods/jobdesk'], ['plugin', 'validate', f'{REPO}/mods/reviewdesk']])
+        self.assertIn('./leader', r.stdout)
+        self.assertIn('credential store: an encrypted file, local/vault.json', r.stdout)
 
     def test_with_copilot_installed_its_limits_and_slots_are_set_up(self):
         self.tool('copilot')
         self.assertEqual(self.setup_sh('--yes').returncode, 0)
-        c = self.config()
+        c = self.read('local', 'config.json')
         self.assertEqual(c['budgets']['copilot'], {'monthly': 0, 'creditUsd': 0.01})
         self.assertEqual(c['parallel'], {'claude': 3, 'copilot': 2})
 
     def test_a_second_run_keeps_the_config_and_reconfigure_keeps_your_values(self):
         self.setup_sh('--yes')
-        path = os.path.join(self.home, '.claude', 'jobdesk', 'config.json')
-        c = self.config()
+        c = self.read('local', 'config.json')
         c['budgets']['claude']['daily'] = 30
         c['env'] = {'JIRA_URL': 'https://acme.atlassian.net'}
         c['mine'] = 'kept'
-        with open(path, 'w') as f:
+        with open(os.path.join(self.root, 'local', 'config.json'), 'w') as f:
             json.dump(c, f)
-        r = self.setup_sh('--yes')
-        self.assertIn('kept as it is', r.stdout)
-        self.assertEqual(self.config(), c)
-        # Asked again (here with the defaults, which are your answers): your values and your own keys stay.
+        self.assertIn('kept as it is', self.setup_sh('--yes').stdout)
+        self.assertEqual(self.read('local', 'config.json'), c)
         self.setup_sh('--yes', '--reconfigure')
-        again = self.config()
+        again = self.read('local', 'config.json')
         self.assertEqual((again['budgets']['claude']['daily'], again['env'], again['mine']), (30, {'JIRA_URL': 'https://acme.atlassian.net'}, 'kept'))
 
-    def test_global_installs_for_every_session_and_uninstall_takes_it_back(self):
-        self.assertEqual(self.setup_sh('--yes', '--global').returncode, 0)
-        calls = self.calls()
-        self.assertIn(['plugin', 'marketplace', 'add', ROOT], calls)
-        self.assertIn(['plugin', 'install', 'jobdesk@claude-leader-mod', '--scope', 'user'], calls)
-        self.assertIn(['plugin', 'install', 'reviewdesk@claude-leader-mod', '--scope', 'user'], calls)
-        r = self.setup_sh('--uninstall', '--global')
-        self.assertEqual(r.returncode, 0)
-        self.assertFalse(os.path.exists(os.path.join(self.out, 'claude-leader')))
-        self.assertIn(['plugin', 'uninstall', 'jobdesk@claude-leader-mod'], self.calls())
-        self.assertIn(['plugin', 'marketplace', 'remove', 'claude-leader-mod'], self.calls())
-        # The config is the user's: uninstall leaves it.
-        self.assertTrue(os.path.exists(os.path.join(self.home, '.claude', 'jobdesk', 'config.json')))
+    def test_what_an_earlier_version_kept_is_copied_in_once(self):
+        old = os.path.join(self.home, '.claude', 'jobdesk')
+        os.makedirs(os.path.join(old, 'tools'))
+        for name, text in (('config.json', '{"budgets": {"claude": {"daily": 30}}}'), ('tools.json', '{"tools": []}'), ('tools/mine.json', '{"tools": []}')):
+            with open(os.path.join(old, name), 'w') as f:
+                f.write(text)
+        r = self.setup_sh('--yes')
+        self.assertIn('copied from ~/.claude/jobdesk into local/: config.json, tools.json, tools', r.stdout)
+        self.assertEqual(self.read('local', 'config.json'), {'budgets': {'claude': {'daily': 30}}})
+        self.assertTrue(os.path.exists(os.path.join(self.root, 'local', 'tools', 'mine.json')))
+        self.assertTrue(os.path.exists(os.path.join(old, 'config.json')))  # the old folder stays
+        self.assertNotIn('copied from', self.setup_sh('--yes').stdout)
 
-    def test_without_claude_it_says_what_is_missing_and_installs_nothing(self):
+    def test_without_claude_it_says_what_is_missing_and_writes_nothing(self):
         os.remove(os.path.join(self.bin, 'claude'))
         r = self.setup_sh('--yes')
         self.assertEqual(r.returncode, 1)
         self.assertIn('✗ claude not found', r.stdout)
-        self.assertIn('Install what is missing above', r.stdout)
-        self.assertFalse(os.path.exists(os.path.join(self.out, 'claude-leader')))
-        self.assertFalse(os.path.exists(os.path.join(self.home, '.claude', 'jobdesk', 'config.json')))
+        self.assertEqual(os.listdir(self.root), [])
 
     def test_without_python_the_wrapper_says_so(self):
         os.remove(os.path.join(self.bin, 'python3'))
@@ -142,38 +127,67 @@ class Setup(Base):
         self.assertIn('python3 not found', r.stderr)
 
 
+class Leader(Base):
+    """./leader starts Claude Code in the leader's folder, with both mods from it, wherever it is run from."""
+
+    def copy(self, with_config):
+        # A copy of the launcher in a leader folder of the test's own: the repo's local/ is the user's.
+        root = os.path.join(self.tmp, 'repo')
+        os.makedirs(os.path.join(root, 'local'))
+        shutil.copy(LEADER, root)
+        if with_config:
+            with open(os.path.join(root, 'local', 'config.json'), 'w') as f:
+                f.write('{}')
+        return root
+
+    def test_it_starts_claude_in_its_folder_once_set_up(self):
+        root = self.copy(with_config=False)
+        r = subprocess.run([os.path.join(root, 'leader')], capture_output=True, text=True, env=self.env, cwd=self.tmp)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('run ./setup.sh here first', r.stderr)
+        self.assertEqual(self.calls(), [])
+        with open(os.path.join(root, 'local', 'config.json'), 'w') as f:
+            f.write('{}')
+        r = subprocess.run([os.path.join(root, 'leader'), '--continue'], capture_output=True, text=True, env=self.env, cwd=self.home)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls(), [{'argv': ['--plugin-dir', f'{root}/mods/jobdesk', '--plugin-dir', f'{root}/mods/reviewdesk', '--continue'], 'cwd': root}])
+
+
 class Projects(Base):
-    """Projects added at setup: a project file in the leader's projects/, onboarded when the leader starts."""
-
-    def setUp(self):
-        super().setUp()
-        self.made = []
-
-    def tearDown(self):
-        # The projects folder is the leader repo's own: remove only what a test added.
-        for name in self.made:
-            shutil.rmtree(os.path.join(ROOT, 'projects', name), ignore_errors=True)
-        super().tearDown()
+    """Projects added at setup: a project file in projects/, onboarded when the leader starts."""
 
     def project(self, name):
-        with open(os.path.join(ROOT, 'projects', name, 'project.json')) as f:
-            return json.load(f)
+        return self.read('projects', name, 'project.json')
 
-    def test_projects_are_added_once_each_and_unknown_folders_refused(self):
-        work = os.path.join(self.home, 'work')
-        for d in ('Invoice App', 'zz-jobdesk-test-shop'):
-            os.makedirs(os.path.join(work, d))
-        app = os.path.join(work, 'Invoice App')
-        shop = os.path.join(work, 'zz-jobdesk-test-shop')
-        self.made += ['invoice-app', 'zz-jobdesk-test-shop']
+    def test_folders_are_added_once_each_and_unknown_folders_refused(self):
+        work = os.path.join(self.tmp, 'work')
+        app, shop = os.path.join(work, 'Invoice App'), os.path.join(work, 'shop')
+        os.makedirs(app)
+        os.makedirs(shop)
         r = self.setup_sh('--yes', '--project', app, '--project', shop, '--project', os.path.join(work, 'nope'))
         self.assertEqual(r.returncode, 1, r.stdout)  # the missing folder is a problem worth the exit code
         self.assertEqual(self.project('invoice-app'), {'path': os.path.realpath(app), 'onboarding': 'pending'})
-        self.assertEqual(self.project('zz-jobdesk-test-shop')['path'], os.path.realpath(shop))
+        self.assertEqual(self.project('shop')['path'], os.path.realpath(shop))
         self.assertIn('no such folder', r.stdout)
         again = self.setup_sh('--yes', '--project', app)
         self.assertIn('invoice-app: already a project', again.stdout)
-        self.assertFalse(any(n.startswith('invoice-app-') for n in os.listdir(os.path.join(ROOT, 'projects'))))
+        self.assertEqual(sorted(os.listdir(os.path.join(self.root, 'projects'))), ['invoice-app', 'shop'])
+        # Another folder of the same name gets a name of its own.
+        other = os.path.join(self.tmp, 'elsewhere', 'shop')
+        os.makedirs(other)
+        self.setup_sh('--yes', '--project', other)
+        self.assertEqual(self.project('shop-2')['path'], os.path.realpath(other))
+
+    def test_a_git_url_is_cloned_into_repos(self):
+        origin = os.path.join(self.tmp, 'origin', 'billing.git')
+        subprocess.run(['git', 'init', '-q', '--bare', origin], check=True)
+        r = self.setup_sh('--yes', '--project', f'file://{origin}')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        into = os.path.join(self.root, 'repos', 'billing')
+        self.assertTrue(os.path.isdir(os.path.join(into, '.git')))
+        self.assertEqual(self.project('billing'), {'path': os.path.realpath(into), 'onboarding': 'pending'})
+        bad = self.setup_sh('--yes', '--project', f'file://{self.tmp}/none.git')
+        self.assertIn('could not clone', bad.stdout)
 
     def test_the_names_match_the_leaders(self):
         m = load_setup()
@@ -187,20 +201,21 @@ class Systems(Base):
 
     def test_settings_go_to_the_config_and_secrets_to_the_store(self):
         m = load_setup()
-        self.assertEqual(m.needs_of(os.path.join(ROOT, 'mods', 'jobdesk', 'toolbox', 'jira.json')), ['JIRA_URL', 'JIRA_EMAIL', 'JIRA_TOKEN'])
+        self.assertEqual(m.needs_of(os.path.join(REPO, 'mods', 'jobdesk', 'toolbox', 'jira.json')), ['JIRA_URL', 'JIRA_EMAIL', 'JIRA_TOKEN'])
         self.assertEqual([n for n in ['JIRA_URL', 'JIRA_EMAIL', 'JIRA_TOKEN', 'X_API_KEY', 'DB_PASSWORD', 'TOKEN_URL'] if m.SECRET.search(n)], ['JIRA_TOKEN', 'X_API_KEY', 'DB_PASSWORD'])
         with mock.patch.dict(os.environ, self.env, clear=True):
-            s = m.Setup(mock.Mock(yes=False, reconfigure=False, bin_dir=self.out))
+            s = m.Setup(mock.Mock(yes=False, reconfigure=False, root=self.root, project=None))
             s.ask_ok = True
             config = {'env': {}}
-            os.makedirs(s.dir, exist_ok=True)
+            os.makedirs(s.local, exist_ok=True)
             answers = iter(['y', 'https://acme.atlassian.net', 'me@example.com', 'n', 'n', 'n'])
             with mock.patch('builtins.input', lambda prompt='': next(answers)), mock.patch.object(m.getpass, 'getpass', lambda prompt='': 's3cr3t-token'):
                 s.connect_systems(config)
-            self.assertEqual(self.config()['env'], {'JIRA_URL': 'https://acme.atlassian.net', 'JIRA_EMAIL': 'me@example.com'})
-            self.assertNotIn('s3cr3t-token', json.dumps(self.config()))
-            got = subprocess.run([sys.executable, s.cred, 'get', 'JIRA_TOKEN'], capture_output=True, text=True, env=self.env)
-            self.assertEqual(got.stdout, 's3cr3t-token')
+            self.assertEqual(self.read('local', 'config.json')['env'], {'JIRA_URL': 'https://acme.atlassian.net', 'JIRA_EMAIL': 'me@example.com'})
+            self.assertNotIn('s3cr3t-token', json.dumps(self.read('local', 'config.json')))
+            # The token is in the leader's own store, in local/.
+            self.assertEqual(s.cred_run('get', 'JIRA_TOKEN').stdout, 's3cr3t-token')
+            self.assertTrue(os.path.exists(os.path.join(self.root, 'local', 'vault.json')))
 
 
 if __name__ == '__main__':
