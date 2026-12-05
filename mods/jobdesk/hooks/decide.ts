@@ -2,7 +2,7 @@
 // the record a finished job leaves in the retro queue, a retro's proposals
 // and how accepted ones change the workflows file.
 
-import type { Ask, AutoGate, GateStat, Job, Kind, Option, Phase, Proposal, RetroRecord, Workflows } from '../types'
+import type { Ask, AskType, AutoGate, GateStat, Job, Kind, Option, Phase, Proposal, RetroRecord, Workflows } from '../types'
 import { toolOf, toolSummary } from './toolbox'
 
 /** The phases one run covers: from `from` up to and including the first gate. */
@@ -268,4 +268,31 @@ export function proposalLine(p: Proposal): string {
   if (p.type === 'auto-gate') return `auto-approve ${p.kind} at ${p.phase} with the worker's recommended option`
   if (p.type === 'worker-guidance') return `workers (${p.scope || 'all'}): ${p.text}`
   return `leader: ${p.text}`
+}
+
+/** A job's phases in one line: ✓ done, ◐ running, ⏸ waiting, ○ to come. */
+export function chain(job: Job): string {
+  const end = afterGate(job.phases, job.phase)
+  return job.phases
+    .map((p, i) => {
+      if (job.status === 'done' || i < job.phase) return `${p.name} ✓`
+      if (i >= end) return `${p.name} ○`
+      if (job.status === 'needs-input' && i === end - 1) return `${p.name} ⏸`
+      if (job.status === 'running') return `${p.name} ◐`
+      if (job.status === 'needs-input') return `${p.name} ✓`
+      return i === job.phase ? `${p.name} ✗` : `${p.name} ○`
+    })
+    .join(' → ')
+}
+
+/** What a worker's final text asks or says: a <job-input> gate or question, or <job-done>. */
+export function parseReport(text: string): { ask?: { type: AskType; text: string; options: Option[] }; done?: string } {
+  const input = /<job-input(?:\s+type="([a-z-]+)")?\s*>([\s\S]*?)<\/job-input>/.exec(text)
+  if (input) {
+    const type = (['plan-approval', 'review', 'question'] as const).find(t => t === input[1]) ?? 'question'
+    return { ask: { type, ...parseAsk(input[2] ?? '') } }
+  }
+  const done = /<job-done>([\s\S]*?)<\/job-done>/.exec(text)
+  if (done) return { done: (done[1] ?? '').trim() }
+  return {}
 }

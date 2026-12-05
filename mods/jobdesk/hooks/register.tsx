@@ -1,13 +1,16 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { Answer, Ask, AskType, Budget, CredPolicy, Creds, Job, Kind, KindName, Layer, Leader, LogEntry, Option, RetroRecord, Toolbox, ToolDef, ToolFile, Workflows } from '../types'
+import type { Answer, Ask, Budget, CredPolicy, Creds, Job, Kind, KindName, Layer, Leader, LogEntry, Option, RetroRecord, Toolbox, ToolDef, ToolFile, Workflows } from '../types'
 import { addSpend, brief, copilotCost, dayKey, describe, emptyLedger, newSpend, parseBudgets, route, RUNNERS, setSpent, standing, toUsd } from './budget'
 import type { Ledger, Runner } from './budget'
+import { hostOf, mayUse, redact } from './credentials'
+import { leadSettings } from './leader'
+import type { LeadSettings } from './leader'
 import { busy, parseSlots, readiness, slotsFor } from './queue'
 import { bridgeConfig, COPILOT_PROTOCOL, copilotArgv, copilotEnv, phaseLine, sessionOf } from './copilot'
-import { afterGate, applyProposals, autoGateFor, choices, gateStats, phaseNow, tierDown, parseAsk, parseProposals, pickOf, proposalLine, recordOf, segment } from './decide'
-import { countOp, mergeLayers, missingEnv, parseToolFile, repeatedOps, schemaOf, TOOL_PREFIX, toolArgv, toolSummary, upsertTool } from './toolbox'
+import { afterGate, applyProposals, autoGateFor, chain, choices, gateStats, parseProposals, parseReport, phaseNow, pickOf, proposalLine, recordOf, segment, tierDown } from './decide'
+import { countOp, mergeLayers, missingEnv, parseToolFile, repeatedOps, schemaOf, TOOL_PREFIX, toolArgv, upsertTool } from './toolbox'
 
 // jobdesk: the leader session hands typed jobs to worker subagents. Each kind
 // has a workflow of phases; a phase with a gate stops the job until the owner
@@ -59,27 +62,12 @@ const CRED_READS = /jobdesk-cred\S*\s+get\b|find-generic-password|secret-tool\s+
  *   compactAt    compact right after a turn that leaves this much context (0 = never)
  *   idleMinutes  compact after this long idle (0 = never), once it holds idleMinTokens
  */
-type LeadSettings = { model: string; effort?: Effort; compactAt: number; idleMinutes: number; idleMinTokens: number }
-type Effort = 'low' | 'medium' | 'high' | 'xhigh' | 'max'
-const EFFORTS: readonly Effort[] = ['low', 'medium', 'high', 'xhigh', 'max']
 const LEAD_DEFAULTS: LeadSettings = { model: 'claude-haiku-5-5', compactAt: 140_000, idleMinutes: 5, idleMinTokens: 40_000 }
 const LEAD: LeadSettings = { ...LEAD_DEFAULTS }
 
 /** A request over this much context, which compaction should have prevented, goes to the session's own model. */
 const overCeiling = (tokens: number) => LEAD.compactAt > 0 && tokens > LEAD.compactAt * 1.25
 
-/** The developer's `leader` settings over the defaults; unknown or out-of-range values are ignored. */
-export function leadSettings(defaults: LeadSettings, raw: unknown): LeadSettings {
-  const r = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>
-  const n = (v: unknown, min: number) => (typeof v === 'number' && Number.isFinite(v) && v >= min ? v : undefined)
-  return {
-    model: typeof r.model === 'string' ? r.model.trim() : defaults.model,
-    effort: EFFORTS.includes(r.effort as Effort) ? (r.effort as Effort) : defaults.effort,
-    compactAt: n(r.compactAt, 0) ?? defaults.compactAt,
-    idleMinutes: n(r.idleMinutes, 0) ?? defaults.idleMinutes,
-    idleMinTokens: n(r.idleMinTokens, 0) ?? defaults.idleMinTokens,
-  }
-}
 // A worker past this many tokens of context is not forked for its next run: a fresh one starts with a short handoff.
 const FORK = { maxTokens: 80_000 }
 
@@ -89,7 +77,7 @@ async function addLog($: EngineInterface, kind: LogEntry['kind'], text: string, 
 }
 
 /** The built-in kinds; a retro may change them or add more in the workflows file. */
-export const KINDS: Record<KindName, Kind> = {
+const KINDS: Record<KindName, Kind> = {
   implementation: {
     about: 'change code in the repo, verify it, and have it reviewed',
     phases: [
@@ -139,33 +127,8 @@ const WRITE_TOOLS = new Set(['Edit', 'Write', 'NotebookEdit'])
 // Anything that reaches outside the machine waits for the owner.
 const OUTWARD = /\bgit\s+push\b|\bgh\s+(pr|issue|release|api)\b|\bcurl\b.*\s-X\s*(POST|PUT|PATCH|DELETE)/
 
-export function chain(job: Job): string {
-  const end = afterGate(job.phases, job.phase)
-  return job.phases
-    .map((p, i) => {
-      if (job.status === 'done' || i < job.phase) return `${p.name} ✓`
-      if (i >= end) return `${p.name} ○`
-      if (job.status === 'needs-input' && i === end - 1) return `${p.name} ⏸`
-      if (job.status === 'running') return `${p.name} ◐`
-      if (job.status === 'needs-input') return `${p.name} ✓`
-      return i === job.phase ? `${p.name} ✗` : `${p.name} ○`
-    })
-    .join(' → ')
-}
-
-export function parseReport(text: string): { ask?: { type: AskType; text: string; options: Option[] }; done?: string } {
-  const input = /<job-input(?:\s+type="([a-z-]+)")?\s*>([\s\S]*?)<\/job-input>/.exec(text)
-  if (input) {
-    const type = (['plan-approval', 'review', 'question'] as const).find(t => t === input[1]) ?? 'question'
-    return { ask: { type, ...parseAsk(input[2] ?? '') } }
-  }
-  const done = /<job-done>([\s\S]*?)<\/job-done>/.exec(text)
-  if (done) return { done: (done[1] ?? '').trim() }
-  return {}
-}
-
 /** How workers offer the owner a choice: the same for Claude and Copilot workers. */
-export const OPTIONS_RULE = `- Inside every <job-input> block, after the short text, offer 2-4 options, one per line:
+const OPTIONS_RULE = `- Inside every <job-input> block, after the short text, offer 2-4 options, one per line:
     <option recommended approve>Label — one-line trade-off</option>
   Mark exactly one option you recommend with \`recommended\`. At a plan-approval or review gate, mark the options that accept the plan or the work as it stands with \`approve\`: picking one passes the gate; any other option sends the job back to you with that choice. For a question, the options are the likely answers. The owner may also skip the options and write their own answer.`
 
@@ -456,25 +419,6 @@ async function savePolicy($: $, policy: Record<string, CredPolicy>): Promise<voi
   await update($, creds, c => ({ ...c, policy }))
 }
 
-const glob = (pattern: string, name: string) => new RegExp(`^${pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*')}$`).test(name)
-
-/** Whether `tool` may receive credential `name`: listed in its policy, or a core tool that needs it. */
-export function mayUse(policy: CredPolicy | undefined, tool: ToolDef & { layer?: Layer }, name: string): boolean {
-  if (policy?.allow?.some(p => glob(p, tool.name))) return true
-  return policy?.allow === undefined && tool.layer === 'core' && (tool.needs ?? []).includes(name)
-}
-
-/** The host an http tool calls, with the config's variables filled in; undefined when it can't be told. */
-function hostOf(tool: ToolDef, env: Record<string, string>): string | undefined {
-  if (tool.type !== 'http' || !tool.request) return undefined
-  const url = tool.request.url.replace(/\$\{([A-Z][A-Z0-9_]*)\}/g, (_, n: string) => env[n] ?? '').replace(/(?<!\$)\{[a-z][a-z0-9_]*\}/g, 'x')
-  try {
-    return new URL(url).hostname
-  } catch {
-    return undefined
-  }
-}
-
 /**
  * The credentials a tool's process gets: each variable it needs that the
  * config does not set and the store holds, when the policy lets this tool
@@ -508,13 +452,6 @@ async function credentialsFor($: $, tool: ToolDef & { layer?: Layer }): Promise<
     used.push(name)
   }
   return { env, used }
-}
-
-/** Every stored value fetched this session, cut out of text before a model sees it. */
-export function redact(text: string, known: Map<string, string>): string {
-  let out = text
-  for (const [name, value] of known) if (value.length >= 4) out = out.split(value).join(`[credential ${name}]`)
-  return out
 }
 
 function redactDeep<T>(value: T): T {
@@ -914,7 +851,7 @@ async function openBridge($: $, job: Job, tb: Toolbox): Promise<{ socket: string
 }
 
 /** One toolbox call from a Copilot worker, under a Claude worker's rules: read tools only, the credential policy, redaction. */
-export async function bridgeCall($: $, id: number, name: string, input: Record<string, unknown>): Promise<{ text: string; isError?: boolean }> {
+async function bridgeCall($: $, id: number, name: string, input: Record<string, unknown>): Promise<{ text: string; isError?: boolean }> {
   const tool = (await read($, toolbox)).tools.find(t => TOOL_PREFIX + t.name === name)
   if (!tool) return { text: `There is no toolbox tool ${name}.`, isError: true }
   if (tool.access !== 'read') {
@@ -962,7 +899,7 @@ async function noteJob($: $, id: number, phase: string, note: string): Promise<J
   return job
 }
 
-export async function startJob(
+async function startJob(
   $: $,
   kind: KindName,
   title: string,
@@ -1063,7 +1000,7 @@ async function noteQueued($: $, job: Job, note: string): Promise<void> {
 }
 
 /** Starts a retro over everything in the queue. */
-export async function startRetro($: $): Promise<string> {
+async function startRetro($: $): Promise<string> {
   const records = await read($, queue)
   if (records.length === 0) return 'The retro queue is empty: jobs join it when they finish.'
   const open = (await read($, jobs)).find(j => j.kind === 'retro' && !isEnded(j.status))
@@ -1131,7 +1068,7 @@ async function applyRetro($: $, job: Job, note: string): Promise<string> {
   return `Retro job #${job.id}: ${result}.${written.length ? ` Written to ${written.join(', ')}; review the repo files and commit them.` : ''}`
 }
 
-export type Decision = 'approve' | 'changes' | 'answer' | 'cancel'
+type Decision = 'approve' | 'changes' | 'answer' | 'cancel'
 
 function answerOf(job: Job, at: number, decision: string, option?: Option, text?: string, auto = false): Answer {
   const gate = segment(job.phases, job.phase).at(-1)?.name ?? ''
@@ -1148,7 +1085,7 @@ function answerOf(job: Job, at: number, decision: string, option?: Option, text?
  * leader. `option` (1-based) picks one of the job's options: it decides
  * approve or not by itself, and `text` rides along as a note.
  */
-export async function answerJob($: $, id: number, decision: Decision, text = '', option?: number, auto = false): Promise<string> {
+async function answerJob($: $, id: number, decision: Decision, text = '', option?: number, auto = false): Promise<string> {
   const job = (await read($, jobs)).find(j => j.id === id)
   if (!job) return `There is no job #${id}.`
   if (decision === 'cancel') {
