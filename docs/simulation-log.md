@@ -64,12 +64,15 @@ The job: run the unit tests and the build matrix and report the result. Read onl
      last in the report so the 200 characters kept on the job include it, that nothing was run.
    - *Tests:* the helper, built from Copilot's real output, and a run through the test world that
      claims a plan and exits 0.
-3. **The leader chose a gate option the owner didn't name.** *Open.*
+3. **The leader chose a gate option the owner didn't name.** *Fixed in the guidance; to check in a run.*
    - The owner said "J2 goes". The leader answered with option 2 ("Approve after rerun"), not the
      recommended one, and explained why afterwards.
    - `job_answer` says to use only a decision the owner stated. Its choice was sensible, but the owner
      never picked an option.
-   - A candidate fix: the leader's guidance to ask which option when the owner's words don't pick one.
+   - The guidance already said to pass the owner's pick, and a small leader (Haiku) still chose.
+   - *Fixed:* the guidance now says it plainly: a plain "go", "yes" or "approve" means the ★ option,
+     any other only when the owner names it, and a better idea is said and asked, not answered.
+     A test pins the wording.
 4. **A run with no usage summary is charged one premium request ($0.04).** *Open, minor.*
    - Job #1 failed before Copilot started work and printed no summary, and the ledger added $0.04
      (4 AIC). A real run printed `AI Credits 0.17`, which is $0.0017 at $0.01 an AIC.
@@ -80,11 +83,13 @@ The job: run the unit tests and the build matrix and report the result. Read onl
      on it.
    - `/jobdesk doctor` could list the models Copilot accepts, or the leader could fall back to `auto`.
 
-6. **The leader once described a job from memory, not from jobdesk's state.** *Open.*
+6. **The leader once described a job from memory, not from jobdesk's state.** *Fixed in the guidance; to check in a run.*
    - Asked about job #3, it said the job was running with a stale note, while the status line had it
      at its findings gate. The leader runs on a small model (Haiku) and seems to have skipped
      `job_status`.
-   - A candidate fix: the leader's guidance to call `job_status` before it says anything about a job.
+   - *Fixed:* the guidance now says what is remembered of a job goes stale within minutes, so the
+     leader calls `job_status` in the same turn before it tells the owner what a job is doing. A test
+     pins the wording.
 7. **Doctor passed a runner at its limit.** *Bug, fixed.*
    - `✓ spend limits: claude $117/30 day … ✖`: a tick next to a runner that takes no jobs, which the
      leader then summed up as "OK overall".

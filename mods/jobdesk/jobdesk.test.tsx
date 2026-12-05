@@ -357,6 +357,9 @@ test('finished jobs queue for a retro; the owner accepts proposals and they chan
   const composed = await $.prompt.compose({ model: 'opus', promptModel: 'opus', surfaces: ['terminal'], tools: [], outputStyle: null, traits: [] })
   expect(composed.sections.at(-1)?.text).toContain('Give each job one change.')
   expect(composed.sections.at(-1)?.text).toContain('AskUserQuestion')
+  // Two things a small leader got wrong in a real run: describing a job from memory, and answering a gate with an option the owner never picked.
+  expect(composed.sections.at(-1)?.text).toContain('call mcp__jobdesk__job_status in the same turn before you tell the owner what a job is doing')
+  expect(composed.sections.at(-1)?.text).toContain('a plain "go", "yes" or "approve" means the ★ option; any other option only when the owner names it')
   await ui.unmount()
 })
 
