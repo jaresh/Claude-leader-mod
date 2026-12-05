@@ -131,7 +131,8 @@ Secrets for toolbox tools, such as `JIRA_TOKEN` or `SERVICE_API_TOKEN`, stay enc
   - `/cred import NAME` and `/cred forget NAME` add or remove a credential.
 - **Not covered:**
   - A Copilot worker gets credentials only through toolbox tools, by way of the bridge (see [Copilot CLI jobs](#copilot-cli-jobs)). Its own shell commands run outside Claude Code's hooks: the store is kept from it by Copilot's deny flags and a blanked environment, not by jobdesk's guard.
-  - The macOS Keychain and Secret Service backends are tested only against stand-ins for `security` and `secret-tool`. Those tests check jobdesk's side: the arguments, the secret on stdin, and quoting. They don't check the real tools. The Keychain backend refuses values with a line break, because `security -i` reads one command per line. The vault backend is tested for real.
+  - The Secret Service backend was run for real on GNOME Keyring. A throwaway credential was stored, listed, read back exactly (quotes, a backslash and `$` included), seen under `service=jobdesk`, and deleted. The macOS Keychain backend is tested only against a stand-in for `security`, which checks jobdesk's side: the arguments, the secret on stdin, and quoting. It refuses values with a line break, because `security -i` reads one command per line. The vault backend is tested for real.
+  - The automatic choice uses the Secret Service only when a provider answers on the session bus. With `secret-tool` installed and no keyring running, it uses the vault.
 
 ### A stateless leader
 
