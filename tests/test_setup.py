@@ -74,7 +74,8 @@ class Setup(Base):
         self.assertTrue(os.stat(launcher).st_mode & stat.S_IXUSR)
         with open(launcher) as f:
             text = f.read()
-        self.assertIn(f'exec claude --plugin-dir "{ROOT}/mods/jobdesk" --plugin-dir "{ROOT}/mods/reviewdesk" "$@"', text)
+        # It starts the leader in this folder, wherever it is run from.
+        self.assertIn(f'cd "{ROOT}" || exit 1\nexec claude --plugin-dir "{ROOT}/mods/jobdesk" --plugin-dir "{ROOT}/mods/reviewdesk" "$@"', text)
         # The config, with no Copilot section when Copilot is not installed.
         c = self.config()
         self.assertEqual(c['budgets'], {'claude': {'daily': 0, 'monthly': 0}, 'switchAt': 0.7})
@@ -139,6 +140,46 @@ class Setup(Base):
         r = subprocess.run([os.path.join(self.bin, 'bash'), SETUP], capture_output=True, text=True, env=self.env)
         self.assertEqual(r.returncode, 1)
         self.assertIn('python3 not found', r.stderr)
+
+
+class Projects(Base):
+    """Projects added at setup: a project file in the leader's projects/, onboarded when the leader starts."""
+
+    def setUp(self):
+        super().setUp()
+        self.made = []
+
+    def tearDown(self):
+        # The projects folder is the leader repo's own: remove only what a test added.
+        for name in self.made:
+            shutil.rmtree(os.path.join(ROOT, 'projects', name), ignore_errors=True)
+        super().tearDown()
+
+    def project(self, name):
+        with open(os.path.join(ROOT, 'projects', name, 'project.json')) as f:
+            return json.load(f)
+
+    def test_projects_are_added_once_each_and_unknown_folders_refused(self):
+        work = os.path.join(self.home, 'work')
+        for d in ('Invoice App', 'zz-jobdesk-test-shop'):
+            os.makedirs(os.path.join(work, d))
+        app = os.path.join(work, 'Invoice App')
+        shop = os.path.join(work, 'zz-jobdesk-test-shop')
+        self.made += ['invoice-app', 'zz-jobdesk-test-shop']
+        r = self.setup_sh('--yes', '--project', app, '--project', shop, '--project', os.path.join(work, 'nope'))
+        self.assertEqual(r.returncode, 1, r.stdout)  # the missing folder is a problem worth the exit code
+        self.assertEqual(self.project('invoice-app'), {'path': os.path.realpath(app), 'onboarding': 'pending'})
+        self.assertEqual(self.project('zz-jobdesk-test-shop')['path'], os.path.realpath(shop))
+        self.assertIn('no such folder', r.stdout)
+        again = self.setup_sh('--yes', '--project', app)
+        self.assertIn('invoice-app: already a project', again.stdout)
+        self.assertFalse(any(n.startswith('invoice-app-') for n in os.listdir(os.path.join(ROOT, 'projects'))))
+
+    def test_the_names_match_the_leaders(self):
+        m = load_setup()
+        cases = [('/work/my-app', 'my-app'), ('/work/My App/', 'my-app'), ('/work/API_server.v2', 'api-server-v2'), ('/work/2048-game', 'p-2048-game'), ('/work/___', 'project')]
+        for path, want in cases:
+            self.assertEqual((path, m.project_name(path)), (path, want))
 
 
 class Systems(Base):
