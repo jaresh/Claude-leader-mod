@@ -103,6 +103,7 @@ export function recordOf(job: Job): RetroRecord {
     ops: job.ops,
     toolsUsed: job.toolsUsed,
     cost: job.cost,
+    ...(job.project ? { project: job.project } : {}),
     endedAt: job.updatedAt,
   }
 }

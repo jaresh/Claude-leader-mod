@@ -79,7 +79,8 @@ export type ToolFile = { tools: ToolDef[]; env?: Record<string, string>; disable
 
 /** The merged toolbox as loaded; `files` are the files it was read from. */
 export type Toolbox = {
-  tools: (ToolDef & { layer: Layer; overrides?: Layer })[]
+  /** `project`: a project's own tool, named tb_<project>_<tool>, run in that project. */
+  tools: (ToolDef & { layer: Layer; overrides?: Layer; project?: string })[]
   env: Record<string, string>
   disabled: string[]
   /** Calls answered from the cache this session. */
@@ -117,9 +118,36 @@ export type Proposal = {
   layer?: 'project' | 'personal'
 }
 
+/** What a scan of a project's top folder found. */
+export type ProjectFacts = { language?: string; about?: string; commands: { test?: string; build?: string; lint?: string } }
+
+/**
+ * A project the leader works on, from projects/<name>/ in the leader repo:
+ * project.json (path and facts), knowledge.md, workflows.json, tools.json.
+ * `onboarding`: pending until its onboarding job starts, done once its
+ * knowledge file was approved. `missing`: its folder is not on disk now.
+ */
+export type Project = {
+  name: string
+  path: string
+  about?: string
+  language?: string
+  branch?: string
+  commands?: ProjectFacts['commands']
+  scannedAt?: number
+  onboarding?: 'pending' | 'started' | 'done'
+  knowledge?: string
+  workflows?: Workflows
+  missing?: boolean
+}
+
 export type Job = {
   id: number
   kind: KindName
+  /** The project the job works on; absent, the leader's own folder. */
+  project?: string
+  /** An onboarding job's draft of the project's knowledge file, saved when the owner accepts it. */
+  knowledgeDraft?: string
   title: string
   task: string
   /** The kind's phases when the job started: a retro may change the kind later. */
@@ -196,6 +224,7 @@ export type RetroRecord = {
   toolsUsed?: Record<string, number>
   /** What the job's runs cost, estimated, in US dollars. */
   cost?: number
+  project?: string
   endedAt: number
 }
 
@@ -279,6 +308,6 @@ export type DevSettings = { cfg?: BudgetConfig; ledger: Ledger; slots?: Partial<
 
 declare module 'claude-code' {
   interface PluginState {
-    jobdesk: { jobs: Shaped<Job[]>; log: LogEntry[]; queue: RetroRecord[]; workflows: Workflows; toolbox: Toolbox; leader: Leader; creds: Creds; settings: DevSettings }
+    jobdesk: { jobs: Shaped<Job[]>; log: LogEntry[]; queue: RetroRecord[]; workflows: Workflows; toolbox: Toolbox; leader: Leader; creds: Creds; settings: DevSettings; projects: Record<string, Project> }
   }
 }

@@ -183,9 +183,20 @@ function world(on: Parameters<Parameters<typeof test>[1]>[1], seed: Record<strin
   on('env.get', (_, e) => ({ value: e.name === 'HOME' ? '/home/me' : undefined }))
   // The mod's own core toolbox is read from its root: the tests give it as CORE.
   const at = (path: string) => (path.endsWith('/toolbox/core.json') ? 'CORE' : path)
-  on('fs.exists', (_, e) => ({ value: at(e.path) in files }))
+  on('fs.exists', (_, e) => ({ value: at(e.path) in files || Object.keys(files).some(f => f.startsWith(`${e.path}/`)) }))
   on('fs.read', (_, e) => ({ value: files[at(e.path)] ?? '' }))
-  on('fs.list', (_, e) => ({ value: e.path?.endsWith('/toolbox') && 'CORE' in files ? [{ name: 'core.json', kind: 'file' as const, size: 1, mtimeMs: 0, isLink: false }] : [] }))
+  // A folder's entries: the files under it (and its sub-folders), from the seed.
+  on('fs.list', (_, e) => {
+    if (e.path?.endsWith('/toolbox')) return { value: 'CORE' in files ? [{ name: 'core.json', kind: 'file' as const, size: 1, mtimeMs: 0, isLink: false }] : [] }
+    const prefix = `${String(e.path).replace(/\/+$/, '')}/`
+    const names = new Map<string, 'file' | 'dir'>()
+    for (const f of Object.keys(files)) {
+      if (!f.startsWith(prefix)) continue
+      const [first, ...more] = f.slice(prefix.length).split('/')
+      if (first) names.set(first, more.length ? 'dir' : names.get(first) ?? 'file')
+    }
+    return { value: [...names].map(([name, kind]) => ({ name, kind, size: 1, mtimeMs: 0, isLink: false })) }
+  })
   on('fs.write', (_, e) => {
     files[e.path] = e.text
     writes.push({ path: e.path, text: e.text })
@@ -213,7 +224,7 @@ function world(on: Parameters<Parameters<typeof test>[1]>[1], seed: Record<strin
   on('ui.invalidate', () => ({ value: undefined }))
   on('session.model', () => ({ value: 'opus' }))
   on('session.usage', () => ({ value: { startedAt: 0, context: { tokens: opts.context?.tokens ?? 50_000, window: 200_000 }, rateLimits: [], ...(opts.spend ? { cost: { usd: opts.spend.usd } } : {}) } }))
-  const runs: { argv: readonly string[]; env?: Record<string, string> }[] = []
+  const runs: { argv: readonly string[]; env?: Record<string, string>; cwd?: string }[] = []
   const helper: string[][] = []
   on('process.run', (_, e) => {
     // The credential helper, answered from a store in memory.
@@ -227,7 +238,7 @@ function world(on: Parameters<Parameters<typeof test>[1]>[1], seed: Record<strin
       if (cmd === 'get') return name in vault ? out(vault[name]!) : out('', 3, `${name} is not stored`)
       return out('', 2, 'not in the test')
     }
-    runs.push({ argv: e.argv, env: e.init?.env })
+    runs.push({ argv: e.argv, env: e.init?.env, cwd: e.init?.cwd })
     return { value: { exitCode: 0, stdout: opts.stdout ?? `ran ${e.argv[3]}`, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
   return { spawns, writes, tools, files, runs, helper, statuses, notes }
@@ -938,4 +949,107 @@ test('a plan links its items by position: same titles are fine, and an item whos
   expect(plan).toContain('3. Job #1 (investigation) started')
   expect(plan).toContain('4. Job #2 (investigation) is queued: waits for #1')
   expect(plan).toContain('5. Not queued: item 6 it waits for was not made (or comes later in the list)')
+})
+
+// A leader in /repo with one project, app, on disk at /work/app.
+const appProject = (extra: Record<string, unknown> = {}) => ({
+  '/repo/projects/app/project.json': JSON.stringify({ path: '/work/app', language: 'Go', commands: { test: 'make test' }, scannedAt: 1, onboarding: 'done', ...extra }),
+  '/repo/projects/app/knowledge.md': '# app\nInvoices live in billing/.\n',
+  '/work/app/go.mod': 'module app',
+})
+
+test('a job on a project runs in its folder and starts with its facts and knowledge', async ($, on) => {
+  const core = { tools: [{ name: 'test_run', category: 'tests', access: 'read', description: 'tests', params: [], run: 'make test' }] }
+  const { spawns, runs } = world(on, { ...appProject(), CORE: JSON.stringify(core), '/repo/projects/app/tools.json': JSON.stringify({ tools: [{ name: 'deploy_preview', access: 'read', description: 'preview', params: [], run: './preview.sh' }] }) })
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'investigation', title: 'Slow invoices', task: 'Why?', project: 'app', runner: 'claude' })
+  const s = spawns[0] as { prompt: string; cwd?: string }
+  expect(s.cwd).toBe('/work/app')
+  expect(s.prompt).toContain('Project app, at /work/app (Go).\nCommands: test: make test.')
+  expect(s.prompt).toContain('Invoices live in billing/.')
+  // The project's own tool is listed for it, and its shared tools too.
+  expect(s.prompt).toContain('mcp__jobdesk__tb_app_deploy_preview')
+  // The worker calls a shared tool: jobdesk names its job, so it runs in the project's folder.
+  const call = await $.tool.call({ tool: 'mcp__jobdesk__tb_test_run', agentId: 'a1' })
+  expect(String(call.result)).toContain('ran')
+  expect(runs.find(r => r.argv[0] === 'bash')!.cwd).toBe('/work/app')
+  // The leader names the project itself; without one, the tool runs in the leader's folder.
+  await $.tool.call({ tool: 'mcp__jobdesk__tb_app_deploy_preview' })
+  expect(runs.filter(r => r.argv[0] === 'bash').at(-1)!.cwd).toBe('/work/app')
+  const status = String((await $.tool.call({ tool: 'mcp__jobdesk__job_status' })).result)
+  expect(status).toContain('Projects: app (/work/app, Go; knowledge ready)')
+  expect(status).toContain('#1 [app] investigation "Slow invoices": running')
+  // A project that is not there is refused, with the ones that are.
+  expect(String((await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'investigation', title: 'x', task: 'y', project: 'nope' })).result)).toBe('There is no project nope. Projects: app.')
+})
+
+test("a project's code changes happen in a worktree of that project, not of the leader's folder", async ($, on) => {
+  const { runs } = world(on, appProject())
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'implementation', title: 'Fix', task: 'x', project: 'app', runner: 'claude' })
+  const add = runs.find(r => r.argv.includes('worktree'))!.argv
+  expect(add.slice(0, 5)).toEqual(['git', '-C', '/work/app', 'worktree', 'add'])
+  expect(add[7]).toMatch(/^\/home\/me\/\.claude\/jobdesk\/worktrees\/app-job-1-/)
+})
+
+test('adding a project: a scan, then an onboarding job whose knowledge file is saved when the owner accepts it', async ($, on) => {
+  const { spawns, writes } = world(on, {
+    '/work/shop/package.json': JSON.stringify({ scripts: { test: 'vitest' } }),
+    '/work/shop/README.md': '# shop\n\nA web shop for teas.\n',
+  })
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  const added = String((await $.command.run({ command: 'project', args: 'add /work/shop' })).text)
+  // (The test's git answers every command with "ran …", which the scan reads as the branch.)
+  expect(added).toContain('Project shop added (/work/shop). Scan: JavaScript · test: npm test · branch ')
+  expect(added).toContain('started')
+  const file = JSON.parse(writes.filter(w => w.path === '/repo/projects/shop/project.json').at(-1)!.text)
+  expect([file.path, file.about, file.language, file.commands, file.onboarding]).toEqual(['/work/shop', 'A web shop for teas.', 'JavaScript', { test: 'npm test' }, 'started'])
+  // The onboarding job studies the project read-only, in its folder.
+  expect((spawns[0] as { cwd?: string }).cwd).toBe('/work/shop')
+  expect(spawns[0]!.prompt).toContain('Learn the project shop at /work/shop')
+  await $.agent.report(report('a1', 'Studied.\n<project-knowledge>\n# shop\nTeas are in src/catalog.\n</project-knowledge>\n<job-input type="review">Knowledge ready\n<option recommended approve>Accept</option>\n<option>Redo</option></job-input>'))
+  const answered = String((await $.tool.call({ tool: 'mcp__jobdesk__job_answer', job: 1, option: 1 })).result)
+  expect(answered).toBe('Saved projects/shop/knowledge.md (3 lines): every job on shop starts with it.')
+  expect(writes.find(w => w.path === '/repo/projects/shop/knowledge.md')!.text).toBe('# shop\nTeas are in src/catalog.\n')
+  expect(JSON.parse(writes.filter(w => w.path === '/repo/projects/shop/project.json').at(-1)!.text).onboarding).toBe('done')
+  expect(String((await $.tool.call({ tool: 'mcp__jobdesk__job_status', full: true })).result)).toContain('#1 [shop] onboarding "Learn shop": done')
+  // The next job on shop starts with it.
+  await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'investigation', title: 'Q', task: 'q', project: 'shop', runner: 'claude' })
+  expect(spawns.at(-1)!.prompt).toContain('Teas are in src/catalog.')
+  // Refused: a relative path, a folder that is not there, the same folder twice.
+  expect(String((await $.command.run({ command: 'project', args: 'add work/shop' })).text)).toContain('absolute path')
+  expect(String((await $.command.run({ command: 'project', args: 'add /work/none' })).text)).toBe('There is no folder /work/none.')
+  expect(String((await $.command.run({ command: 'project', args: 'add /work/shop other' })).text)).toBe('/work/shop is already the project shop.')
+})
+
+test('a project added by setup is onboarded when the leader starts', async ($, on) => {
+  const { spawns } = world(on, appProject({ onboarding: 'pending' }))
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  expect(spawns[0]!.prompt).toContain('Learn the project app at /work/app')
+})
+
+test("a retro on a project's jobs writes what it learns into that project", async ($, on) => {
+  const { spawns, writes } = world(on, appProject())
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'investigation', title: 'A', task: 'a', project: 'app', runner: 'claude' })
+  await $.agent.report(report('a1', '<job-done>found it</job-done>'))
+  // A retro outside the project finds nothing to review; on app it starts.
+  expect(String((await $.tool.call({ tool: 'mcp__jobdesk__retro_run' })).result)).toBe('The retro queue holds no finished jobs outside a project.')
+  await $.tool.call({ tool: 'mcp__jobdesk__retro_run', project: 'app' })
+  expect(spawns.at(-1)!.prompt).toContain('"project": "app"')
+  const proposals = [
+    { type: 'worker-guidance', text: 'run make test before saying done', recommended: true, title: 'tests', why: 'w', evidence: [1] },
+    { type: 'leader-guidance', text: 'name the billing module in tasks', recommended: true, title: 'lead', why: 'w', evidence: [1] },
+  ]
+  await $.agent.report(report(`a${spawns.length}`, `<retro-proposals>${JSON.stringify(proposals)}</retro-proposals>\n<job-input type="review">two</job-input>`))
+  await $.tool.call({ tool: 'mcp__jobdesk__job_answer', job: 2, decision: 'approve' })
+  const projectWf = JSON.parse(writes.find(w => w.path === '/repo/projects/app/workflows.json')!.text)
+  expect(projectWf.guidance.worker).toEqual({ all: ['run make test before saying done'] })
+  expect(projectWf.guidance.leader).toBeUndefined()
+  // The lesson for the leader goes to the leader's own workflows.
+  const leaderWf = JSON.parse(writes.find(w => w.path === '/repo/.claude/jobdesk/workflows.json')!.text)
+  expect(leaderWf.guidance.leader).toEqual(['name the billing module in tasks'])
+  // The next job on app follows the project's lesson.
+  await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'investigation', title: 'B', task: 'b', project: 'app', runner: 'claude' })
+  expect(spawns.at(-1)!.prompt).toContain('- run make test before saying done')
 })

@@ -1,0 +1,168 @@
+// Projects: the one leader delegates work on any project on disk, and keeps
+// each project's own setup and knowledge in the leader repo, under
+// projects/<name>/ (ignored by git): project.json (where it is and its
+// facts), knowledge.md (what workers should know), workflows.json and
+// tools.json (what retros learned for it). Pure: reading and writing the
+// files is register.tsx's.
+
+import type { Project, ProjectFacts, Workflows } from '../types'
+
+export const PROJECTS_DIR = 'projects'
+const NAME = /^[a-z][a-z0-9-]{0,30}$/
+
+/** A project name from a folder name: lower case, dashes for the rest, a letter first. */
+export function projectName(path: string): string {
+  const base = path.replace(/\/+$/, '').split('/').pop() ?? ''
+  const name = base.toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '').replace(/^(\d)/, 'p-$1').slice(0, 31)
+  return NAME.test(name) ? name : 'project'
+}
+
+export const isProjectName = (name: string) => NAME.test(name)
+
+/** The part of a project name usable in a tool name: tb_<it>_<tool>. */
+export const toolPrefix = (name: string) => `${name.replace(/-/g, '_')}_`
+
+/**
+ * What a quick look at a project's top folder tells: its language and the
+ * commands to test, build and lint it. `files` are the names at its root;
+ * `read` gives a root file's text when it exists.
+ */
+export function scanFacts(files: readonly string[], read: (name: string) => string | undefined): ProjectFacts {
+  const has = (f: string) => files.includes(f)
+  const facts: ProjectFacts = { commands: {} }
+  const pkg = has('package.json') ? safeJson(read('package.json')) : undefined
+  if (pkg) {
+    facts.language = has('tsconfig.json') ? 'TypeScript' : 'JavaScript'
+    const run = has('pnpm-lock.yaml') ? 'pnpm' : has('yarn.lock') ? 'yarn' : has('bun.lockb') || has('bun.lock') ? 'bun' : 'npm'
+    const scripts = (pkg.scripts ?? {}) as Record<string, unknown>
+    for (const what of ['test', 'build', 'lint'] as const) {
+      if (typeof scripts[what] === 'string') facts.commands[what] = what === 'test' && run === 'npm' ? 'npm test' : `${run} run ${what}`
+    }
+  } else if (has('pyproject.toml') || has('setup.py') || has('requirements.txt')) {
+    facts.language = 'Python'
+    const py = read('pyproject.toml') ?? ''
+    facts.commands.test = /\bpytest\b/.test(py) || has('pytest.ini') || has('conftest.py') || has('tests') ? 'pytest' : 'python -m unittest'
+    if (/\bruff\b/.test(py)) facts.commands.lint = 'ruff check .'
+  } else if (has('go.mod')) {
+    facts.language = 'Go'
+    Object.assign(facts.commands, { test: 'go test ./...', build: 'go build ./...', lint: 'go vet ./...' })
+  } else if (has('Cargo.toml')) {
+    facts.language = 'Rust'
+    Object.assign(facts.commands, { test: 'cargo test', build: 'cargo build', lint: 'cargo clippy' })
+  } else if (has('pom.xml')) {
+    facts.language = 'Java'
+    Object.assign(facts.commands, { test: 'mvn test', build: 'mvn package' })
+  } else if (has('build.gradle') || has('build.gradle.kts')) {
+    facts.language = has('build.gradle.kts') ? 'Kotlin' : 'Java'
+    const gradle = has('gradlew') ? './gradlew' : 'gradle'
+    Object.assign(facts.commands, { test: `${gradle} test`, build: `${gradle} build` })
+  } else if (files.some(f => f.endsWith('.csproj') || f.endsWith('.sln'))) {
+    facts.language = 'C#'
+    Object.assign(facts.commands, { test: 'dotnet test', build: 'dotnet build' })
+  }
+  // A Makefile's own targets win: the project chose them.
+  const make = has('Makefile') ? read('Makefile') ?? '' : ''
+  for (const what of ['test', 'build', 'lint'] as const) if (new RegExp(`^${what}:`, 'm').test(make)) facts.commands[what] = `make ${what}`
+  const readme = ['README.md', 'README', 'readme.md', 'README.rst'].find(has)
+  if (readme) facts.about = aboutOf(read(readme) ?? '')
+  return facts
+}
+
+/** The first paragraph of prose in a README: past headings, badges and blank lines, cut to 300 characters. */
+export function aboutOf(readme: string): string | undefined {
+  const paras = readme.split(/\n\s*\n/).map(p => p.trim()).filter(Boolean)
+  const prose = paras.find(p => !/^(#|!\[|\[!\[|<|```|=+$|-+$)/.test(p) && /[a-z]{3}/i.test(p))
+  return prose ? prose.replace(/\s+/g, ' ').slice(0, 300) : undefined
+}
+
+function safeJson(text: string | undefined): Record<string, unknown> | undefined {
+  if (!text) return undefined
+  try {
+    const v = JSON.parse(text)
+    return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** A project.json, checked: undefined when it names no usable folder. */
+export function parseProject(name: string, text: string): Project | undefined {
+  const raw = safeJson(text)
+  if (!raw || !isProjectName(name) || typeof raw.path !== 'string' || !raw.path.startsWith('/')) return undefined
+  const str = (v: unknown, n: number) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, n) : undefined)
+  const commands = (raw.commands && typeof raw.commands === 'object' ? raw.commands : {}) as Record<string, unknown>
+  return {
+    name,
+    path: raw.path.replace(/\/+$/, ''),
+    about: str(raw.about, 300),
+    language: str(raw.language, 30),
+    branch: str(raw.branch, 100),
+    commands: Object.fromEntries((['test', 'build', 'lint'] as const).map(k => [k, str(commands[k], 300)]).filter(([, v]) => v)),
+    scannedAt: typeof raw.scannedAt === 'number' ? raw.scannedAt : undefined,
+    onboarding: raw.onboarding === 'pending' || raw.onboarding === 'started' || raw.onboarding === 'done' ? raw.onboarding : undefined,
+  }
+}
+
+/** What project.json holds: the facts, never the knowledge or the workflows (files of their own). */
+export function projectJson(p: Project): string {
+  const { name: _n, knowledge: _k, workflows: _w, missing: _m, ...kept } = p
+  return `${JSON.stringify(kept, null, 2)}\n`
+}
+
+/** The facts a scan found, over what the project file says: a value the owner wrote stays. */
+export function withFacts(p: Project, facts: ProjectFacts, at: number): Project {
+  return {
+    ...p,
+    about: p.about ?? facts.about,
+    language: p.language ?? facts.language,
+    commands: { ...facts.commands, ...p.commands },
+    scannedAt: at,
+  }
+}
+
+/** The leader's workflows with a project's on top: its kinds win, its guidance and auto-gates add. */
+export function mergeWorkflows(base: Workflows, project: Workflows | undefined): Workflows {
+  if (!project) return base
+  const worker = { ...base.guidance?.worker }
+  for (const [scope, rules] of Object.entries(project.guidance?.worker ?? {})) worker[scope] = [...(worker[scope] ?? []), ...rules]
+  return {
+    ...base,
+    kinds: { ...base.kinds, ...project.kinds },
+    guidance: { worker, leader: base.guidance?.leader },
+    autoGates: [...(base.autoGates ?? []), ...(project.autoGates ?? [])],
+  }
+}
+
+/** What a worker on the project reads first: where it is, its facts and its knowledge. */
+export function projectSection(p: Project, knowledgeLimit = 8000): string {
+  const commands = Object.entries(p.commands ?? {}).map(([k, v]) => `${k}: ${v}`)
+  const facts = [
+    `Project ${p.name}, at ${p.path}${p.language ? ` (${p.language})` : ''}${p.branch ? `, default branch ${p.branch}` : ''}.`,
+    p.about ? `About: ${p.about}` : '',
+    commands.length ? `Commands: ${commands.join('; ')}.` : '',
+  ].filter(Boolean)
+  const knowledge = p.knowledge?.trim()
+  const body = knowledge ? `\n\nWhat to know about ${p.name} (its knowledge file):\n${knowledge.length > knowledgeLimit ? `${knowledge.slice(0, knowledgeLimit)}\n…(cut)` : knowledge}` : ''
+  return `${facts.join('\n')}${body}`
+}
+
+/** The onboarding job's task: study the project and write its knowledge file. */
+export function onboardingTask(p: Project): string {
+  return `Learn the project ${p.name} at ${p.path} so that every later job on it starts with what it needs to know. Read only: change nothing.
+
+Study the code: what it is for, how it is laid out, how to build, test and run it (check the commands below, and correct them if they are wrong), its conventions (style, naming, tests, commits), the parts that are tricky or easy to break, and where the important things are.
+
+Then, in your final message, before the <job-input type="review"> block, write the knowledge file in one block:
+<project-knowledge>
+# ${p.name}
+(markdown, at most about 150 lines: plain facts a new developer needs, no filler)
+</project-knowledge>
+In the review block, say in two or three lines what you found, with options to accept the knowledge file or to ask for changes.`
+}
+
+/** The knowledge file a worker wrote, if its text holds one. */
+export function knowledgeOf(text: string): string | undefined {
+  const m = /<project-knowledge>([\s\S]*?)<\/project-knowledge>/.exec(text)
+  const body = m?.[1]?.trim()
+  return body ? `${body}\n` : undefined
+}
