@@ -241,6 +241,20 @@ def balanced(text):
 # ---- running
 
 
+# Test files that run in a second or two: a mutant is tried on these first, and on the whole suite only when they pass.
+FAST = ('units.test.tsx', 'properties.test.tsx', 'budget.test.tsx', 'toolbox.test.tsx', 'copilot.test.tsx')
+
+
+def run_staged(kind, workdir, timeout):
+    """The fast tests first (in workdir + '-fast', which holds only those), then the whole suite."""
+    fast = workdir + '-fast'
+    if kind != 'bins' and os.path.isdir(fast):
+        status, why = run_tests(kind, fast, timeout)
+        if status != 'survived':
+            return status, why
+    return run_tests(kind, workdir, timeout)
+
+
 def run_tests(kind, workdir, timeout):
     if kind == 'bins':
         argv = [sys.executable, '-m', 'unittest', 'discover', '-s', os.path.join(workdir, 'tests')]
@@ -287,11 +301,19 @@ def main():
         work = work[:a.limit]
     print(f'{len(work)} mutants in {len(files)} files, {a.jobs} at a time', flush=True)
 
-    base = tempfile.mkdtemp(prefix='mut-')
+    base = tempfile.mkdtemp(prefix='jobdesk-mutants-')
     slots = []
     for k in range(a.jobs):
         d = os.path.join(base, f'w{k}')
         shutil.copytree(mod, d, ignore=shutil.ignore_patterns('__pycache__', 'node_modules'))
+        if not py:
+            # The same mod with only the fast test files: hooks are linked, so a mutant written in d is seen there too.
+            f = d + '-fast'
+            shutil.copytree(mod, f, ignore=shutil.ignore_patterns('__pycache__', 'node_modules', 'hooks', '*.test.tsx', '*.test.ts'))
+            os.symlink(os.path.join(d, 'hooks'), os.path.join(f, 'hooks'))
+            for t in FAST:
+                if os.path.exists(os.path.join(mod, t)):
+                    shutil.copy(os.path.join(mod, t), f)
         slots.append(d)
     status, _ = run_tests(a.target, slots[0], a.timeout)
     if status != 'survived':
@@ -310,7 +332,7 @@ def main():
             with open(path, 'w') as fh:
                 fh.write(src[:pos] + new + src[pos + length:])
             try:
-                return item, run_tests(a.target, d, a.timeout)
+                return item, run_staged(a.target, d, a.timeout)
             finally:
                 with open(path, 'w') as fh:
                     fh.write(src)
