@@ -3,7 +3,7 @@
 
 import { expect, test } from 'claude-code/testing'
 
-import { applyKnowledge, aboutOf, isProjectName, knowledgeOf, mergeWorkflows, pathsIn, STALE_COMMITS, staleOf, onboardingTask, parseProject, projectJson, projectName, projectSection, scanFacts, toolPrefix, withFacts } from './hooks/projects'
+import { applyKnowledge, fitKnowledge, LEARNED_MAX, aboutOf, isProjectName, knowledgeOf, mergeWorkflows, pathsIn, STALE_COMMITS, staleOf, onboardingTask, parseProject, projectJson, projectName, projectSection, scanFacts, toolPrefix, withFacts } from './hooks/projects'
 
 const scan = (files: Record<string, string>) => scanFacts(Object.keys(files), n => files[n])
 
@@ -90,16 +90,42 @@ test('what a worker on a project reads first, and the knowledge an onboarding jo
 
 test('accepted facts go under a Learned heading in knowledge.md: made when missing, never repeated, and a dropped one leaves the rest of the file', () => {
   const base = '# app\nInvoices live in billing/.\n'
-  const one = applyKnowledge(base, { add: ['Prices are in billing/prices.go', 'Prices are in billing/prices.go'], remove: [] })
+  const one = applyKnowledge(base, { add: ['Prices are in billing/prices.go', 'Prices are in billing/prices.go'], remove: [] }).md
   expect(one).toBe('# app\nInvoices live in billing/.\n\n## Learned\n- Prices are in billing/prices.go\n')
-  const two = applyKnowledge(one, { add: ['Tests run with make test', 'Prices are in billing/prices.go'], remove: [] })
+  const two = applyKnowledge(one, { add: ['Tests run with make test', 'Prices are in billing/prices.go'], remove: [] }).md
   expect(two).toBe('# app\nInvoices live in billing/.\n\n## Learned\n- Prices are in billing/prices.go\n- Tests run with make test\n')
   // Only a bullet under Learned is dropped: the same words elsewhere stay.
   const three = applyKnowledge(two, { add: [], remove: ['Prices are in billing/prices.go', 'Invoices live in billing/.'] })
-  expect(three).toBe('# app\nInvoices live in billing/.\n\n## Learned\n- Tests run with make test\n')
+  expect(three).toEqual({ md: '# app\nInvoices live in billing/.\n\n## Learned\n- Tests run with make test\n', dropped: [] })
   // A section after Learned is kept as it is, and a new fact goes in before it.
-  const more = applyKnowledge('# app\n\n## Learned\n- old fact\n\n## Commands\n- make test\n', { add: ['new fact'], remove: ['old fact'] })
+  const more = applyKnowledge('# app\n\n## Learned\n- old fact\n\n## Commands\n- make test\n', { add: ['new fact'], remove: ['old fact'] }).md
   expect(more).toBe('# app\n\n## Learned\n- new fact\n\n## Commands\n- make test\n')
+})
+
+test('Learned keeps a budget: past it the oldest facts make room, and are reported; other sections are untouched', () => {
+  const full = `# app\n\n## Learned\n${Array.from({ length: LEARNED_MAX }, (_, i) => `- fact ${i + 1}`).join('\n')}\n\n## Commands\n- make test\n`
+  const got = applyKnowledge(full, { add: ['new one', 'newer one'], remove: [] })
+  expect(got.dropped).toEqual(['fact 1', 'fact 2'])
+  expect(got.md).toContain(`- fact ${LEARNED_MAX}\n- new one\n- newer one\n\n## Commands\n- make test\n`)
+  expect(got.md.split('\n').filter(l => l.startsWith('- fact') || l.includes('new')).length).toBe(LEARNED_MAX)
+  // Dropping a weak fact in the same retro leaves room: nothing old goes.
+  expect(applyKnowledge(full, { add: ['new one'], remove: ['fact 7'] }).dropped).toEqual([])
+  // A smaller budget, as a caller may set.
+  expect(applyKnowledge('## Learned\n- a\n- b\n', { add: ['c'], remove: [] }, 2)).toEqual({ md: '## Learned\n- b\n- c\n', dropped: ['a'] })
+})
+
+test("a long knowledge file is cut before its Learned facts, which workers always see whole", () => {
+  const learned = '## Learned\n- Prices are in billing/prices.go'
+  const md = `# app\n${'x'.repeat(100)}\n\n${learned}\n\n## Commands\n${'y'.repeat(50)}`
+  expect(fitKnowledge(md, 1000)).toBe(md)
+  const cut = fitKnowledge(md, 80)
+  expect(cut.endsWith(`…(cut)\n\n${learned}`)).toBe(true)
+  expect(cut.startsWith('# app\nxxx')).toBe(true)
+  expect(cut.length).toBeLessThanOrEqual(80 + '\n…(cut)\n\n'.length)
+  // Without a Learned section, or with one too big to fit, the file is cut at the end as before.
+  expect(fitKnowledge('k'.repeat(30), 20)).toBe(`${'k'.repeat(20)}\n…(cut)`)
+  expect(fitKnowledge(`a\n${learned}`, 10)).toBe(`a\n## Learn\n…(cut)`)
+  expect(projectSection({ name: 'app', path: '/a', knowledge: md }, 80)).toContain(`…(cut)\n\n${learned}`)
 })
 
 test('the paths a knowledge file names: folders and files, not URLs, absolute paths or punctuation', () => {

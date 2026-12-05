@@ -7,7 +7,7 @@ import type { Ledger, Runner } from './budget'
 import { hostOf, mayUse, redact, touchesStore } from './credentials'
 import { leadSettings } from './leader'
 import type { LeadSettings } from './leader'
-import { applyKnowledge, COMMIT, isProjectName, knowledgeOf, mergeWorkflows, onboardingTask, parseProject, projectJson, projectName, PROJECTS_DIR, projectSection, scanFacts, staleOf, toolPrefix, withFacts } from './projects'
+import { applyKnowledge, COMMIT, LEARNED_MAX, isProjectName, knowledgeOf, mergeWorkflows, onboardingTask, parseProject, projectJson, projectName, PROJECTS_DIR, projectSection, scanFacts, staleOf, toolPrefix, withFacts } from './projects'
 import { describeOutcome, firstPr, outcomeOf, WATCH_FOR } from './outcome'
 import type { BranchFacts } from './outcome'
 import { busy, parseSlots, readiness, slotsFor } from './queue'
@@ -192,7 +192,7 @@ Rules:
     Or an http tool, for a service API: {"name":…,"type":"http","access":"read","category":"data","request":{"method":"GET","url":"\${SERVICE_URL}/items/{id}","auth":"bearer:\${SERVICE_TOKEN}"},"pick":"jq filter","params":[…]}
     A tool for an operation workers repeat (see "Repeated operations"), so they call it next time instead of working it out again. Check the toolbox first: do not propose what a tool already does. "project" when it helps everyone on this repo; "personal" when it depends on the owner's own setup. Never put a secret in "run": name the variable in "needs". "write" for anything that changes something outside the machine.
   {"type":"knowledge","text":"one fact, one line"}
-    A fact for the project's knowledge.md (where something lives, a command that works, a pitfall), taken from a record's "learned" or from your own reading of the repository. Only for a project's retro. Skip any fact the knowledge file already has (it is given below), and facts that are only how to work. A few per retro at most. A fact that is wrong or stale: the same object with "remove": true, its text being the fact as the knowledge file words it.
+    A fact for the project's knowledge.md (where something lives, a command that works, a pitfall), taken from a record's "learned" or from your own reading of the repository. Only for a project's retro. Skip any fact the knowledge file already has (it is given below), and facts that are only how to work. A few per retro at most. "## Learned" holds at most ${LEARNED_MAX} facts: past that, each new one pushes out the oldest, so when it is full, propose dropping the weakest instead. A fact that is wrong or stale: the same object with "remove": true, its text being the fact as the knowledge file words it.
   {"type":"auto-gate","kind":"<kind>","phase":"<the gate's phase name>"}
     jobdesk then approves that gate by itself with the worker's recommended option, without asking the owner. Only for a gate the owner approved as recommended every time it was asked, at least 3 times, and never sent back (see "Gates"). Never for a question.
   Each also has "title" (a few words), "why" (one or two sentences naming the pattern), "evidence" (job numbers) and "recommended" (true when you would apply it).
@@ -1389,10 +1389,11 @@ async function applyRetro($: $, job: Job, note: string): Promise<string> {
       // Accepted facts go into the project's knowledge.md, under its Learned heading.
       const facts = applied.filter(x => x.type === 'knowledge' && x.text)
       if (p && p.knowledge !== undefined && facts.length) {
-        const md = applyKnowledge(p.knowledge, { add: facts.filter(f => !f.remove).map(f => f.text!), remove: facts.filter(f => f.remove).map(f => f.text!) })
+        const { md, dropped } = applyKnowledge(p.knowledge, { add: facts.filter(f => !f.remove).map(f => f.text!), remove: facts.filter(f => f.remove).map(f => f.text!) })
         await $.fs.write(`${await projectDir($, p.name)}/knowledge.md`, md)
         await update($, projects, all => ({ ...all, [p.name]: { ...all[p.name]!, knowledge: md } }))
         written.push(`projects/${p.name}/knowledge.md`)
+        if (dropped.length) await addLog($, 'retro', `↻ ${p.name}: Learned is full (${LEARNED_MAX}); the oldest made room: ${dropped.join(' · ')}`, job.id)
       }
       if (p) {
         await $.fs.write(`${await projectDir($, p.name)}/workflows.json`, `${JSON.stringify(next, null, 2)}\n`)

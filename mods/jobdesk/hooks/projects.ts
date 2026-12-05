@@ -146,8 +146,25 @@ export function projectSection(p: Project, knowledgeLimit = 8000): string {
     commands.length ? `Commands: ${commands.join('; ')}.` : '',
   ].filter(Boolean)
   const knowledge = p.knowledge?.trim()
-  const body = knowledge ? `\n\nWhat to know about ${p.name} (its knowledge file):\n${knowledge.length > knowledgeLimit ? `${knowledge.slice(0, knowledgeLimit)}\n…(cut)` : knowledge}` : ''
+  const body = knowledge ? `\n\nWhat to know about ${p.name} (its knowledge file):\n${fitKnowledge(knowledge, knowledgeLimit)}` : ''
   return `${facts.join('\n')}${body}`
+}
+
+/**
+ * A knowledge file cut to `limit` characters for a worker's prompt. The
+ * Learned section, the newest and smallest part, is kept whole; the rest of
+ * the file is cut instead.
+ */
+export function fitKnowledge(knowledge: string, limit: number): string {
+  if (knowledge.length <= limit) return knowledge
+  const lines = knowledge.split('\n')
+  const at = lines.indexOf(LEARNED)
+  let end = at + 1
+  while (at >= 0 && end < lines.length && !lines[end]!.startsWith('## ')) end++
+  const learned = at >= 0 ? lines.slice(at, end).join('\n').trim() : ''
+  if (!learned || learned.length >= limit) return `${knowledge.slice(0, limit)}\n…(cut)`
+  const rest = [...lines.slice(0, at), ...lines.slice(end)].join('\n').trim()
+  return `${rest.slice(0, Math.max(0, limit - learned.length))}\n…(cut)\n\n${learned}`
 }
 
 /**
@@ -191,13 +208,16 @@ export function knowledgeOf(text: string): string | undefined {
 
 /** The heading under which accepted worker facts are kept in knowledge.md. */
 export const LEARNED = '## Learned'
+/** At most this many facts under Learned: a new one past it pushes out the oldest. */
+export const LEARNED_MAX = 15
 
 /**
  * knowledge.md after a retro's accepted facts: each `add` line becomes a bullet
  * under the Learned heading (created at the end when missing), unless the same
  * bullet is there; each `remove` bullet is dropped from that section only.
+ * Past `max` facts the oldest go, and are returned as `dropped`.
  */
-export function applyKnowledge(md: string, ops: { add: string[]; remove: string[] }): string {
+export function applyKnowledge(md: string, ops: { add: string[]; remove: string[] }, max = LEARNED_MAX): { md: string; dropped: string[] } {
   const out = md.trim() ? md.replace(/\s+$/, '').split('\n') : []
   const isBullet = (l: string) => l.startsWith('- ')
   const sectionEnd = (at: number) => {
@@ -221,8 +241,18 @@ export function applyKnowledge(md: string, ops: { add: string[]; remove: string[
     while (pos > at + 1 && out[pos - 1]!.trim() === '') pos--
     out.splice(pos, 0, ...fresh.map(t => `- ${t}`))
   }
+  // The budget: the oldest facts, first in the section, make room for new ones.
+  const dropped: string[] = []
+  if (at >= 0) {
+    const bullets = out.slice(at + 1, sectionEnd(at)).filter(isBullet).length
+    for (let over = bullets - max; over > 0; over--) {
+      const i = out.findIndex((l, k) => k > at && isBullet(l))
+      dropped.push(out[i]!.slice(2))
+      out.splice(i, 1)
+    }
+  }
   while (out.length && out.at(-1) === '') out.pop()
-  return `${out.join('\n')}\n`
+  return { md: `${out.join('\n')}\n`, dropped }
 }
 
 /** Past this many commits since it was written, a knowledge file is stale even if none of its paths changed. */
