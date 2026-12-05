@@ -1,0 +1,11 @@
+{
+ "version": 1,
+ "salt": "9f86ded5d885c49c29a5fd88833eacc6",
+ "items": {
+  "KAT_PASS": {
+   "nonce": "ae7db74eadccf73df5fbc007f59847fe",
+   "ct": "7cbdca461088e972a3f7f50b6d8b09ec4314ae",
+   "tag": "b025db8f5ec6600ec6b64fc57309362283e2b1b21d55f6392cc23d005ae0da69"
+  }
+ }
+}

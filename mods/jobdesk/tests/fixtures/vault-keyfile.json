@@ -1,0 +1,11 @@
+{
+ "version": 1,
+ "salt": "fca088b9b0c84f59d7f3db9787d03b12",
+ "items": {
+  "KAT_KEY": {
+   "nonce": "5ad085de04ee93f0c5f5e85bdecc7dcb",
+   "ct": "109d8d5c2dc357adb527182f9afa6799cc",
+   "tag": "83b966901481e4b6edc56fd9acd8a500dfd4a181a98d07f993937cf9c09c7288"
+  }
+ }
+}

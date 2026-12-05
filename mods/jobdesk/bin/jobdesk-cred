@@ -198,10 +198,9 @@ def index(change=None):
     return names
 
 
-def store(name, value):
+def store(b, name, value):
     if not value:
         fail('empty value: nothing stored')
-    b = backend()
     if b == 'keychain':
         keychain_set(name, value)
         index(('add', name))
@@ -231,11 +230,11 @@ def main(argv):
     b = backend()
     if cmd == 'set':
         value = getpass.getpass(f'{name} (hidden): ') if sys.stdin.isatty() else sys.stdin.read().rstrip('\n')
-        store(name, value)
+        store(b, name, value)
     elif cmd == 'import':
         if name not in os.environ:
             fail(f'${name} is not set in this environment', 3)
-        store(name, os.environ[name])
+        store(b, name, os.environ[name])
     elif cmd == 'get':
         value = keychain_get(name) if b == 'keychain' else secret_get(name) if b == 'secret' else vault_get(name)
         sys.stdout.write(value)

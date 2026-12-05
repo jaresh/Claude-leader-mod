@@ -8,11 +8,11 @@ rules as for a Claude worker (read tools only, the credential policy, values
 cut out of results), and the mod's answer is returned to Copilot.
 
 The mod talks to the bridge over a Unix socket in a private folder (0700):
-  GET  /next     the next call waiting, as JSON {id, tool, arguments}; 204 after a wait
+  GET  /next     the next call waiting, as JSON {id, tool, arguments}; 204 after --poll seconds (10)
   POST /result   {id, text, isError}: the answer to a call
   GET  /health   ok
 
-  jobdesk-bridge --socket PATH --tools PATH [--timeout SECONDS]
+  jobdesk-bridge --socket PATH --tools PATH [--timeout SECONDS] [--poll SECONDS]
 
 --tools names a JSON file: [{name, description, inputSchema}], written by the mod.
 """
@@ -20,6 +20,8 @@ import argparse, json, os, queue, socket, socketserver, sys, threading
 from http.server import BaseHTTPRequestHandler
 
 PROTOCOL = '2025-06-18'
+# How long a GET /next waits for a call before answering 204: the mod asks again at once.
+POLL = [10.0]
 calls = queue.Queue()
 waiting = {}
 lock = threading.Lock()
@@ -55,7 +57,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, {'ok': True})
         if self.path.startswith('/next'):
             try:
-                return self.reply(200, calls.get(timeout=10))
+                return self.reply(200, calls.get(timeout=POLL[0]))
             except queue.Empty:
                 return self.reply(204)
         self.reply(404, {'error': 'no such path'})
@@ -64,8 +66,9 @@ class Handler(BaseHTTPRequestHandler):
         if self.path != '/result':
             return self.reply(404, {'error': 'no such path'})
         body = json.loads(self.rfile.read(int(self.headers.get('Content-Length') or 0)) or b'{}')
+        # Taken out as it is answered: a second answer for the same call finds nothing.
         with lock:
-            w = waiting.get(body.get('id'))
+            w = waiting.pop(body.get('id'), None)
         if not w:
             return self.reply(404, {'error': 'no call with that id'})
         w.answer = body
@@ -74,24 +77,19 @@ class Handler(BaseHTTPRequestHandler):
 
 
 class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    # A request still waiting (a poll, an answer) never keeps the bridge alive after Copilot ends.
     daemon_threads = True
-
-    def get_request(self):
-        req, _ = super().get_request()
-        return req, ('jobdesk', 0)
 
 
 def serve(path):
+    """Listens on the socket, in a folder only this user can enter (so the socket is private from its first moment)."""
     folder = os.path.dirname(path)
     os.makedirs(folder, mode=0o700, exist_ok=True)
     os.chmod(folder, 0o700)
     if os.path.exists(path):
-        os.unlink(path)
-    old = os.umask(0o177)
-    try:
-        server = Server(path, Handler)
-    finally:
-        os.umask(old)
+        os.unlink(path)  # left by a run that crashed
+    server = Server(path, Handler)
+    os.chmod(path, 0o600)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server
 
@@ -116,11 +114,13 @@ def main():
     p.add_argument('--socket', required=True)
     p.add_argument('--tools', required=True)
     p.add_argument('--timeout', type=int, default=300)
+    p.add_argument('--poll', type=float, default=POLL[0])
     opts = p.parse_args()
+    POLL[0] = opts.poll
     with open(opts.tools) as f:
         tools = json.load(f)
     names = {t['name'] for t in tools}
-    server = serve(opts.socket)
+    serve(opts.socket)
     n = 0
     try:
         for line in sys.stdin:
@@ -159,7 +159,7 @@ def main():
             else:
                 send({'jsonrpc': '2.0', 'id': mid, 'error': {'code': -32601, 'message': f'unknown method {method}'}})
     finally:
-        server.shutdown()
+        # The server's threads are daemons: they end with the process.
         try:
             os.unlink(opts.socket)
         except OSError:
