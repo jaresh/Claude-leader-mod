@@ -1677,8 +1677,8 @@ export const register: Register = (on, options) => {
   })
 
   // The worker and retro types are the jobdesk tools' to start.
-  on('agent.offer', { agent: WORKER }, () => ({ isOffered: false }))
-  on('agent.offer', { agent: RETRO }, () => ({ isOffered: false }))
+  on('agent.offer', { agent: WORKER }, () => ({ isOffered: false })).catch(() => ({ isOffered: false }))
+  on('agent.offer', { agent: RETRO }, () => ({ isOffered: false })).catch(() => ({ isOffered: false }))
 
   on('prompt.compose', async ($, e, next) => {
     const composed = await next(e)
@@ -1756,7 +1756,7 @@ export const register: Register = (on, options) => {
     return { text: `jobdesk toolbox\n${rows.join('\n')}${config}${off}\n\nRead from: ${read_.join(', ') || '(no files)'}\nAdd core tools as a file in the mod's toolbox/ folder; project tools in ${PROJECT_TOOLS} or .claude/jobdesk/tools/*.json; personal ones in ~/.claude/jobdesk/tools.json or tools/*.json.` }
   })
 
-  on('tool.run', own('cred_status'), async $ => ({ result: await credReport($) }))
+  on('tool.run', own('cred_status'), async $ => ({ result: await credReport($) })).catch((_$, _e, next) => ({ result: `jobdesk: cred_status failed: ${String(next.error ?? 'unknown error').slice(0, 300)}` }))
 
   on('command.run', { command: 'cred' }, async ($, e) => {
     const [sub = '', name = '', ...rest] = String(e.args ?? '').trim().split(/\s+/)
@@ -1801,6 +1801,14 @@ export const register: Register = (on, options) => {
     }
     const result = await next(e)
     return redactDeep(result)
+  }).catch(async ($, e, next) => {
+    // The guard failed. A call that already ran is answered redacted; anything else is refused, not let through.
+    if (!next.called) return { deny: 'jobdesk: the credential guard failed, so this call was not run. Try again.' }
+    try {
+      return redactDeep(await next(e))
+    } catch {
+      return { deny: 'jobdesk: the credential guard failed on this result, so it is withheld.' }
+    }
   })
 
   // Toolbox tools: matched by their prefix, run as bash.
@@ -1810,6 +1818,9 @@ export const register: Register = (on, options) => {
     const tool = (await read($, toolbox)).tools.find(t => T(TOOL_PREFIX + t.name) === name)
     if (!tool) return { result: `${name} is no longer in the toolbox (try /tools reload).` }
     return { result: await runTool($, tool, args(e)) }
+  }).catch(($, e, next) => {
+    if (next.called || !String(e.tool).startsWith(T(TOOL_PREFIX))) return next(e)
+    return { result: `jobdesk: ${String(e.tool).slice(T(TOOL_PREFIX).length)} failed: ${String(next.error ?? 'unknown error').slice(0, 300)}` }
   })
 
   on('command.run', { command: 'jobs' }, async ($, e) => {
@@ -1867,7 +1878,7 @@ export const register: Register = (on, options) => {
       args(e).force === true,
       Array.isArray(args(e).after) ? (args(e).after as unknown[]).map(Number).filter(Number.isFinite) : [],
     ),
-  }))
+  })).catch((_$, _e, next) => ({ result: `jobdesk: job_start failed: ${String(next.error ?? 'unknown error').slice(0, 300)}` }))
 
   on('tool.run', own('jobs_start'), async ($, e) => {
     const items = Array.isArray(args(e).jobs) ? (args(e).jobs as Record<string, unknown>[]) : []
@@ -1884,7 +1895,7 @@ export const register: Register = (on, options) => {
       out.push(`${i + 1}. ${said}`)
     }
     return { result: out.join('\n') }
-  })
+  }).catch((_$, _e, next) => ({ result: `jobdesk: jobs_start failed: ${String(next.error ?? 'unknown error').slice(0, 300)}` }))
 
   on('tool.run', own('job_answer'), async ($, e) => {
     const a = args(e)
@@ -1896,7 +1907,7 @@ export const register: Register = (on, options) => {
     const option = typeof a.option === 'number' ? a.option : undefined
     const decision = (typeof a.decision === 'string' ? a.decision : option !== undefined ? 'approve' : 'answer') as Decision
     return { result: await answerJob($, id, decision, String(a.text ?? ''), option) }
-  })
+  }).catch((_$, _e, next) => ({ result: `jobdesk: job_answer failed: ${String(next.error ?? 'unknown error').slice(0, 300)}` }))
 
   on('tool.run', own('job_status'), async ($, e) => {
     const all = await read($, jobs)
@@ -1938,16 +1949,16 @@ export const register: Register = (on, options) => {
       .filter(Boolean)
       .join('\n')
     return { result: `${list.length === 0 ? 'No jobs yet.' : statusText(list)}\n\n${system}` }
-  })
+  }).catch((_$, _e, next) => ({ result: `jobdesk: job_status failed: ${String(next.error ?? 'unknown error').slice(0, 300)}` }))
 
-  on('tool.run', own('retro_run'), async $ => ({ result: await startRetro($) }))
+  on('tool.run', own('retro_run'), async $ => ({ result: await startRetro($) })).catch((_$, _e, next) => ({ result: `jobdesk: retro_run failed: ${String(next.error ?? 'unknown error').slice(0, 300)}` }))
 
   on('tool.run', own('job_progress'), async ($, e) => {
     const a = args(e)
     const id = Number(a.job)
     const job = await noteJob($, id, String(a.phase ?? ''), String(a.note ?? ''))
     return { result: job ? 'Noted.' : `There is no job #${id}.` }
-  })
+  }).catch((_$, _e, next) => ({ result: `jobdesk: job_progress failed: ${String(next.error ?? 'unknown error').slice(0, 300)}` }))
 
   // Gates: read-only phases, cancelled jobs and outward actions, for workers only.
   on('tool.call', async ($, e, next) => {
@@ -1987,6 +1998,9 @@ export const register: Register = (on, options) => {
       return { deny: `jobdesk: "${e.command.slice(0, 60)}" reaches outside the machine. Ask the owner with a <job-input> block instead.` }
     }
     return next(e)
+  }).catch(($, e, next) => {
+    if (next.called || !e.agentId) return next(e)
+    return { deny: "jobdesk: the job guard failed, so this worker call was not run. Try again, or ask the owner in your <job-input>." }
   })
 
   // A worker's report: a gate or question goes to the owner, a finished job to the leader.
@@ -2008,7 +2022,7 @@ export const register: Register = (on, options) => {
     if (said !== undefined) return { text: said }
     const ask = (await read($, jobs)).find(j => j.id === job.id)?.ask
     return { consumed: `job #${job.id} waits for the owner's ${ask?.type ?? 'input'}` }
-  })
+  }).catch(($, e, next) => next(e))
 
   // The inbox: one row above the prompt while anything waits.
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
