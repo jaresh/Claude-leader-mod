@@ -134,6 +134,9 @@ def run(argv, stdin=None):
 
 
 def keychain_set(name, value):
+    # `security -i` reads one command per line: a line break would split the command.
+    if '\n' in value or '\r' in value:
+        fail('the macOS Keychain backend takes one-line values; this one has a line break', 2)
     quoted = value.replace('\\', '\\\\').replace('"', '\\"')
     r = run(['security', '-i'], f'add-generic-password -U -s {SERVICE} -a {name} -w "{quoted}"\n')
     if r.returncode != 0:
@@ -173,8 +176,11 @@ def index(change=None):
         op, name = change
         names = sorted(set(names) | {name}) if op == 'add' else [n for n in names if n != name]
         private_dir()
-        with open(INDEX, 'w') as f:
+        tmp = INDEX + '.tmp'
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, 'w') as f:
             json.dump(names, f)
+        os.replace(tmp, INDEX)
     return names
 
 

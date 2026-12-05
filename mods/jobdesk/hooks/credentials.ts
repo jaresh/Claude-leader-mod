@@ -29,3 +29,22 @@ export function redact(text: string, known: Map<string, string>): string {
   for (const [name, value] of known) if (value.length >= 4) out = out.split(value).join(`[credential ${name}]`)
   return out
 }
+
+/** Files of the store that no agent may read or change: the vault, its key, the policy and the index. */
+const STORE_FILES = /\.claude\/jobdesk\/(vault\.json|vault\.key|credentials\.json|credentials-index\.json)/
+/** The store's folder itself, or a wildcard in it: `cat ~/.claude/jobdesk/*`, a Grep or Glob over the folder. */
+const STORE_FOLDER = /\.claude\/jobdesk\/?(?=$|[\s'"*?[{;|&)>])/
+/** Commands that would read a secret out of a store. */
+const STORE_READS = /jobdesk-cred\S*\s+get\b|find-generic-password|secret-tool\s+lookup|vault\.key|vault\.json/
+
+/**
+ * Whether a tool call reaches into the credential store: a store file by
+ * path, the folder or a wildcard in it, or a command that reads a secret.
+ * Other files there (config.json, tools.json, worktrees/...) stay reachable.
+ */
+export function touchesStore(tool: string, input: Record<string, unknown>): boolean {
+  const paths = [input.file_path, input.notebook_path, input.path, input.pattern].filter((v): v is string => typeof v === 'string')
+  if (paths.some(p => STORE_FILES.test(p) || STORE_FOLDER.test(p))) return true
+  const command = tool === 'Bash' && typeof input.command === 'string' ? input.command : ''
+  return command !== '' && (STORE_READS.test(command) || STORE_FILES.test(command) || STORE_FOLDER.test(command))
+}

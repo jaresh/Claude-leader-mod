@@ -4,7 +4,7 @@ import type { EngineInterface, Register } from 'claude-code'
 import type { Answer, Ask, CredPolicy, Creds, DevSettings, Job, Kind, KindName, Layer, Leader, LogEntry, Option, RetroRecord, Toolbox, ToolDef, ToolFile, Workflows } from '../types'
 import { addSpend, brief, copilotCost, dayKey, describe, emptyLedger, newSpend, parseBudgets, route, RUNNERS, setSpent, standing, toUsd } from './budget'
 import type { Ledger, Runner } from './budget'
-import { hostOf, mayUse, redact } from './credentials'
+import { hostOf, mayUse, redact, touchesStore } from './credentials'
 import { leadSettings } from './leader'
 import type { LeadSettings } from './leader'
 import { busy, parseSlots, readiness, slotsFor } from './queue'
@@ -48,10 +48,6 @@ const secrets = new Map<string, string>()
 // ledger of what each runner spent (shared by every session, in the store).
 const settings = atom({ plugin: 'jobdesk', key: 'settings' } as const, { ledger: { days: {}, seen: {} } } as DevSettings)
 const SPEND_KEY = 'spend'
-/** Files of the store that no agent may read or change: the vault, its key, the policy and the index. */
-const CRED_FILES = /\.claude\/jobdesk\/(vault\.json|vault\.key|credentials\.json|credentials-index\.json)/
-/** Commands that would read a secret out of a store. */
-const CRED_READS = /jobdesk-cred\S*\s+get\b|find-generic-password|secret-tool\s+lookup|vault\.key|vault\.json/
 /** Idle compaction settings, from the plugin's options. */
 /**
  * The leader's own settings. It only dispatches and relays, so a small, cheap
@@ -1747,9 +1743,7 @@ export const register: Register = (on, options) => {
   // Secrets stay out of every model's sight: no agent reads the store, and values are cut out of tool results.
   // (Matched on every tool name: the worker guard below is this plugin's one unmatched tool.call hook.)
   on('tool.call', { tool: /^/ }, async ($, e, next) => {
-    const a = args(e)
-    const path = String(a.file_path ?? a.notebook_path ?? a.path ?? '')
-    if (CRED_FILES.test(path) || (e.tool === 'Bash' && typeof a.command === 'string' && (CRED_READS.test(a.command) || CRED_FILES.test(a.command)))) {
+    if (touchesStore(e.tool, args(e))) {
       await addLog($, 'cred', `⚿ blocked ${e.tool} on the credential store${e.agentId ? ' (a worker)' : ''}`)
       return { deny: 'jobdesk: the credential store is not for agents. Toolbox tools get the credentials they may use; cred_status lists them.' }
     }

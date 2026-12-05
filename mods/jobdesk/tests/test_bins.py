@@ -87,6 +87,85 @@ class Cred(unittest.TestCase):
         self.assertEqual(self.run_cred('get', 'FROM_ENV').stdout, 'envv4lue')
 
 
+# Stand-ins for the OS keychain tools, keeping entries in files: they check jobdesk's side of each
+# exchange (arguments, the secret on stdin, quoting), not the real tools.
+FAKE_SECRET_TOOL = r'''#!/usr/bin/env python3
+import os, sys
+d = os.environ['FAKE_STORE']
+a = sys.argv[1:]
+account = a[a.index('account') + 1]
+path = os.path.join(d, account)
+if a[0] == 'store':
+    open(path, 'w').write(sys.stdin.read())
+elif a[0] == 'lookup':
+    if not os.path.exists(path): sys.exit(1)
+    sys.stdout.write(open(path).read() + '\n')
+elif a[0] == 'clear':
+    os.path.exists(path) and os.remove(path)
+'''
+
+FAKE_SECURITY = r'''#!/usr/bin/env python3
+import os, shlex, sys
+d = os.environ['FAKE_STORE']
+a = sys.argv[1:]
+if a[0] == '-i':
+    a = shlex.split(sys.stdin.read())
+arg = lambda flag: a[a.index(flag) + 1]
+path = os.path.join(d, arg('-a'))
+if a[0] == 'add-generic-password':
+    assert arg('-s') == 'jobdesk'
+    open(path, 'w').write(arg('-w'))
+elif a[0] == 'find-generic-password':
+    if not os.path.exists(path): sys.exit(44)
+    sys.stdout.write(open(path).read() + '\n')
+elif a[0] == 'delete-generic-password':
+    os.path.exists(path) and os.remove(path)
+'''
+
+
+class OsKeychains(unittest.TestCase):
+    """The keychain and Secret Service backends, against stand-ins on PATH."""
+
+    def setUp(self):
+        self.home = tempfile.mkdtemp(prefix='jdk-')
+        self.bin = os.path.join(self.home, 'bin')
+        self.store = os.path.join(self.home, 'store')
+        os.makedirs(self.bin)
+        os.makedirs(self.store)
+        for name, text in (('secret-tool', FAKE_SECRET_TOOL), ('security', FAKE_SECURITY)):
+            path = os.path.join(self.bin, name)
+            with open(path, 'w') as f:
+                f.write(text)
+            os.chmod(path, 0o755)
+
+    def tearDown(self):
+        shutil.rmtree(self.home, ignore_errors=True)
+
+    def check(self, backend):
+        env = {**os.environ, 'HOME': self.home, 'PATH': f'{self.bin}:{os.environ["PATH"]}', 'FAKE_STORE': self.store, 'JOBDESK_CRED_BACKEND': backend}
+        run = lambda *argv, stdin=None: subprocess.run([sys.executable, CRED, *argv], input=stdin, capture_output=True, text=True, env=env)
+        tricky = 'p@ss "quoted" \\ back $HOME `x`'
+        self.assertEqual(run('set', 'JIRA_TOKEN', stdin=tricky).returncode, 0)
+        self.assertEqual(run('get', 'JIRA_TOKEN').stdout, tricky)
+        self.assertEqual(run('list').stdout.split(), ['JIRA_TOKEN'])
+        index = os.path.join(self.home, '.claude', 'jobdesk', 'credentials-index.json')
+        self.assertEqual(mode(index), 0o600)
+        self.assertEqual(load(index), ['JIRA_TOKEN'])
+        self.assertEqual(run('delete', 'JIRA_TOKEN').returncode, 0)
+        self.assertEqual(run('get', 'JIRA_TOKEN').returncode, 3)
+        self.assertEqual(run('list').stdout.split(), [])
+
+    def test_secret_service(self):
+        self.check('secret')
+
+    def test_keychain(self):
+        self.check('keychain')
+        env = {**os.environ, 'HOME': self.home, 'PATH': f'{self.bin}:{os.environ["PATH"]}', 'FAKE_STORE': self.store, 'JOBDESK_CRED_BACKEND': 'keychain'}
+        two_lines = subprocess.run([sys.executable, CRED, 'set', 'PEM'], input='line one\nline two', capture_output=True, text=True, env=env)
+        self.assertEqual(two_lines.returncode, 2)
+        self.assertIn('one-line values', two_lines.stderr)
+
+
 class UnixHTTP(http.client.HTTPConnection):
     def __init__(self, path):
         super().__init__('jobdesk', timeout=15)

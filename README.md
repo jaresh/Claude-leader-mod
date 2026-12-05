@@ -114,7 +114,7 @@ Secrets for toolbox tools, such as `JIRA_TOKEN` or `SERVICE_API_TOKEN`, stay enc
   - Every use is logged in the pane (`⚿ JIRA_TOKEN → jira_issue`). Use counts show in `/cred`.
 - **Agents never see a value.** The leader and workers get names and policy only, from `cred_status`.
   - jobdesk cuts every value it has fetched out of all tool results, replacing it with `[credential JIRA_TOKEN]`. That covers toolbox output, Bash output and the rest.
-  - No agent, the leader included, can read the vault, its key, the index or the policy, or run `jobdesk-cred get`. The guard refuses it.
+  - No agent, the leader included, can read the vault, its key, the index or the policy, or run `jobdesk-cred get`. The guard refuses it, and refuses the store's folder itself or a wildcard in it (`cat ~/.claude/jobdesk/*`, a Grep or Glob over the folder). If the guard itself fails, it refuses the call rather than letting it through.
   - Workers are told to ask for a missing credential at their next gate, not to look for one. The leader is told never to ask you to paste a secret into the chat.
 - **Commands:**
   - `/cred` shows the store: names, which tools may use each, uses, and which credentials tools need that are missing.
@@ -122,7 +122,7 @@ Secrets for toolbox tools, such as `JIRA_TOKEN` or `SERVICE_API_TOKEN`, stay enc
   - `/cred import NAME` and `/cred forget NAME` add or remove a credential.
 - **Not covered:**
   - A Copilot worker gets credentials only through toolbox tools, by way of the bridge (see [Copilot CLI jobs](#copilot-cli-jobs)). Its own shell commands run outside Claude Code's hooks: the store is kept from it by Copilot's deny flags and a blanked environment, not by jobdesk's guard.
-  - The macOS Keychain and Secret Service backends were written from their documentation and have not been run here. The vault backend was tested.
+  - The macOS Keychain and Secret Service backends are tested only against stand-ins for `security` and `secret-tool`. Those tests check jobdesk's side: the arguments, the secret on stdin, and quoting. They don't check the real tools. The Keychain backend refuses values with a line break, because `security -i` reads one command per line. The vault backend is tested for real.
 
 ### A stateless leader
 

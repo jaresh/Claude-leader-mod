@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { glob, hostOf, mayUse, redact } from './hooks/credentials'
+import { glob, hostOf, mayUse, redact, touchesStore } from './hooks/credentials'
 import { chain, parseReport } from './hooks/decide'
 import { leadSettings } from './hooks/leader'
 
@@ -53,4 +53,30 @@ test("a worker's final text: a gate with its options, a question, or done", () =
   expect(chain(job)).toBe('Plan ✓ → Build ◐ → Review ◐')
   expect(chain({ ...job, status: 'needs-input' })).toBe('Plan ✓ → Build ✓ → Review ⏸')
   expect(chain({ ...job, status: 'done' })).toBe('Plan ✓ → Build ✓ → Review ✓')
+})
+
+test('the credential store is out of reach: its files, its folder, wildcards in it, and the commands that read a secret', () => {
+  const H = '/home/me/.claude/jobdesk'
+  const refused = [
+    ['Read', { file_path: `${H}/vault.key` }],
+    ['Write', { file_path: `${H}/credentials.json`, content: '{}' }],
+    ['Grep', { pattern: 'x', path: H }],
+    ['Grep', { pattern: 'x', path: `${H}/` }],
+    ['Glob', { pattern: `${H}/*` }],
+    ['Bash', { command: `cat ${H}/*` }],
+    ['Bash', { command: 'cat ~/.claude/jobdesk/vault.json' }],
+    ['Bash', { command: 'grep -r token ~/.claude/jobdesk' }],
+    ['Bash', { command: 'tar czf /tmp/x.tgz ~/.claude/jobdesk/' }],
+    ['Bash', { command: 'python3 bin/jobdesk-cred get JIRA_TOKEN' }],
+    ['Bash', { command: 'security find-generic-password -s jobdesk -w' }],
+  ] as const
+  for (const [tool, input] of refused) expect([tool, input, touchesStore(tool, input)]).toEqual([tool, input, true])
+  const allowed = [
+    ['Read', { file_path: `${H}/config.json` }],
+    ['Read', { file_path: `${H}/tools.json` }],
+    ['Bash', { command: `git -C ${H}/worktrees/repo-job-1 status` }],
+    ['Bash', { command: 'python3 bin/jobdesk-cred list' }],
+    ['Grep', { pattern: 'jobdesk', path: '/repo' }],
+  ] as const
+  for (const [tool, input] of allowed) expect([tool, input, touchesStore(tool, input)]).toEqual([tool, input, false])
 })
