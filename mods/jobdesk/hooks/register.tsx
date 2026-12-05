@@ -498,8 +498,36 @@ function redactDeep<T>(value: T): T {
   return value
 }
 
-/** Runs a toolbox tool: its bash snippet with the parameters as $1, $2, … */
+// Read tools' answers for a few minutes, by tool and arguments: three jobs reading one PR call it once.
+const CACHE = { seconds: 300 }
+const answers = new Map<string, { at: number; text: string }>()
+
+/** Whether a tool's answers may be reused: read tools, except the ones that run or measure something now (tests). */
+const isCacheable = (tool: ToolDef) => CACHE.seconds > 0 && tool.access === 'read' && tool.cache !== false && tool.category !== 'tests'
+
+/** Runs a toolbox tool, or answers from the cache when the same call ran a moment ago. */
 async function runTool($: $, tool: ToolDef, input: Record<string, unknown>): Promise<string> {
+  if (!isCacheable(tool)) return runToolNow($, tool, input)
+  // The credential policy is part of the key: a changed policy never answers from before the change.
+  const params = Object.fromEntries(tool.params.map(p => [p.name, input[p.name] ?? null]))
+  const key = `${tool.name}:${JSON.stringify(params)}:${JSON.stringify((await read($, creds)).policy)}`
+  const now = await $.clock.now()
+  const hit = answers.get(key)
+  if (hit && now - hit.at < CACHE.seconds * 1000) {
+    await update($, toolbox, t => ({ ...t, cached: (t.cached ?? 0) + 1 }))
+    return `${hit.text}\n(jobdesk: from a call ${ago(now - hit.at)} ago)`
+  }
+  const text = await runToolNow($, tool, input)
+  // Failures and refusals are not kept: the next call tries again.
+  if (!/^\S+ (exited \d+|failed:)|may not use it|may only go to|needs /.test(text)) {
+    answers.set(key, { at: now, text })
+    if (answers.size > 200) answers.delete(answers.keys().next().value!)
+  }
+  return text
+}
+
+/** Runs a toolbox tool: its bash snippet with the parameters as $1, $2, … */
+async function runToolNow($: $, tool: ToolDef, input: Record<string, unknown>): Promise<string> {
   const tb = await read($, toolbox)
   const granted = await credentialsFor($, tool)
   if (granted.refused) {
@@ -1335,6 +1363,7 @@ export const register: Register = (on, options) => {
   if (typeof options?.leaderModel === 'string') LEAD.model = options.leaderModel.trim()
   if (typeof options?.leaderMaxTokens === 'number') LEAD.maxTokens = options.leaderMaxTokens
   if (typeof options?.forkMaxTokens === 'number') FORK.maxTokens = options.forkMaxTokens
+  if (typeof options?.toolCacheSeconds === 'number') CACHE.seconds = options.toolCacheSeconds
   if (typeof options?.copilotCommand === 'string' && options.copilotCommand.trim()) COPILOT.command = options.copilotCommand
   if (typeof options?.copilotModel === 'string' && options.copilotModel.trim()) COPILOT.model = options.copilotModel
   on('session.start', async ($, e, next) => {
@@ -1985,7 +2014,7 @@ export const register: Register = (on, options) => {
           <Text color={C.text}>{inLayer('project')} project</Text>
           <Text color={C.dim}> · </Text>
           <Text color={C.text}>{inLayer('personal')} personal</Text>
-          <Text color={C.dim}>{calls ? ` · ${calls} call${calls === 1 ? '' : 's'}` : ''} · /tools</Text>
+          <Text color={C.dim}>{calls ? ` · ${calls} call${calls === 1 ? '' : 's'}` : ''}{tb.cached ? ` · ${tb.cached} from cache` : ''} · /tools</Text>
         </Text>
         {retroRow}
       </Box>

@@ -57,6 +57,8 @@ export type ToolRequest = {
 export type ToolDef = {
   name: string
   description: string
+  /** false: never answer this read tool from jobdesk's short cache (its answer changes by the minute). */
+  cache?: boolean
   type: 'shell' | 'http'
   run?: string
   request?: ToolRequest
@@ -80,6 +82,8 @@ export type Toolbox = {
   tools: (ToolDef & { layer: Layer; overrides?: Layer })[]
   env: Record<string, string>
   disabled: string[]
+  /** Calls answered from the cache this session. */
+  cached?: number
   /** Calls per tool this session. */
   uses: Record<string, number>
   files?: string[]

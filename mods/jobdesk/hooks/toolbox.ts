@@ -59,6 +59,7 @@ export function toolOf(raw: unknown): ToolDef | undefined {
     params: checked,
     access: t.access === 'write' ? 'write' : 'read',
   }
+  if (t.cache === false) tool.cache = false
   if (type === 'shell') {
     if (typeof t.run !== 'string' || !t.run.trim() || t.run.length > 4000) return undefined
     tool.run = t.run

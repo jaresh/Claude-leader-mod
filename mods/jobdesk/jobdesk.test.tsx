@@ -793,3 +793,27 @@ test('a worker with a large context is not forked after a gate: a fresh one gets
   // Shared parts first: the toolbox and lessons would come before the job's own text.
   expect(spawns[0]!.prompt.startsWith('Job #1')).toBe(true)
 })
+
+test('a read tool called again with the same arguments answers from a short cache; tests and policy changes never do', async ($, on) => {
+  const core = {
+    tools: [
+      { name: 'gh_pr_view', access: 'read', category: 'code', description: 'PR', params: [{ name: 'pr', description: 'n' }], run: 'gh pr view "$1"' },
+      { name: 'test_run', access: 'read', category: 'tests', description: 'tests', params: [], run: 'npm test' },
+    ],
+  }
+  const { runs } = world(on, { CORE: JSON.stringify(core) })
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  const bash = () => runs.filter(r => r.argv[0] === 'bash').length
+  await $.tool.call({ tool: 'mcp__jobdesk__tb_gh_pr_view', pr: '12' })
+  const again = String((await $.tool.call({ tool: 'mcp__jobdesk__tb_gh_pr_view', pr: '12' })).result)
+  expect(bash()).toBe(1)
+  expect(again).toContain('(jobdesk: from a call')
+  await $.tool.call({ tool: 'mcp__jobdesk__tb_gh_pr_view', pr: '13' })
+  expect(bash()).toBe(2)
+  await $.tool.call({ tool: 'mcp__jobdesk__tb_test_run' })
+  await $.tool.call({ tool: 'mcp__jobdesk__tb_test_run' })
+  expect(bash()).toBe(4)
+  await $.command.run({ command: 'cred', args: 'allow GH_TOKEN gh_*' })
+  await $.tool.call({ tool: 'mcp__jobdesk__tb_gh_pr_view', pr: '12' })
+  expect(bash()).toBe(5)
+})

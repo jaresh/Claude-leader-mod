@@ -45,6 +45,12 @@
       "title": "Worker fork limit (tokens)",
       "description": "After a gate, a worker holding more context than this is not forked: a fresh worker continues with a short handoff. 0 always forks.",
       "default": 80000
+    },
+    "toolCacheSeconds": {
+      "type": "number",
+      "title": "Toolbox cache (seconds)",
+      "description": "A read tool called again with the same arguments within this time gets the earlier answer. Test tools and tools with \"cache\": false never do. 0 turns it off.",
+      "default": 300
     }
   },
   "license": "MIT"
