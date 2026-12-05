@@ -38,9 +38,23 @@ def backend():
         return chosen
     if sys.platform == 'darwin' and shutil.which('security'):
         return 'keychain'
-    if shutil.which('secret-tool') and os.environ.get('DBUS_SESSION_BUS_ADDRESS'):
+    if shutil.which('secret-tool') and os.environ.get('DBUS_SESSION_BUS_ADDRESS') and secret_service_answers():
         return 'secret'
     return 'vault'
+
+
+def secret_service_answers():
+    """Whether a Secret Service provider (GNOME Keyring, KWallet, KeePassXC) answers on the session bus.
+
+    secret-tool is only a client: installed with no provider running, every call fails
+    ("The name is not activatable"). A search for a name nothing has reads no secret and,
+    with a provider, ends quietly (found or not); without one it says why on stderr.
+    """
+    try:
+        r = subprocess.run(['secret-tool', 'search', 'service', 'jobdesk-probe'], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return not r.stderr.strip()
 
 
 # ---- vault: PRF-CTR encryption with HMAC-SHA256, encrypt-then-MAC

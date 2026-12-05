@@ -93,6 +93,10 @@ FAKE_SECRET_TOOL = r'''#!/usr/bin/env python3
 import os, sys
 d = os.environ['FAKE_STORE']
 a = sys.argv[1:]
+if os.environ.get('FAKE_NO_PROVIDER'):
+    sys.stderr.write('secret-tool: The name is not activatable\n'); sys.exit(1)
+if a[0] == 'search':
+    sys.exit(0)
 account = a[a.index('account') + 1]
 path = os.path.join(d, account)
 if a[0] == 'store':
@@ -157,6 +161,15 @@ class OsKeychains(unittest.TestCase):
 
     def test_secret_service(self):
         self.check('secret')
+
+    def test_without_a_provider_the_vault_is_chosen(self):
+        # secret-tool installed, but nothing answers on the bus: the automatic choice is the vault, not a backend that fails.
+        env = {**os.environ, 'HOME': self.home, 'PATH': f'{self.bin}:{os.environ["PATH"]}', 'FAKE_STORE': self.store, 'DBUS_SESSION_BUS_ADDRESS': 'unix:path=/nowhere'}
+        env.pop('JOBDESK_CRED_BACKEND', None)
+        backend = lambda: subprocess.run([sys.executable, CRED, 'backend'], capture_output=True, text=True, env=env).stdout.strip()
+        self.assertEqual(backend(), 'secret')
+        env['FAKE_NO_PROVIDER'] = '1'
+        self.assertEqual(backend(), 'vault')
 
     def test_keychain(self):
         self.check('keychain')
