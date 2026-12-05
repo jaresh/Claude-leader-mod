@@ -97,7 +97,7 @@ export const creditPrice = (cfg?: CopilotLimits) => cfg?.creditUsd ?? 0.01
 
 /** A figure the owner typed: dollars, or Copilot AI credits with an `aic` or `credits` unit. */
 export function toUsd(amount: number, unit: string | undefined, cfg?: CopilotLimits): number {
-  return unit && /^(aic|credits?)$/i.test(unit) ? round(amount * creditPrice(cfg)) : amount
+  return /^(aic|credits?)$/i.test(unit ?? '') ? round(amount * creditPrice(cfg)) : amount
 }
 
 const credits = (n: number, price: number) => Math.round(n / price).toLocaleString('en-US')

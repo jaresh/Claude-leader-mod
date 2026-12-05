@@ -3,6 +3,7 @@ import { expect, test } from 'claude-code/testing'
 import { autoGateFor, gateStats } from './hooks/decide'
 
 import { addSpend, brief, copilotCost, dayKey, describe, emptyLedger, newSpend, parseBudgets, route, setSpent, spent, standing, toUsd } from './hooks/budget'
+import { DEFAULT_SLOTS, parseSlots, slotsFor } from './hooks/queue'
 
 const NOW = new Date(2026, 4, 20, 15, 0).getTime()
 const DAY = 86_400_000
@@ -103,4 +104,49 @@ test('gate counts show which gates the owner always approves as recommended', ()
   const job = { kind: 'investigation', phase: 0, phases: [{ name: 'Plan', gate: 'plan-approval' }, { name: 'Go' }], ask: { type: 'plan-approval', text: '', at: 1 } } as never
   expect(autoGateFor(job, [{ kind: 'investigation', phase: 'Plan', why: '', retro: 1, at: 1 }])?.phase).toBe('Plan')
   expect(autoGateFor(job, [{ kind: 'implementation', phase: 'Plan', why: '', retro: 1, at: 1 }])).toBeUndefined()
+})
+
+test('limits at their edges: exactly at the switch point is near the limit, exactly at the limit is the limit', () => {
+  const at = (usd: number, c = cfg) => standing(c, addSpend(emptyLedger(), 'claude', usd, NOW), 'claude', NOW).state
+  // cfg: $25 a day, switching at 70% ($17.50).
+  expect([at(17.49), at(17.5), at(24.99), at(25), at(30)]).toEqual(['ok', 'low', 'low', 'out', 'out'])
+  // Without a switch point of its own or a shared one, a runner switches at 80%.
+  const plain = parseBudgets({ claude: { daily: 10 } })!
+  expect([at(7.99, plain), at(8, plain)]).toEqual(['ok', 'low'])
+  // A runner whose limits are all 0 has room, whatever it spent.
+  const none = parseBudgets({ claude: { daily: 0, monthly: 0 } })!
+  expect([at(1000, none), standing(none, emptyLedger(), 'claude', NOW).share]).toEqual(['ok', 0])
+})
+
+test('the ledger at its edges: nothing added for nothing spent, two months kept, a session total that has not moved', () => {
+  const l = addSpend(emptyLedger(), 'claude', 1, NOW)
+  expect(addSpend(l, 'claude', 0, NOW)).toBe(l)
+  expect(addSpend(l, 'claude', -2, NOW)).toBe(l)
+  let long = emptyLedger()
+  for (let d = 0; d < 70; d++) long = addSpend(long, 'copilot', 1, NOW - d * DAY)
+  const days = Object.keys(long.days).sort()
+  expect([days.length, days.at(-1), days[0]]).toEqual([62, dayKey(NOW), dayKey(NOW - 61 * DAY)])
+  expect([newSpend(4, 4), newSpend(0, undefined)]).toEqual([0, 0])
+  // Dollars and credits; a unit that is not credits is dollars.
+  expect([toUsd(12, 'AIC'), toUsd(12, 'Credits'), toUsd(12, 'usd'), toUsd(12, undefined)]).toEqual([0.12, 0.12, 12, 12])
+  expect([brief(standing(cfg, addSpend(emptyLedger(), 'claude', 99.995, NOW), 'claude', NOW)), brief(standing(cfg, addSpend(emptyLedger(), 'claude', 100, NOW), 'claude', NOW))]).toEqual([
+    'claude $100.00/25 day $100.00/400 mo ✖',
+    'claude $100/25 day $100/400 mo ✖',
+  ])
+})
+
+test("a developer's settings: only sensible values are kept", () => {
+  for (const bad of [undefined, null, 'claude', 5, true]) expect([bad, parseBudgets(bad), parseSlots(bad)]).toEqual([bad, undefined, undefined])
+  expect(parseBudgets({ claude: { daily: -1, monthly: '40', switchAt: 0.5 }, copilot: 'lots', downgrade: false, prefer: 'gpt' })).toEqual({
+    claude: { daily: undefined, monthly: undefined, switchAt: 0.5, premiumRequestUsd: undefined, perRunUsd: undefined, creditUsd: undefined },
+    copilot: undefined,
+    switchAt: undefined,
+    prefer: undefined,
+    downgrade: false,
+  })
+  expect(parseBudgets({ downgrade: true })).not.toHaveProperty('downgrade')
+  expect(parseBudgets({ prefer: 'copilot' })!.prefer).toBe('copilot')
+  expect(parseSlots({ claude: 2.7, copilot: 0 })).toEqual({ claude: 2, copilot: undefined })
+  expect(parseSlots({ claude: 1, copilot: '3' })).toEqual({ claude: 1, copilot: undefined })
+  expect([DEFAULT_SLOTS, slotsFor('claude', undefined), slotsFor('copilot', {}), slotsFor('copilot', { copilot: 5 })]).toEqual([{ claude: 3, copilot: 2 }, 3, 2, 5])
 })

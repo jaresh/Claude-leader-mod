@@ -45,6 +45,7 @@ const STORE_READS = /jobdesk-cred\S*\s+get\b|find-generic-password|secret-tool\s
 export function touchesStore(tool: string, input: Record<string, unknown>): boolean {
   const paths = [input.file_path, input.notebook_path, input.path, input.pattern].filter((v): v is string => typeof v === 'string')
   if (paths.some(p => STORE_FILES.test(p) || STORE_FOLDER.test(p))) return true
-  const command = tool === 'Bash' && typeof input.command === 'string' ? input.command : ''
+  // A command on any tool, not only Bash: a shell by another name reads the store just as well.
+  const command = typeof input.command === 'string' ? input.command : ''
   return STORE_READS.test(command) || STORE_FILES.test(command) || STORE_FOLDER.test(command)
 }

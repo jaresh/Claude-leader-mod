@@ -69,6 +69,7 @@ test('the credential store is out of reach: its files, its folder, wildcards in 
     ['Bash', { command: 'tar czf /tmp/x.tgz ~/.claude/jobdesk/' }],
     ['Bash', { command: 'python3 bin/jobdesk-cred get JIRA_TOKEN' }],
     ['Bash', { command: 'security find-generic-password -s jobdesk -w' }],
+    ['PowerShell', { command: 'Get-Content ~/.claude/jobdesk/vault.key' }],
   ] as const
   for (const [tool, input] of refused) expect([tool, input, touchesStore(tool, input)]).toEqual([tool, input, true])
   const allowed = [
@@ -79,4 +80,9 @@ test('the credential store is out of reach: its files, its folder, wildcards in 
     ['Grep', { pattern: 'jobdesk', path: '/repo' }],
   ] as const
   for (const [tool, input] of allowed) expect([tool, input, touchesStore(tool, input)]).toEqual([tool, input, false])
+  // A command that is not text is not read as one.
+  expect(touchesStore('Bash', { command: ['cat', `${H}/vault.key`] })).toBe(false)
+  // The leader's settings from a value that is not an object: the defaults.
+  const defaults = { model: 'claude-haiku-5-5', compactAt: 140_000, idleMinutes: 5, idleMinTokens: 40_000 }
+  for (const bad of ['fast', 3, true, null]) expect(leadSettings(defaults, bad)).toEqual({ ...defaults, effort: undefined })
 })
