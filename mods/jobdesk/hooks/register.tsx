@@ -431,6 +431,31 @@ async function addProject($: $, path: string, name?: string, onboard = true): Pr
   return `Project ${chosen} added (${clean}). Scan: ${facts || 'nothing recognised'}.\n${started}`
 }
 
+/**
+ * A brand-new project, when the owner asks for one: repos/<name> in the leader's repo, a git repository with a
+ * README saying what it is for, registered at once. No onboarding job: there is no code to study yet.
+ */
+async function createProject($: $, name: string, about: string): Promise<string> {
+  const chosen = name.trim()
+  if (!isProjectName(chosen)) return `"${chosen}" is not a project name: lower case letters, digits and dashes, a letter first.`
+  if ((await read($, projects))[chosen]) return `There is a project ${chosen} already.`
+  const dir = `${await $.session.cwd()}/repos/${chosen}`
+  if (await $.fs.exists(dir)) return `${dir} is there already: add it by its path.`
+  const git = (argv: string[]) => $.process.run(['git', '-C', dir, ...argv], { timeoutMs: 30_000 })
+  await $.process.run(['mkdir', '-p', dir], { timeoutMs: 10_000 })
+  const init = await git(['init', '-q', '-b', 'main'])
+  if (init.exitCode !== 0) return `Could not create ${dir}: ${init.stderr.trim()}`
+  const summary = about.trim()
+  await $.fs.write(`${dir}/README.md`, `# ${chosen}\n${summary ? `\n${summary}\n` : ''}`)
+  // A first commit, so jobs that change code get worktrees; it needs your git identity, and waits for it otherwise.
+  await git(['add', 'README.md'])
+  const commit = await git(['commit', '-q', '-m', `Start ${chosen}`])
+  const p = await scanProject($, { name: chosen, path: dir, about: summary || undefined, onboarding: 'done', branch: 'main' })
+  await addLog($, 'leader', `+ new project ${chosen}: ${dir}`)
+  await afterProjectsChanged($)
+  return `Project ${p.name} created: ${dir}, a new git repository on main${commit.exitCode === 0 ? ' with a first commit' : ' (no first commit: set your git user.name and user.email, then commit the README)'}. Jobs on ${p.name} run there; there is no onboarding, as there is no code yet.`
+}
+
 /** Starts the project's onboarding job: it studies the code and drafts knowledge.md for the owner to accept. */
 async function startOnboarding($: $, name: string): Promise<string> {
   const p = (await read($, projects))[name]
@@ -1452,7 +1477,7 @@ function leaderSection(wf: Workflows): string {
 - The owner has spend limits for Claude and for Copilot. Start jobs with runner auto (the default) and jobdesk picks the runner by them: when one is near its limit, jobs go to the other. Pass runner and force: true only when the owner asks for a runner in spite of its limit. When job_start says no runner has budget left, ask the owner. ${T('job_status')} shows where each stands; keep your own turns short when Claude is near its limit.
 - Jobs that change code run in a git worktree and branch of their own (jobdesk/job-N-…); their results name the branch. Merging is the owner's call: tell them the branch, never merge it yourself.
 - Plan several jobs in one ${T('jobs_start')} call, with afterItems for the order; jobdesk queues them and starts each when it can, so you need not wait or poll.
-- You lead work on the owner's projects on disk; ${T('job_status')} lists them. Give every job its project: its worker runs in that project's folder (or a worktree of it) and starts with the project's facts and knowledge. To add a project the owner names, call ${T('project_add')}: an onboarding job then studies it.
+- You lead work on the owner's projects on disk; ${T('job_status')} lists them. Give every job its project: its worker runs in that project's folder (or a worktree of it) and starts with the project's facts and knowledge. To add a project the owner names, call ${T('project_add')}: an onboarding job then studies it. When the owner asks for a new project, call it with create: true, a name and what it is for.
 - Finished jobs go to a retro queue. When the owner asks for a retro, call ${T('retro_run')} with the project; its proposals wait for the owner in the Jobs pane.
 - The jobdesk toolbox (${T(TOOL_PREFIX)}* tools: GitHub, Jira and the project's and owner's own) does common operations in one call: use them before working out commands, and name the useful ones in a job's task. A "write" tool acts outside this machine: ask the owner first.${learned.length ? `\n\nLessons from earlier retros, follow them:\n${learned.map(r => `- ${r}`).join('\n')}` : ''}`
 }
@@ -1784,18 +1809,19 @@ export const register: Register = (on, options) => {
     await $.tool.register({
       name: 'project_add',
       isDeferred: false,
-      description: "Add a project on disk for the leader to work on, when the owner asks: a scan finds its language, commands and default branch, and an onboarding job (read-only) studies it and drafts its knowledge file, which the owner accepts at a gate. Everything about it is kept in the leader's projects/<name>/, never in the project.",
+      description: "Add a project for the leader to work on, when the owner asks. An existing one (a folder, or a git URL cloned into the leader's repos/): a scan finds its language, commands and default branch, and an onboarding job (read-only) studies it and drafts its knowledge file, which the owner accepts at a gate. A brand-new one (create: true, with name and about): a new git repository in the leader's repos/<name>, no onboarding. Everything the leader knows about it is kept in its projects/<name>/, never in the project.",
       inputSchema: {
         type: 'object',
         properties: {
-          path: { type: 'string', description: "The project's folder, absolute; or a git URL, cloned into the leader's repos/" },
-          name: { type: 'string', description: 'A short name (lower case, dashes); from the folder name when left out' },
+          path: { type: 'string', description: "An existing project's folder, absolute; or a git URL, cloned into the leader's repos/" },
+          name: { type: 'string', description: 'A short name (lower case, dashes): required for a new project; from the folder name when left out' },
           onboard: { type: 'boolean', description: 'false: no onboarding job now' },
+          create: { type: 'boolean', description: 'true: a brand-new project the owner asked for, in a new git repository (no path)' },
+          about: { type: 'string', description: 'For a new project: what it is for, one or two sentences (goes into its README)' },
         },
-        required: ['path'],
       },
     })
-    await $.command.register({ name: 'project', description: 'Projects: /project (list), /project add <path or git URL> [name], /project scan <name>, /project onboard <name>, /project remove <name>' })
+    await $.command.register({ name: 'project', description: 'Projects: /project (list), /project add <path or git URL> [name], /project new <name> [what it is for], /project scan <name>, /project onboard <name>, /project remove <name>' })
     await $.command.register({ name: 'jobdesk', description: 'Set up and check jobdesk: /jobdesk init writes your config, /jobdesk doctor checks tools, Copilot, credentials and limits, /jobdesk digest shows the day' })
     await $.command.register({ name: 'jobs', description: 'Open the Jobs pane; /jobs clean removes the worktrees of ended jobs (their branches stay)' })
     await $.command.register({ name: 'gates', description: 'Auto-gates: gates jobdesk approves by itself. /gates lists them, /gates off N removes one' })
@@ -1895,6 +1921,7 @@ export const register: Register = (on, options) => {
     const name = rest[0] ?? ''
     const all = await read($, projects)
     if (sub === 'add') return { text: rest[0] ? await addProject($, rest[0], rest[1]) : 'Usage: /project add <absolute path or git URL> [name]' }
+    if (sub === 'new') return { text: rest[0] ? await createProject($, rest[0], rest.slice(1).join(' ')) : 'Usage: /project new <name> [what it is for]' }
     if (sub === 'onboard') return { text: await startOnboarding($, name) }
     if (sub === 'scan') {
       const p = all[name]
@@ -1924,7 +1951,9 @@ export const register: Register = (on, options) => {
 
   on('tool.run', own('project_add'), async ($, e) => {
     const a = args(e)
-    return { result: await addProject($, String(a.path ?? ''), typeof a.name === 'string' ? a.name : undefined, a.onboard !== false) }
+    if (a.create === true) return { result: await createProject($, String(a.name ?? ''), String(a.about ?? '')) }
+    if (typeof a.path !== 'string' || !a.path.trim()) return { result: 'Give the project\'s path or git URL, or create: true with a name for a new one.' }
+    return { result: await addProject($, a.path, typeof a.name === 'string' ? a.name : undefined, a.onboard !== false) }
   }).catch((_$, _e, next) => ({ result: `jobdesk: project_add failed: ${String(next.error ?? 'unknown error').slice(0, 300)}` }))
 
   on('command.run', { command: 'gates' }, async ($, e) => {

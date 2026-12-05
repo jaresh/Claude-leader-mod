@@ -34,7 +34,7 @@ The leader is one session you start at the beginning of the day, in this repo. I
 
 `./leader` starts Claude Code in this folder, from wherever you run it, with both mods loaded from `mods/`. jobdesk turns itself on only there: loaded in a session anywhere else, it leaves the model, compaction and the pane alone, and keeps only its credential guard.
 
-Inside the leader, `/jobdesk doctor` checks everything again; `/project` lists your projects, and `/project add <path or git URL>` adds one.
+Inside the leader, `/jobdesk doctor` checks everything again; `/project` lists your projects, and `/project add <path or git URL>` adds one. Or just ask: "add the project ~/work/shop", or "start a new project, billing, for the shop's invoices", which makes a new git repository in `repos/billing`.
 
 ## jobdesk mod
 

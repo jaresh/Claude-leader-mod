@@ -1075,3 +1075,23 @@ test('outside its repo the leader is off: no tools, no pane, no model change; on
   const read = await $.tool.call({ tool: 'Read', file_path: '/home/me/.claude/' + 'jobdesk/vault.key' })
   expect(String(read.deny ?? read.text)).toContain('not for agents')
 })
+
+test('a new project on request: a git repository in repos/, registered at once, with no onboarding', async ($, on) => {
+  const { spawns, runs, writes } = world(on)
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  const made = String((await $.tool.call({ tool: 'mcp__jobdesk__project_add', create: true, name: 'billing', about: 'Invoices for the shop.' })).result)
+  expect(made).toBe('Project billing created: /repo/repos/billing, a new git repository on main with a first commit. Jobs on billing run there; there is no onboarding, as there is no code yet.')
+  const git = runs.filter(r => r.argv[0] === 'git' && r.argv[2] === '/repo/repos/billing').map(r => r.argv.slice(3))
+  expect(git.slice(0, 3)).toEqual([['init', '-q', '-b', 'main'], ['add', 'README.md'], ['commit', '-q', '-m', 'Start billing']])
+  expect(writes.find(w => w.path === '/repo/repos/billing/README.md')!.text).toBe('# billing\n\nInvoices for the shop.\n')
+  const file = JSON.parse(writes.filter(w => w.path === '/repo/projects/billing/project.json').at(-1)!.text)
+  expect([file.path, file.about, file.onboarding, file.branch]).toEqual(['/repo/repos/billing', 'Invoices for the shop.', 'done', 'main'])
+  expect(spawns).toHaveLength(0)
+  // Jobs on it run there.
+  await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'investigation', title: 'Plan it', task: 'x', project: 'billing', runner: 'claude' })
+  expect((spawns[0] as { cwd?: string }).cwd).toBe('/repo/repos/billing')
+  // The same from the prompt line; refused: a name taken, a bad name, no path and no create.
+  expect(String((await $.command.run({ command: 'project', args: 'new billing again' })).text)).toBe('There is a project billing already.')
+  expect(String((await $.command.run({ command: 'project', args: 'new Bad_Name' })).text)).toContain('is not a project name')
+  expect(String((await $.tool.call({ tool: 'mcp__jobdesk__project_add', name: 'x' })).result)).toContain('or create: true with a name')
+})
