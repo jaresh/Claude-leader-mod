@@ -42,6 +42,10 @@ The job: run the unit tests and the build matrix and report the result. Read onl
      `bubblewrap` and `/dev/ptmx` all work.
    - *Fixed:* `/jobdesk doctor` reports a missing `/bin/bash` when Copilot is installed, with the NixOS
      remedy (`services.envfs.enable = true;` or a `/bin/bash` link).
+   - *After the owner enabled envfs:* Copilot's shell runs (`echo` for real, 0.14 AIC). But `stat
+     /bin/bash` still fails from some processes: envfs answers a lookup only when the calling process
+     has bash on its `PATH`. So doctor starts `/bin/bash -c true` instead of checking that the file
+     exists, the same thing Copilot does.
 2. **A Copilot run whose shell never started was taken at its word.** *Bug, fixed.*
    - With no shell, the model still wrote the output it expected (asked to `echo hello-sim`, it
      answered `hello-sim`), and jobdesk turned its plan and result into gates and "done".

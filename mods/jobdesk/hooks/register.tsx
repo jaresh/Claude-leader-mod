@@ -1897,8 +1897,9 @@ async function doctor($: $): Promise<string> {
     if (missing.length === 0) ok(`Copilot CLI: every flag jobdesk passes is in its help (${COPILOT_FLAGS.join(' ')})`)
     else bad(`Copilot CLI lacks ${missing.join(', ')} in its help: Copilot jobs may fail or run without jobdesk's limits. Check hooks/copilot.ts against copilot --help.`)
     if (/premium request|AI credit|AIC/i.test(text)) ok('Copilot help mentions its usage units')
-    // Copilot CLI runs every shell command through /bin/bash, whatever $SHELL or PATH say.
-    if (await $.fs.exists('/bin/bash')) ok('/bin/bash: Copilot workers can run commands')
+    // Copilot CLI runs every shell command through /bin/bash, whatever $SHELL or PATH say. Started, not
+    // looked up: under NixOS's envfs the path answers only a process that has bash on its PATH.
+    if ((await run(['/bin/bash', '-c', 'true']))?.exitCode === 0) ok('/bin/bash: Copilot workers can run commands')
     else bad('/bin/bash is missing: Copilot CLI runs its shell there, so every command a Copilot worker runs fails, and its jobs fail with it. On NixOS: services.envfs.enable = true, or link /bin/bash to a bash. Until then, run jobs on Claude.')
   }
 

@@ -930,7 +930,8 @@ test('/jobdesk init writes a config to fill in; /jobdesk doctor checks the setup
     '  --secret-env-vars[=vars...]           Environment variable names whose values',
     '  --session-id <id>                     Resume an existing session or task by',
   ].join('\n')
-  const { files } = world(on, {}, { stdout: help })
+  let bash = false
+  const { files } = world(on, {}, { stdout: help, run: argv => (argv[0] === '/bin/bash' && !bash ? { exitCode: 127, stdout: '' } : undefined) })
   await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
   const init = String((await $.command.run({ command: 'jobdesk', args: 'init' })).text)
   expect(init).toContain('Wrote local/config.json')
@@ -946,7 +947,7 @@ test('/jobdesk init writes a config to fill in; /jobdesk doctor checks the setup
   expect(report).toContain('parallel jobs: claude 3, copilot 2')
   // Copilot's shell is /bin/bash, whatever PATH says: where it is missing, every Copilot command fails.
   expect(report).toContain('✗ /bin/bash is missing')
-  files['/bin/bash'] = ''
+  bash = true
   expect(String((await $.command.run({ command: 'jobdesk', args: 'doctor' })).text)).toContain('✓ /bin/bash: Copilot workers can run commands')
 })
 
