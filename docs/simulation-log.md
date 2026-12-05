@@ -103,6 +103,22 @@ The job: run the unit tests and the build matrix and report the result. Read onl
    - Doctor says `no knowledge file yet (/project onboard driverbuild)`. Onboarding starts by itself
      only for projects added through setup or `/project add`.
 
+10. **The leader's guidance never reached its system prompt.** *Open, the biggest so far.*
+   - The leader, run by Claude through a pseudo-terminal, printed: `jobdesk: its prompt.compose hook
+     was skipped. "cc-plugin-sec-default" runs first and sent the event on past it.`
+   - `cc-plugin-sec-default@builtin` is a built-in Claude Code plugin. jobdesk's hook is correct (it
+     awaits `next(e)` and adds its section), but it never runs, so the leader works without its rules.
+     That likely explains findings 3 and 6, and makes their guidance fixes untestable until this is
+     solved.
+   - Candidate fixes: find out from the engine's docs whether a plugin can run beneath a built-in's
+     `prompt.compose`; failing that, give the leader its rules another way, such as a git-ignored
+     `CLAUDE.local.md` that jobdesk writes and refreshes, or `--append-system-prompt` in `./leader`.
+11. **Cost: the subscription's 7-day window was nearly used up.** *Constraint.*
+   - The pane showed the subscription's 5-hour and 7-day windows, the 7-day one nearly full. Claude's
+     per-job spend estimate says nothing about these windows, which are what actually limit the
+     owner.
+   - A candidate improvement: the leader and doctor read the subscription windows and warn near them.
+
 ## Simulated project work, done by hand while the Copilot worker was blocked
 
 - The nightly failed: `gpudemo` was built on kernels 5.4 and 5.9, below its minimum of 5.10.
