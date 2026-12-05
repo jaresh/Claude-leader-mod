@@ -4,6 +4,7 @@ import type { EngineInterface, Register } from 'claude-code'
 import type { Answer, Ask, AskType, Budget, CredPolicy, Creds, Job, Kind, KindName, Layer, Leader, LogEntry, Option, RetroRecord, Toolbox, ToolDef, ToolFile, Workflows } from '../types'
 import { addSpend, brief, copilotCost, describe, emptyLedger, newSpend, parseBudgets, route, RUNNERS, setSpent, standing, toUsd } from './budget'
 import type { Ledger, Runner } from './budget'
+import { busy, parseSlots, readiness, slotsFor } from './queue'
 import { bridgeConfig, COPILOT_PROTOCOL, copilotArgv, copilotEnv, phaseLine, sessionOf } from './copilot'
 import { afterGate, applyProposals, choices, parseAsk, parseProposals, pickOf, proposalLine, recordOf, segment } from './decide'
 import { countOp, mergeLayers, missingEnv, parseToolFile, repeatedOps, schemaOf, TOOL_PREFIX, toolArgv, toolSummary, upsertTool } from './toolbox'
@@ -523,14 +524,19 @@ async function runTool($: $, tool: ToolDef, input: Record<string, unknown>): Pro
 /** Reads the limits from the personal config and the ledger from the store. */
 async function loadBudget($: $): Promise<void> {
   let cfg: Budget['cfg']
+  let slots: Budget['slots']
   try {
     const path = `${await home($)}/.claude/jobdesk/config.json`
-    if (await $.fs.exists(path)) cfg = parseBudgets((JSON.parse(String(await $.fs.read(path))) as { budgets?: unknown }).budgets)
+    if (await $.fs.exists(path)) {
+      const raw = JSON.parse(String(await $.fs.read(path))) as { budgets?: unknown; parallel?: unknown }
+      cfg = parseBudgets(raw.budgets)
+      slots = parseSlots(raw.parallel)
+    }
   } catch {
     // A broken config sets no limits; /tools shows the file was skipped.
   }
   const ledger = ((await $.store.get(SPEND_KEY).catch(() => undefined)) as Ledger | undefined) ?? emptyLedger()
-  await update($, budget, b => ({ ...b, cfg, ledger }))
+  await update($, budget, b => ({ ...b, cfg, ledger, slots }))
   await refreshStatus($)
 }
 
@@ -577,7 +583,7 @@ async function refreshStatus($: $): Promise<void> {
   const count = (s: Job['status']) => list.filter(j => j.status === s).length
   const waiting = count('needs-input')
   const queued = (await read($, queue)).length
-  const parts = [`${count('running')} running`, `${waiting} need${waiting === 1 ? 's' : ''} you`, `${count('done')} done`]
+  const parts = [`${count('running')} running`, ...(count('queued') ? [`${count('queued')} queued`] : []), `${waiting} need${waiting === 1 ? 's' : ''} you`, `${count('done')} done`]
   if (queued) parts.push(`↻ ${queued} for retro`)
   const b = await read($, budget)
   const now = await $.clock.now()
@@ -732,6 +738,7 @@ async function runCopilot($: $, next: Job, prompt: string, handoff: string, wf: 
     if (!job || job.status === 'cancelled') return
     // Whatever Copilot printed, a value jobdesk handed out this session is cut from it before the owner or the leader reads it.
     const said = await finishRun($, job, code === 0 ? 'completed' : 'failed', redact(code === 0 ? out : `${out}\n${err}`.trim() || `exit ${code}`, secrets))
+    await pump($)
     if (said) await $.prompt.submit({ text: said })
   })()
   return `Job #${next.id} (${next.kind}) started on Copilot (${model}): ${chain({ ...next, status: 'running' })}`
@@ -828,31 +835,95 @@ export async function startJob(
   model?: string,
   retroOf?: number[],
   force = false,
+  after: number[] = [],
 ): Promise<string> {
   const kinds = kindsOf(await read($, workflows))
   const def = kind === 'retro' ? RETRO_KIND : kinds[kind]
   if (!def) return `Unknown kind "${kind}". Kinds: ${Object.keys(kinds).join(', ')}.`
+  const known = new Set((await read($, jobs)).map(j => j.id))
+  const unknown = after.filter(id => !known.has(id))
+  if (unknown.length) return `There is no job ${unknown.map(id => `#${id}`).join(', ')} to wait for.`
   const now = await $.clock.now()
-  // The owner's spend limits pick the runner: one near its limit hands jobs to the other. A retro runs here, on Claude.
-  const b = await read($, budget)
-  const routed = kind === 'retro' ? { runner: 'claude' as const } : route(requested, force, b.cfg, b.ledger, now)
-  if (!routed.runner) {
-    await addLog($, 'leader', `$ not started: ${title}`)
-    return routed.refused ?? 'No runner has budget left.'
+  // A retro runs at once, on Claude. Any other job joins the queue, which starts it now if it can.
+  if (kind === 'retro') {
+    const job = await addJob($, { kind, title, task, phases: def.phases, runner: 'claude', status: 'running', retroOf }, now)
+    await addLog($, 'retro', `started retro: ${title}`, job.id)
+    void $.ui.open({ id: PANE, title: 'Jobs' })
+    return spawnRun($, job, '')
   }
-  const runner: Runner = routed.runner
-  if (runner !== 'copilot') model = undefined
-  if (routed.note) await addLog($, 'leader', `$ ${routed.note}`.slice(0, 120))
+  const job = await addJob($, { kind, title, task, phases: def.phases, runner: requested === 'auto' ? 'claude' : requested, model, status: 'queued', after, request: { runner: requested, force } }, now)
+  void $.ui.open({ id: PANE, title: 'Jobs' })
+  const said = await pump($, job.id)
+  return said ?? `Job #${job.id} (${kind}) is queued: ${(await read($, jobs)).find(j => j.id === job.id)?.note ?? 'waiting'}.`
+}
+
+async function addJob($: $, fields: Omit<Job, 'id' | 'phase' | 'startedAt' | 'updatedAt' | 'history'>, now: number): Promise<Job> {
   let job: Job | undefined
   await update($, jobs, list => {
     const id = list.reduce((max, j) => Math.max(max, j.id), 0) + 1
-    job = { id, kind, title, task, phases: def.phases, runner, model, phase: 0, status: 'running', startedAt: now, updatedAt: now, history: [{ at: now, status: 'running', phase: 0 }], ...(retroOf ? { retroOf } : {}) }
+    job = { ...fields, id, phase: 0, startedAt: now, updatedAt: now, history: [{ at: now, status: fields.status, phase: 0 }] }
     return [...list, job]
   })
-  await addLog($, kind === 'retro' ? 'retro' : 'start', `started ${kind}${runner === 'copilot' ? ' on Copilot' : ''}: ${title}`, job!.id)
-  void $.ui.open({ id: PANE, title: 'Jobs' })
-  const started = await spawnRun($, job!, '')
-  return routed.note ? `${started}\nBudget: ${routed.note}` : started
+  return job!
+}
+
+// One pass of the queue at a time: two passes could start the same job.
+let pumping: Promise<string | undefined> = Promise.resolve(undefined)
+
+/**
+ * Starts every queued job that can start: its dependencies done, a runner with
+ * budget (the spend limits pick it, now) and a free slot on that runner. One
+ * whose dependency failed or was cancelled is cancelled too. Returns what
+ * happened to job `id`, when that one started or was refused.
+ */
+function pump($: $, id?: number): Promise<string | undefined> {
+  pumping = pumping.catch(() => undefined).then(() => pumpOnce($, id))
+  return pumping
+}
+
+async function pumpOnce($: $, id?: number): Promise<string | undefined> {
+  let said: string | undefined
+  for (const queued of (await read($, jobs)).filter(j => j.status === 'queued')) {
+    const all = await read($, jobs)
+    const ready = readiness(queued, all)
+    if ('broken' in ready) {
+      const why = ready.broken.map(d => `#${d.id} ${d.status}`).join(', ')
+      await patch($, queued.id, j => ({ ...j, status: 'cancelled', result: `not started: ${why}`, note: undefined }))
+      $.ui.toast(`Job #${queued.id} not started: ${why}`)
+      if (queued.id === id) said = `Job #${queued.id} was not started: ${why}.`
+      continue
+    }
+    if ('waitsFor' in ready) {
+      await noteQueued($, queued, `waits for ${ready.waitsFor.map(d => `#${d}`).join(', ')}`)
+      continue
+    }
+    const now = await $.clock.now()
+    const b = await read($, budget)
+    const req = queued.request ?? { runner: queued.runner ?? 'claude' }
+    const routed = route(req.runner, req.force === true, b.cfg, b.ledger, now)
+    if (!routed.runner) {
+      await noteQueued($, queued, 'waits: no runner has budget left')
+      if (queued.id === id) said = `Job #${queued.id} is queued: ${routed.refused}`
+      continue
+    }
+    const runner = routed.runner
+    const free = slotsFor(runner, b.slots) - busy(runner, all)
+    if (free <= 0) {
+      await noteQueued($, queued, `waits for a free ${runner} slot (${slotsFor(runner, b.slots)} running)`)
+      continue
+    }
+    const next = (await patch($, queued.id, j => ({ ...j, runner, model: runner === 'copilot' ? j.model : undefined, status: 'running', note: undefined })))!
+    if (routed.note) await addLog($, 'leader', `$ ${routed.note}`.slice(0, 120), next.id)
+    await addLog($, 'start', `started ${next.kind}${runner === 'copilot' ? ' on Copilot' : ''}: ${next.title}`, next.id)
+    const started = await spawnRun($, next, '')
+    if (queued.id === id) said = routed.note ? `${started}\nBudget: ${routed.note}` : started
+    else void $.ui.toast(`▶ job #${next.id} started: ${next.title}`)
+  }
+  return said
+}
+
+async function noteQueued($: $, job: Job, note: string): Promise<void> {
+  if (job.note !== note) await patch($, job.id, j => ({ ...j, note }))
 }
 
 /** Starts a retro over everything in the queue. */
@@ -944,6 +1015,7 @@ export async function answerJob($: $, id: number, decision: Decision, text = '',
     await patch($, id, j => ({ ...j, status: 'cancelled', ask: undefined }))
     $.ui.toast(`Job #${id} cancelled`)
     await addLog($, 'answer', 'cancelled by the owner', id)
+    await pump($)
     return `Job #${id} cancelled.`
   }
   if (job.status !== 'needs-input' || !job.ask || (!job.agentId && job.runner !== 'copilot' && !job.restored)) return `Job #${id} is not waiting for input (it is ${job.status}).`
@@ -1022,8 +1094,35 @@ async function registerStartTool($: $): Promise<void> {
         },
         force: { type: 'boolean', description: 'Only when the owner asked for this runner in spite of its spend limit: run it there anyway.' },
         model: { type: 'string', description: 'For copilot: the model to run on, e.g. claude-sonnet-4.5' },
+        after: { type: 'array', items: { type: 'number' }, description: 'Job numbers that must be done first: the job waits in the queue and starts by itself' },
       },
       required: ['kind', 'title', 'task'],
+    },
+  })
+  await $.tool.register({
+    name: 'jobs_start',
+    isDeferred: false,
+    description: `Start several jobs in one call: a plan. Each is queued and starts by itself when the jobs it waits for are done and its runner has a free slot (the owner sets how many run at once); runners follow the spend limits. Use this instead of several job_start calls. Kinds: ${names.join(', ')}.`,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        jobs: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              kind: { type: 'string', enum: names },
+              title: { type: 'string' },
+              task: { type: 'string' },
+              runner: { type: 'string', enum: ['auto', 'claude', 'copilot'] },
+              after: { type: 'array', items: { type: 'number' }, description: 'Existing job numbers to wait for' },
+              afterItems: { type: 'array', items: { type: 'number' }, description: 'Positions in this list (1 = the first) to wait for' },
+            },
+            required: ['kind', 'title', 'task'],
+          },
+        },
+      },
+      required: ['jobs'],
     },
   })
 }
@@ -1037,6 +1136,7 @@ function leaderSection(wf: Workflows): string {
 - When the owner asks about a job that waits, show its options from ${T('job_status')} (★ marks the worker's recommendation) the same way, and pass the pick to ${T('job_answer')} as \`option\`, with any words of their own as \`text\`.
 - Never ask the owner to paste a secret into the chat, and never read one out. Toolbox tools get credentials from the jobdesk credential store by themselves; ${T('cred_status')} lists what is stored and what is missing. To add one, the owner runs, in a terminal of their own: python3 <jobdesk>/bin/jobdesk-cred set NAME (the exact command is in /cred).
 - The owner has spend limits for Claude and for Copilot. Start jobs with runner auto (the default) and jobdesk picks the runner by them: when one is near its limit, jobs go to the other. Pass runner and force: true only when the owner asks for a runner in spite of its limit. When job_start says no runner has budget left, ask the owner. ${T('job_status')} shows where each stands; keep your own turns short when Claude is near its limit.
+- Plan several jobs in one ${T('jobs_start')} call, with afterItems for the order; jobdesk queues them and starts each when it can, so you need not wait or poll.
 - Finished jobs go to a retro queue. When the owner asks for a retro, call ${T('retro_run')}; its proposals wait for the owner in the Jobs pane.
 - The jobdesk toolbox (${T(TOOL_PREFIX)}* tools: GitHub, Jira and the project's and owner's own) does common operations in one call: use them before working out commands, and name the useful ones in a job's task. A "write" tool acts outside this machine: ask the owner first.${learned.length ? `\n\nLessons from earlier retros, follow them:\n${learned.map(r => `- ${r}`).join('\n')}` : ''}`
 }
@@ -1223,6 +1323,7 @@ export const register: Register = (on, options) => {
       void saveJobs($).catch(() => undefined)
       void idleCompact($).catch(() => undefined)
       void countClaudeSpend($).catch(() => undefined)
+      void pump($).catch(() => undefined)
     })
     // Animate while anything runs or waits: spinners, the pulsing gate card, the growing lanes.
     $.clock.every(250, () => {
@@ -1406,8 +1507,26 @@ export const register: Register = (on, options) => {
       typeof args(e).model === 'string' ? (args(e).model as string) : undefined,
       undefined,
       args(e).force === true,
+      Array.isArray(args(e).after) ? (args(e).after as unknown[]).map(Number).filter(Number.isFinite) : [],
     ),
   }))
+
+  on('tool.run', own('jobs_start'), async ($, e) => {
+    const items = Array.isArray(args(e).jobs) ? (args(e).jobs as Record<string, unknown>[]) : []
+    if (items.length === 0) return { result: 'No jobs given.' }
+    const ids: number[] = []
+    const out: string[] = []
+    for (const [i, item] of items.entries()) {
+      const nums = (v: unknown) => (Array.isArray(v) ? v.map(Number).filter(Number.isFinite) : [])
+      const after = [...nums(item.after), ...nums(item.afterItems).map(n => ids[n - 1]).filter((n): n is number => n !== undefined)]
+      const runner = item.runner === 'claude' || item.runner === 'copilot' ? (item.runner as Runner) : 'auto'
+      const said = await startJob($, String(item.kind), String(item.title ?? `job ${i + 1}`), String(item.task ?? ''), runner, undefined, undefined, false, after)
+      const made = (await read($, jobs)).at(-1)
+      if (made && made.title === String(item.title ?? `job ${i + 1}`)) ids.push(made.id)
+      out.push(`${i + 1}. ${said}`)
+    }
+    return { result: out.join('\n') }
+  })
 
   on('tool.run', own('job_answer'), async ($, e) => {
     const a = args(e)
@@ -1520,10 +1639,14 @@ export const register: Register = (on, options) => {
     // The run's cost goes on the job; the ledger already has it, in the session's total.
     const ran = (await $.agent.list().catch(() => [])).find(a => a.id === e.agentId)
     if (ran?.cost?.usd) await patch($, job.id, j => ({ ...j, cost: (j.cost ?? 0) + ran.cost!.usd }))
+    // A run ended: its slot is free, and a job that waited for it may start.
     if (e.status !== 'completed') {
-      return { text: (await finishRun($, job, e.status, e.text)) ?? `jobdesk: job #${job.id} waits for the owner` }
+      const failed = (await finishRun($, job, e.status, e.text)) ?? `jobdesk: job #${job.id} waits for the owner`
+      await pump($)
+      return { text: failed }
     }
     const said = await finishRun($, job, 'completed', e.text)
+    await pump($)
     if (said !== undefined) return { text: said }
     const ask = (await read($, jobs)).find(j => j.id === job.id)?.ask
     return { consumed: `job #${job.id} waits for the owner's ${ask?.type ?? 'input'}` }
@@ -1673,6 +1796,7 @@ export const register: Register = (on, options) => {
         </Text>
         <Text>
           <Text color={C.blue}>{count('running')} running</Text>
+          {count('queued') > 0 && <Text color={C.dim}> · {count('queued')} queued</Text>}
           <Text color={C.dim}> · </Text>
           <Text color={C.amber}>{waiting.length} need you</Text>
           <Text color={C.dim}> · </Text>
@@ -1871,6 +1995,7 @@ export const register: Register = (on, options) => {
         else if (at.status === 'running')
           cells.push({ ch: job.runner === 'copilot' ? '═' : job.kind === 'retro' ? '┅' : '━', color: job.kind === 'retro' ? C.violet : PHASE[at.phase % PHASE.length]! })
         else if (at.status === 'done') cells.push({ ch: '●', color: C.green })
+        else if (at.status === 'queued') cells.push({ ch: '·', color: C.dim })
         else cells.push({ ch: '✗', color: C.red })
       }
       // The moving head of a running lane.
@@ -1888,6 +2013,7 @@ export const register: Register = (on, options) => {
       job.status === 'running' ? <Text color={job.kind === 'retro' ? C.violet : C.blue}>{spin}</Text>
       : job.status === 'needs-input' ? <Text color={pulse(frame)}>⏸</Text>
       : job.status === 'done' ? <Text color={C.green}>✓</Text>
+      : job.status === 'queued' ? <Text color={C.dim}>…</Text>
       : <Text color={C.red}>✗</Text>
     const lanes = (
       <Box flexDirection="column">

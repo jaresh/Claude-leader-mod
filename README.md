@@ -147,6 +147,16 @@ The leader holds no job state of its own; jobdesk does.
   - The pane shows `leader idle 3m` and then `compacted 14:05 · 120k → 18k`.
   - The settings are `idleCompactMinutes` (0 turns it off) and `idleCompactMinTokens`.
 
+### The job queue: plans in one call
+
+The leader plans once and jobdesk runs the plan, so no leader turn is spent per job or on waiting.
+
+- **One call for a plan.** `jobs_start` takes several jobs. `afterItems` orders them by position in the list, and `after` waits for jobs that already exist; `job_start` takes `after` too.
+- **Queued jobs start by themselves.** A job waits as `queued` until the jobs it depends on are done and its runner has a free slot. The runner is chosen by the spend limits when the job starts, not when it was queued.
+- **Slots.** `"parallel": { "claude": 3, "copilot": 2 }` in `~/.claude/jobdesk/config.json`; those are the defaults. A job waiting on you at a gate holds no slot.
+- **Broken dependencies.** A job whose dependency failed or was cancelled is cancelled too, with the reason (`not started: #2 cancelled`).
+- **Where you see it.** The pane and status line show the queued count. Each queued job says what it waits for: `waits for #1`, `waits for a free claude slot (3 running)`, or `waits: no runner has budget left`.
+
 ### Spend limits: Claude and Copilot
 
 Each developer sets their own limits, and the leader delegates by them: when one runner nears a limit, jobs go to the other.

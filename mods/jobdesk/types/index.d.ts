@@ -19,7 +19,7 @@ export type Ask = { type: AskType; text: string; at: number; options?: Option[] 
 /** How the owner answered one gate or question, kept for the retro. */
 export type Answer = { at: number; gate: AskType; phase: string; decision: string; option?: string; text?: string }
 
-export type JobStatus = 'running' | 'needs-input' | 'done' | 'failed' | 'cancelled'
+export type JobStatus = 'queued' | 'running' | 'needs-input' | 'done' | 'failed' | 'cancelled'
 
 /** Where a toolbox tool comes from: the mod's setup, the repo, or the owner's home. */
 export type Layer = 'core' | 'project' | 'personal'
@@ -137,6 +137,10 @@ export type Job = {
   toolsUsed?: Record<string, number>
   /** What its runs cost so far, estimated, in US dollars. */
   cost?: number
+  /** Jobs that must be done before this one starts. */
+  after?: number[]
+  /** What the leader asked for: the runner is chosen by the spend limits when the job starts. */
+  request?: { runner: Runner | 'auto'; force?: boolean }
   /** Set when the job was restored from an earlier session. */
   restored?: boolean
   /** A retro job: the records it covers, its proposals and the owner's picks. */
@@ -234,7 +238,10 @@ export type BudgetConfig = {
 /** Spend by local day, per runner, kept across sessions and projects. `seen`: the session totals already counted. */
 export type Ledger = { days: Record<string, Partial<Record<Runner, number>>>; seen: Record<string, number> }
 
-export type Budget = { cfg?: BudgetConfig; ledger: Ledger }
+/** How many jobs each runner runs at once. */
+export type Slots = { claude: number; copilot: number }
+
+export type Budget = { cfg?: BudgetConfig; ledger: Ledger; slots?: Partial<Slots> }
 
 declare module 'claude-code' {
   interface PluginState {

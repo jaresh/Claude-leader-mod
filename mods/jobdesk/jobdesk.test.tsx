@@ -668,3 +668,44 @@ test('job_status is short: open jobs and the ones that ended since the last look
   expect(later).toContain('(1 earlier job ended; full: true lists them)')
   expect(String((await $.tool.call({ tool: 'mcp__jobdesk__job_status', full: true })).result)).toContain('Kinds:')
 })
+
+test('a plan in one call: jobs queue, wait for each other and for a free slot, and start by themselves', async ($, on) => {
+  const config = { parallel: { claude: 1 } }
+  const { spawns } = world(on, { '/home/me/.claude/jobdesk/config.json': JSON.stringify(config) })
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  const plan = String(
+    (
+      await $.tool.call({
+        tool: 'mcp__jobdesk__jobs_start',
+        jobs: [
+          { kind: 'investigation', title: 'Find the cause', task: 'a' },
+          { kind: 'implementation', title: 'Fix it', task: 'b', afterItems: [1] },
+          { kind: 'investigation', title: 'Check docs', task: 'c' },
+          { kind: 'implementation', title: 'Release notes', task: 'd', afterItems: [2] },
+        ],
+      })
+    ).result,
+  )
+  // One Claude slot: the first runs, the rest wait for their reason.
+  expect(spawns).toHaveLength(1)
+  expect(plan).toContain('1. Job #1 (investigation) started')
+  expect(plan).toContain('2. Job #2 (implementation) is queued: waits for #1')
+  expect(plan).toContain('3. Job #3 (investigation) is queued: waits for a free claude slot (1 running)')
+  const status = String((await $.tool.call({ tool: 'mcp__jobdesk__job_status' })).result)
+  expect(status).toContain('#4 implementation "Release notes": queued')
+
+  // #1 stops at its gate: a job waiting on the owner holds no slot, so #3 starts.
+  await $.agent.report(report('a1', '<job-input type="plan-approval">Plan\n<option recommended approve>Go</option>\n<option>Stop</option></job-input>'))
+  expect(spawns).toHaveLength(2)
+  expect(spawns[1]!.prompt).toContain('Check docs')
+  // #3 finishes; #1 finishes after its approval: now #2, which waited for #1, starts.
+  await $.agent.report(report('a2', '<job-done>docs fine</job-done>'))
+  await $.tool.call({ tool: 'mcp__jobdesk__job_answer', job: 1, option: 1 })
+  await $.agent.report(report('a3', '<job-done>cause found</job-done>'))
+  expect(spawns.at(-1)!.prompt).toContain('Fix it')
+  // #2 is cancelled: #4, which waited for it, is not started.
+  await $.tool.call({ tool: 'mcp__jobdesk__job_answer', job: 2, decision: 'cancel' })
+  const end = String((await $.tool.call({ tool: 'mcp__jobdesk__job_status', full: true })).result)
+  expect(end).toContain('#4 implementation "Release notes": cancelled')
+  expect(end).toContain('not started: #2 cancelled')
+})
