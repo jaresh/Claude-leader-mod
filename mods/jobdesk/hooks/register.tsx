@@ -6,7 +6,7 @@ import { addSpend, brief, copilotCost, describe, emptyLedger, newSpend, parseBud
 import type { Ledger, Runner } from './budget'
 import { busy, parseSlots, readiness, slotsFor } from './queue'
 import { bridgeConfig, COPILOT_PROTOCOL, copilotArgv, copilotEnv, phaseLine, sessionOf } from './copilot'
-import { afterGate, applyProposals, autoGateFor, choices, gateStats, parseAsk, parseProposals, pickOf, proposalLine, recordOf, segment } from './decide'
+import { afterGate, applyProposals, autoGateFor, choices, gateStats, phaseNow, tierDown, parseAsk, parseProposals, pickOf, proposalLine, recordOf, segment } from './decide'
 import { countOp, mergeLayers, missingEnv, parseToolFile, repeatedOps, schemaOf, TOOL_PREFIX, toolArgv, toolSummary, upsertTool } from './toolbox'
 
 // jobdesk: the leader session hands typed jobs to worker subagents. Each kind
@@ -169,6 +169,7 @@ Rules:
 - Proposal types, as JSON:
   {"type":"workflow","kind":"<kind>","about":"…","phases":[{"name":"Plan","gate":"plan-approval","readOnly":true},{"name":"Implement"},…]}
     The kind's whole new phase list (gate: "plan-approval" or "review"). A kind name not in use adds a new kind.
+    A phase may name a "model" for Claude workers (haiku, sonnet, opus): a cheaper one where the work is simple (searching, reproducing, summarising) and its gate is rarely sent back; a stronger one where the records show rework. Each record's "cost" and "rounds" are the evidence.
   {"type":"worker-guidance","scope":"all" or "<kind>","text":"one rule for workers"}
   {"type":"leader-guidance","text":"one rule for the leader: how to split, word or route jobs"}
   {"type":"tool","layer":"project" or "personal","tool":{"name":"snake_case","description":"…","system":"github|jira|…","access":"read" or "write","params":[{"name":"pr","description":"…"}],"run":"bash using \"$1\", \"$2\" … in params order","needs":["ENV_VAR"]}}
@@ -831,7 +832,8 @@ async function serveBridge($: $, id: number, socket: string, isAlive: () => bool
 /** A worker's progress note: the live line on its card, the log, and the retro record. */
 async function noteJob($: $, id: number, phase: string, note: string): Promise<Job | undefined> {
   const line = [phase, note].filter(Boolean).join(': ')
-  const job = await patch($, id, j => ({ ...j, note: line, notes: [...(j.notes ?? []), line.slice(0, 160)].slice(-8) }))
+  const known = phase && (await read($, jobs)).find(j => j.id === id)?.phases.some(p => p.name === phase)
+  const job = await patch($, id, j => ({ ...j, ...(known ? { phaseNow: phase } : {}), note: line, notes: [...(j.notes ?? []), line.slice(0, 160)].slice(-8) }))
   if (job) await addLog($, 'note', [phase, note].filter(Boolean).join(' · ').slice(0, 90), id)
   return job
 }
@@ -1356,7 +1358,18 @@ export const register: Register = (on, options) => {
   // The leader's requests go to the leader model (Haiku by default) while its context is under the ceiling;
   // a request over it, which compaction should have prevented, goes to the session's own model. Workers keep theirs.
   on('turn.step', async function* ($, e, next) {
-    if (e.agentId !== undefined || !LEAD.model) return yield* next(e)
+    if (e.agentId !== undefined) {
+      // A Claude worker's request: the model its current phase names, one tier down while Claude is near its spend limit.
+      const job = (await read($, jobs)).find(j => j.agentId === e.agentId)
+      if (!job) return yield* next(e)
+      const b = await read($, budget)
+      const low = b.cfg ? standing(b.cfg, b.ledger, 'claude', await $.clock.now()).state !== 'ok' : false
+      const named = phaseNow(job)?.model ?? e.model
+      const model = low && b.cfg?.claude && b.cfg.downgrade !== false ? tierDown(named) : named
+      if (job.modelNow !== model) await patch($, job.id, j => ({ ...j, modelNow: model }))
+      return yield* next(model === e.model ? e : { ...e, model })
+    }
+    if (!LEAD.model) return yield* next(e)
     const tokens = (await $.session.usage().catch(() => undefined))?.context?.tokens ?? 0
     const over = LEAD.maxTokens > 0 && tokens > LEAD.maxTokens
     await update($, leader, l => ({ ...l, model: over ? e.model : LEAD.model, steps: (l.steps ?? 0) + 1, overSteps: (l.overSteps ?? 0) + (over ? 1 : 0) }))

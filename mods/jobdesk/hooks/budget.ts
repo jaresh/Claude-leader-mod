@@ -48,6 +48,7 @@ export function parseBudgets(raw: unknown): BudgetConfig | undefined {
     copilot: limits(r.copilot),
     switchAt: num(r.switchAt),
     prefer: r.prefer === 'copilot' ? 'copilot' : r.prefer === 'claude' ? 'claude' : undefined,
+    ...(r.downgrade === false ? { downgrade: false } : {}),
   }
 }
 

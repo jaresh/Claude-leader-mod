@@ -209,6 +209,11 @@ Each developer sets their own limits, and the leader delegates by them: when one
 
 The built-in kinds are data (`KINDS` in `mods/jobdesk/hooks/register.tsx`). A retro can change them or add new ones in the project's `.claude/jobdesk/workflows.json`.
 
+- **A model per phase.** A phase can name the model Claude workers run it on: `{ "name": "Reproduce", "model": "haiku" }`.
+  - Use a cheap model where the work is simple, and a strong one where gates get sent back. A retro can propose this from each job's cost and how many rounds each gate took.
+  - jobdesk sets the model on each request, from the phase the worker last reported.
+  - While Claude is past its spend `switchAt` share, workers run one tier down (opus → sonnet → haiku); `"downgrade": false` under `budgets` turns that off.
+
 ### Retro queue
 
 Every job that finishes (done, failed or cancelled) joins a retro queue. jobdesk writes the record itself from what it tracked, so workers report nothing extra:

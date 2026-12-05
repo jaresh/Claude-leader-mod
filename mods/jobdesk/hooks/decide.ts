@@ -120,6 +120,7 @@ function phasesOf(raw: unknown): Phase[] | undefined {
     const phase: Phase = { name: p.name.trim() }
     if (p.gate) phase.gate = p.gate as Phase['gate']
     if (p.readOnly === true) phase.readOnly = true
+    if (typeof p.model === 'string' && /^[a-z0-9][a-z0-9.\-]{1,40}$/.test(p.model)) phase.model = p.model
     out.push(phase)
   }
   return out
@@ -194,6 +195,19 @@ export function gateStats(records: readonly RetroRecord[]): GateStat[] {
   return [...by.values()].sort((a, b) => b.asked - a.asked)
 }
 
+/** The phase a job's worker is in now: the one it last reported, else the first of its run. */
+export function phaseNow(job: Job): Phase | undefined {
+  const run = segment(job.phases, job.phase)
+  return run.find(p => p.name === job.phaseNow) ?? run[0]
+}
+
+/** One model tier down, to spend less near a limit: opus → sonnet → haiku. */
+export function tierDown(model: string): string {
+  if (/opus/i.test(model)) return 'sonnet'
+  if (/sonnet/i.test(model)) return 'haiku'
+  return model
+}
+
 /** The auto-gate rule that answers this job's gate now, if any. */
 export function autoGateFor(job: Job, rules: readonly AutoGate[] | undefined): AutoGate | undefined {
   if (job.kind === 'retro' || !job.ask || job.ask.type === 'question') return undefined
@@ -250,7 +264,7 @@ export function proposalLine(p: Proposal): string {
     const params = p.tool.params.map(x => x.name).join(', ')
     return `${p.tool.type} tool ${p.tool.name}(${params}) · ${p.layer} · ${p.tool.access}: ${toolSummary(p.tool).slice(0, 140)}`
   }
-  if (p.type === 'workflow') return `${p.kind}: ${(p.phases ?? []).map(ph => ph.name + (ph.gate ? '⏸' : '') + (ph.readOnly ? '(ro)' : '')).join(' → ')}`
+  if (p.type === 'workflow') return `${p.kind}: ${(p.phases ?? []).map(ph => ph.name + (ph.gate ? '⏸' : '') + (ph.readOnly ? '(ro)' : '') + (ph.model ? `[${ph.model}]` : '')).join(' → ')}`
   if (p.type === 'auto-gate') return `auto-approve ${p.kind} at ${p.phase} with the worker's recommended option`
   if (p.type === 'worker-guidance') return `workers (${p.scope || 'all'}): ${p.text}`
   return `leader: ${p.text}`

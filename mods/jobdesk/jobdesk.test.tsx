@@ -727,3 +727,43 @@ test('auto-gates: a gate the owner always approved as recommended is approved wi
   expect(String((await $.command.run({ command: 'gates', args: '' })).text)).toContain('1. investigation at Plan · from retro #9')
   expect(String((await $.command.run({ command: 'gates', args: 'off 1' })).text)).toContain('That gate asks you again')
 })
+
+test('a phase names its model; near the Claude limit workers run a tier down', async ($, on) => {
+  const wf = {
+    kinds: {
+      investigation: {
+        about: 'find a cause',
+        phases: [{ name: 'Plan', gate: 'plan-approval', readOnly: true, model: 'opus' }, { name: 'Reproduce', model: 'haiku' }, { name: 'Findings', gate: 'review', model: 'sonnet' }],
+      },
+    },
+  }
+  const spend = { usd: 0 }
+  const config = { budgets: { claude: { daily: 10 }, switchAt: 0.7 } }
+  const { spawns } = world(on, { '/repo/.claude/jobdesk/workflows.json': JSON.stringify(wf), '/home/me/.claude/jobdesk/config.json': JSON.stringify(config) }, { ownClock: true, spend, store: {} })
+  const clock = mock.clock(on, { now: 1_000 })
+  const sent: string[] = []
+  on('turn.step', async function* (_, e) {
+    sent.push(e.model)
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'end_turn', usage: null } as never
+  })
+  const step = async (agentId: string) => {
+    for await (const _ of $.turn.step({ turnId: 't', index: 0, model: 'claude-opus-5-5', messageCount: 3, agentId } as never));
+  }
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'investigation', title: 'Why', task: 'x', runner: 'claude' })
+  // Plan runs on opus; after approval the worker reports Reproduce, which runs on haiku.
+  await step('a1')
+  await $.agent.report(report('a1', '<job-input type="plan-approval">Plan\n<option recommended approve>Go</option></job-input>'))
+  await $.tool.call({ tool: 'mcp__jobdesk__job_answer', job: 1, option: 1 })
+  await step(`a${spawns.length}`)
+  await $.tool.call({ tool: 'mcp__jobdesk__job_progress', job: 1, phase: 'Reproduce', note: 'running it' })
+  await step(`a${spawns.length}`)
+  // Findings: sonnet; but Claude spent $8 of $10 today, past 70%: one tier down, haiku.
+  await $.tool.call({ tool: 'mcp__jobdesk__job_progress', job: 1, phase: 'Findings', note: 'writing up' })
+  await step(`a${spawns.length}`)
+  spend.usd = 8
+  await clock.advance(3_000)
+  await step(`a${spawns.length}`)
+  // The run after the plan starts at Reproduce (haiku) before the worker reports it.
+  expect(sent).toEqual(['opus', 'haiku', 'haiku', 'sonnet', 'haiku'])
+})

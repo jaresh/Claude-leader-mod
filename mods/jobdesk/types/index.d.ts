@@ -2,7 +2,8 @@
 export type KindName = string
 
 /** One phase of a kind's workflow. `gate`: the owner answers before the job goes past it. */
-export type Phase = { name: string; gate?: 'plan-approval' | 'review'; readOnly?: boolean }
+/** `model`: what a Claude worker runs this phase on (an alias such as haiku, sonnet, opus, or a full id); absent, the session's. */
+export type Phase = { name: string; gate?: 'plan-approval' | 'review'; readOnly?: boolean; model?: string }
 
 export type Kind = { about: string; phases: Phase[] }
 
@@ -150,6 +151,9 @@ export type Job = {
   toolsUsed?: Record<string, number>
   /** What its runs cost so far, estimated, in US dollars. */
   cost?: number
+  /** The phase the worker last reported, and the model its last request went to. */
+  phaseNow?: string
+  modelNow?: string
   /** Jobs that must be done before this one starts. */
   after?: number[]
   /** What the leader asked for: the runner is chosen by the spend limits when the job starts. */
@@ -252,6 +256,8 @@ export type BudgetConfig = {
   copilot?: CopilotLimits
   /** The default share for both runners (0.8). */
   switchAt?: number
+  /** While Claude is past its switchAt share, its workers run one model tier down (opus → sonnet → haiku). Default true. */
+  downgrade?: boolean
   /** The runner a job goes to while both are within their limits (claude). */
   prefer?: Runner
 }
