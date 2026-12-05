@@ -14,7 +14,7 @@ export function mayUse(policy: CredPolicy | undefined, tool: ToolDef & { layer?:
 
 /** The host an http tool calls, with the config's variables filled in; undefined when it can't be told. */
 export function hostOf(tool: ToolDef, env: Record<string, string>): string | undefined {
-  if (tool.type !== 'http' || !tool.request) return undefined
+  if (!tool.request) return undefined
   const url = tool.request.url.replace(/\$\{([A-Z][A-Z0-9_]*)\}/g, (_, n: string) => env[n] ?? '').replace(/(?<!\$)\{[a-z][a-z0-9_]*\}/g, 'x')
   try {
     return new URL(url).hostname
@@ -46,5 +46,5 @@ export function touchesStore(tool: string, input: Record<string, unknown>): bool
   const paths = [input.file_path, input.notebook_path, input.path, input.pattern].filter((v): v is string => typeof v === 'string')
   if (paths.some(p => STORE_FILES.test(p) || STORE_FOLDER.test(p))) return true
   const command = tool === 'Bash' && typeof input.command === 'string' ? input.command : ''
-  return command !== '' && (STORE_READS.test(command) || STORE_FILES.test(command) || STORE_FOLDER.test(command))
+  return STORE_READS.test(command) || STORE_FILES.test(command) || STORE_FOLDER.test(command)
 }
