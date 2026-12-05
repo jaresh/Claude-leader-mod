@@ -173,7 +173,11 @@ function world(on: Parameters<Parameters<typeof test>[1]>[1], seed: Record<strin
   })
   on('agent.register', (_, e) => ({ value: { agent: `jobdesk:${e.name}` } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
-  on('ui.notify', () => ({ value: { isSent: true, channel: 'terminal_bell' } }))
+  const notes: string[] = []
+  on('ui.notify', (_, e) => {
+    notes.push(String(e.text))
+    return { value: { isSent: true, channel: 'terminal_bell' } }
+  })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.cwd', () => ({ value: '/repo' }))
   on('env.get', (_, e) => ({ value: e.name === 'HOME' ? '/home/me' : undefined }))
@@ -226,7 +230,7 @@ function world(on: Parameters<Parameters<typeof test>[1]>[1], seed: Record<strin
     runs.push({ argv: e.argv, env: e.init?.env })
     return { value: { exitCode: 0, stdout: opts.stdout ?? `ran ${e.argv[3]}`, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
-  return { spawns, writes, tools, files, runs, helper, statuses }
+  return { spawns, writes, tools, files, runs, helper, statuses, notes }
 }
 
 const report = (agentId: string, text: string) => ({
@@ -835,4 +839,27 @@ test('/jobdesk init writes a config to fill in; /jobdesk doctor checks the setup
   expect(report).toContain('✓ Copilot CLI: every flag jobdesk passes is in its help')
   expect(report).toContain('✓ git repository')
   expect(report).toContain('parallel jobs: claude 3, copilot 2')
+})
+
+test('the daily digest: once, at the time the owner set, with what finished, what waits and the spend', async ($, on) => {
+  const evening = new Date(2026, 4, 20, 18, 30).getTime()
+  const config = { digest: '18:00', budgets: { claude: { daily: 30 } } }
+  const { notes } = world(on, { '/home/me/.claude/jobdesk/config.json': JSON.stringify(config) }, { ownClock: true, store: {} })
+  const clock = mock.clock(on, { now: evening - 32 * 60_000 })
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'investigation', title: 'Why slow', task: 'x', runner: 'claude' })
+  await $.agent.report(report('a1', '<job-done>cache misses</job-done>'))
+  await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'investigation', title: 'Flaky test', task: 'y', runner: 'claude' })
+  await $.agent.report(report('a2', '<job-input type="plan-approval">Plan\n<option recommended approve>Go</option></job-input>'))
+  // Before 18:00 nothing is sent; after, once.
+  await clock.advance(60_000)
+  expect(notes.filter(n => n.startsWith('jobdesk today'))).toHaveLength(0)
+  await clock.advance(2 * 60_000)
+  await clock.advance(60_000)
+  const sent = notes.filter(n => n.startsWith('jobdesk today'))
+  expect(sent).toHaveLength(1)
+  expect(sent[0]).toContain('jobdesk today: 1 done, 0 stopped, 1 wait for you, 0 queued')
+  expect(sent[0]).toContain('✓ #1 Why slow')
+  expect(sent[0]).toContain('⏸ #2 Flaky test: plan-approval')
+  expect(sent[0]).toContain('Spend: claude $0.00/30 day')
 })

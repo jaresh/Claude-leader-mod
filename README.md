@@ -277,6 +277,8 @@ Then:
    - your limits, slots, leader model and auto-gates.
 3. **Use it:** ask "Delegate an investigation job: find out what this repo is for." Answer the gates in the Jobs pane, or just tell the leader ("approve job 1").
 
+`/jobdesk digest` shows the day so far. With `"digest": "18:00"` in your config, it's sent once a day as a notification: jobs done and stopped, gates waiting for you, branches to merge, and spend.
+
 ### Check it
 
 ```sh

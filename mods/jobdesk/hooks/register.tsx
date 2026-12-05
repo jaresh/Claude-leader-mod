@@ -2,7 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
 import type { Answer, Ask, AskType, Budget, CredPolicy, Creds, Job, Kind, KindName, Layer, Leader, LogEntry, Option, RetroRecord, Toolbox, ToolDef, ToolFile, Workflows } from '../types'
-import { addSpend, brief, copilotCost, describe, emptyLedger, newSpend, parseBudgets, route, RUNNERS, setSpent, standing, toUsd } from './budget'
+import { addSpend, brief, copilotCost, dayKey, describe, emptyLedger, newSpend, parseBudgets, route, RUNNERS, setSpent, standing, toUsd } from './budget'
 import type { Ledger, Runner } from './budget'
 import { busy, parseSlots, readiness, slotsFor } from './queue'
 import { bridgeConfig, COPILOT_PROTOCOL, copilotArgv, copilotEnv, phaseLine, sessionOf } from './copilot'
@@ -561,10 +561,12 @@ async function loadBudget($: $): Promise<void> {
   let cfg: Budget['cfg']
   let slots: Budget['slots']
   let worktrees = true
+  let digest: string | undefined
   try {
     const path = `${await home($)}/.claude/jobdesk/config.json`
     if (await $.fs.exists(path)) {
-      const raw = JSON.parse(String(await $.fs.read(path))) as { budgets?: unknown; parallel?: unknown; worktrees?: unknown }
+      const raw = JSON.parse(String(await $.fs.read(path))) as { budgets?: unknown; parallel?: unknown; worktrees?: unknown; digest?: unknown }
+      digest = typeof raw.digest === 'string' && /^\d{1,2}:\d{2}$/.test(raw.digest) ? raw.digest : undefined
       cfg = parseBudgets(raw.budgets)
       slots = parseSlots(raw.parallel)
       worktrees = raw.worktrees !== false
@@ -573,7 +575,7 @@ async function loadBudget($: $): Promise<void> {
     // A broken config sets no limits; /tools shows the file was skipped.
   }
   const ledger = ((await $.store.get(SPEND_KEY).catch(() => undefined)) as Ledger | undefined) ?? emptyLedger()
-  await update($, budget, b => ({ ...b, cfg, ledger, slots, worktrees }))
+  await update($, budget, b => ({ ...b, cfg, ledger, slots, worktrees, digest }))
   await refreshStatus($)
 }
 
@@ -1333,6 +1335,50 @@ async function compactLeader($: $, tokens: number, why: string): Promise<void> {
   await addLog($, 'leader', `compacted ${why}: ${k(tokens)}${after !== undefined ? ` → ${k(after)}` : ''} tokens`)
 }
 
+// ---- the end-of-day digest
+
+/** The day in one message: jobs finished and stopped today, what waits for the owner, the queue and the spend. */
+async function digestText($: $): Promise<string> {
+  const now = await $.clock.now()
+  const today = dayKey(now)
+  const list = await read($, jobs)
+  const ended = list.filter(j => isEnded(j.status) && dayKey(j.updatedAt) === today)
+  const done = ended.filter(j => j.status === 'done')
+  const stopped = ended.filter(j => j.status !== 'done')
+  const waiting = list.filter(j => j.status === 'needs-input')
+  const queued = list.filter(j => j.status === 'queued')
+  const b = await read($, budget)
+  const branches = done.filter(j => j.worktree).map(j => j.worktree!.branch)
+  return [
+    `jobdesk today: ${done.length} done, ${stopped.length} stopped, ${waiting.length} wait for you, ${queued.length} queued`,
+    ...done.map(j => `✓ #${j.id} ${j.title}${j.cost ? ` ($${j.cost.toFixed(2)})` : ''}`),
+    ...stopped.map(j => `✗ #${j.id} ${j.title}: ${j.status}`),
+    ...waiting.map(j => `⏸ #${j.id} ${j.title}: ${j.ask?.type ?? 'input'}`),
+    branches.length ? `Branches to merge: ${branches.join(', ')}` : '',
+    b.cfg ? `Spend: ${RUNNERS.map(r => brief(standing(b.cfg!, b.ledger, r, now))).join(' · ')}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n')
+}
+
+/** Sends the digest once a day at the owner's `digest` time ("18:00", local), when jobs ran that day. */
+async function maybeDigest($: $): Promise<void> {
+  const at = (await read($, budget)).digest
+  if (!at) return
+  const now = await $.clock.now()
+  const d = new Date(now)
+  const [h, m] = at.split(':').map(Number)
+  if (d.getHours() * 60 + d.getMinutes() < h! * 60 + m!) return
+  const key = `digest:${await $.session.cwd()}:${dayKey(now)}`
+  if (await $.store.get(key).catch(() => undefined)) return
+  await $.store.set(key, true)
+  const list = await read($, jobs)
+  if (!list.some(j => dayKey(j.updatedAt) === dayKey(now))) return
+  const text = await digestText($)
+  await addLog($, 'leader', text.split('\n')[0]!)
+  void $.ui.notify(text.slice(0, 900), { title: 'jobdesk: the day' })
+}
+
 // ---- /jobdesk doctor and init
 
 /** The Copilot CLI flags jobdesk passes: doctor checks each against the installed `copilot --help`. */
@@ -1411,6 +1457,7 @@ async function initConfig($: $): Promise<string> {
     budgets: { claude: { daily: 0, monthly: 0 }, ...(copilot ? { copilot: { monthly: 0, creditUsd: 0.01 } } : {}), switchAt: 0.7 },
     parallel: { claude: 3, ...(copilot ? { copilot: 2 } : {}) },
     worktrees: true,
+    digest: '18:00',
     env: {},
   }
   await $.process.run(['mkdir', '-p', '-m', '700', path.replace(/\/config\.json$/, '')], { timeoutMs: 10_000 }).catch(() => undefined)
@@ -1421,6 +1468,7 @@ async function initConfig($: $): Promise<string> {
     '- budgets: your limits in dollars (0 means none yet). Copilot counts AI credits at creditUsd each: 40,000 AIC at 0.01 is "monthly": 400.',
     '- switchAt: the share of a limit at which jobs move to the other runner.',
     '- parallel: how many jobs each runner runs at once.',
+    '- digest: when the day\'s summary is sent as a notification (local time; remove it for none).',
     '- env: plain settings tools read (JIRA_URL, TEST_CMD…). Never secrets: /cred stores those.',
     'jobdesk re-reads it every minute. Then run /jobdesk doctor.',
   ].join('\n')
@@ -1515,7 +1563,7 @@ export const register: Register = (on, options) => {
       isDeferred: false,
       description: 'Run a retro over the finished jobs in the retro queue. A retro agent proposes changes to job workflows and to worker and leader guidance; the owner accepts or rejects each in the Jobs pane, and the accepted ones are written to .claude/jobdesk/workflows.json.',
     })
-    await $.command.register({ name: 'jobdesk', description: 'Set up and check jobdesk on this machine: /jobdesk init writes your config, /jobdesk doctor checks tools, Copilot, credentials and limits' })
+    await $.command.register({ name: 'jobdesk', description: 'Set up and check jobdesk: /jobdesk init writes your config, /jobdesk doctor checks tools, Copilot, credentials and limits, /jobdesk digest shows the day' })
     await $.command.register({ name: 'jobs', description: 'Open the Jobs pane; /jobs clean removes the worktrees of ended jobs (their branches stay)' })
     await $.command.register({ name: 'gates', description: 'Auto-gates: gates jobdesk approves by itself. /gates lists them, /gates off N removes one' })
     await $.command.register({ name: 'budget', description: 'Spend limits for Claude and Copilot: /budget, /budget spent claude|copilot today|month USD, /budget reload' })
@@ -1538,6 +1586,7 @@ export const register: Register = (on, options) => {
       void idleCompact($).catch(() => undefined)
       void countClaudeSpend($).catch(() => undefined)
       void pump($).catch(() => undefined)
+      void maybeDigest($).catch(() => undefined)
     })
     // Animate while anything runs or waits: spinners, the pulsing gate card, the growing lanes.
     $.clock.every(250, () => {
@@ -1601,7 +1650,8 @@ export const register: Register = (on, options) => {
     const sub = String(e.args ?? '').trim()
     if (sub === 'init') return { text: await initConfig($) }
     if (sub === 'doctor') return { text: await doctor($) }
-    return { text: 'Usage: /jobdesk init (write your config) · /jobdesk doctor (check the setup)' }
+    if (sub === 'digest') return { text: await digestText($) }
+    return { text: 'Usage: /jobdesk init (write your config) · /jobdesk doctor (check the setup) · /jobdesk digest (the day so far)' }
   })
 
   on('command.run', { command: 'gates' }, async ($, e) => {

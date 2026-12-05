@@ -274,7 +274,7 @@ export type Ledger = { days: Record<string, Partial<Record<Runner, number>>>; se
 /** How many jobs each runner runs at once. */
 export type Slots = { claude: number; copilot: number }
 
-export type Budget = { cfg?: BudgetConfig; ledger: Ledger; slots?: Partial<Slots>; worktrees?: boolean }
+export type Budget = { cfg?: BudgetConfig; ledger: Ledger; slots?: Partial<Slots>; worktrees?: boolean; digest?: string }
 
 declare module 'claude-code' {
   interface PluginState {
