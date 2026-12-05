@@ -3,7 +3,7 @@
 
 import { expect, test } from 'claude-code/testing'
 
-import { applyKnowledge, aboutOf, isProjectName, knowledgeOf, mergeWorkflows, onboardingTask, parseProject, projectJson, projectName, projectSection, scanFacts, toolPrefix, withFacts } from './hooks/projects'
+import { applyKnowledge, aboutOf, isProjectName, knowledgeOf, mergeWorkflows, pathsIn, STALE_COMMITS, staleOf, onboardingTask, parseProject, projectJson, projectName, projectSection, scanFacts, toolPrefix, withFacts } from './hooks/projects'
 
 const scan = (files: Record<string, string>) => scanFacts(Object.keys(files), n => files[n])
 
@@ -100,4 +100,38 @@ test('accepted facts go under a Learned heading in knowledge.md: made when missi
   // A section after Learned is kept as it is, and a new fact goes in before it.
   const more = applyKnowledge('# app\n\n## Learned\n- old fact\n\n## Commands\n- make test\n', { add: ['new fact'], remove: ['old fact'] })
   expect(more).toBe('# app\n\n## Learned\n- new fact\n\n## Commands\n- make test\n')
+})
+
+test('the paths a knowledge file names: folders and files, not URLs, absolute paths or punctuation', () => {
+  const md = '# app\nInvoices live in `billing/` (see ./billing/invoice.go). Config: config.yaml, e.g. ports.\nDocs: https://example.com/docs and /etc/hosts.\nRun make test.'
+  expect(pathsIn(md)).toEqual(['billing', 'billing/invoice.go', 'config.yaml', 'e.g'])
+})
+
+test('knowledge goes stale when a path it names changed, or after many commits; otherwise it holds', () => {
+  const md = 'Invoices live in billing/. Prices are in prices.go. Config in config.yaml.'
+  expect(staleOf(md, { commits: 0, changed: [] })).toBeUndefined()
+  expect(staleOf(md, { commits: 3, changed: ['README.md', 'web/index.ts'] })).toBeUndefined()
+  // A folder it names, a file under it, a file named without its folder.
+  expect(staleOf(md, { commits: 1, changed: ['billing/invoice.go'] })).toBe('billing changed in 1 commit since it was written')
+  expect(staleOf(md, { commits: 4, changed: ['src/prices.go', 'config.yaml'] })).toBe('prices.go, config.yaml changed in 4 commits since it was written')
+  expect(staleOf('a/b c/d e/f g/h', { commits: 2, changed: ['a/b', 'c/d', 'e/f', 'g/h'] })).toBe('a/b, c/d, e/f and 1 more changed in 2 commits since it was written')
+  // A name that only starts the same is not the same path.
+  expect(staleOf(md, { commits: 2, changed: ['billing2/x.go'] })).toBeUndefined()
+  expect(staleOf(md, { commits: STALE_COMMITS - 1, changed: ['web/x.ts'] })).toBeUndefined()
+  expect(staleOf(md, { commits: STALE_COMMITS, changed: ['web/x.ts'] })).toBe(`${STALE_COMMITS} commits since it was written`)
+})
+
+test('a refresh job starts from the knowledge file as it stands; the commit it was written at is kept in project.json, what a check found is not', () => {
+  const p = { name: 'app', path: '/work/app', knowledge: '# app\nInvoices live in billing/.\n', knowledgeAt: 'abc1234', stale: 'billing changed in 3 commits since it was written' }
+  const task = onboardingTask(p, true)
+  expect(task).toContain('Refresh what the leader knows about the project app at /work/app. Read only')
+  expect(task).toContain('written at commit abc1234, and the code has moved on since: billing changed in 3 commits')
+  expect(task).toContain('The knowledge file now:\n# app\nInvoices live in billing/.\n')
+  expect(task).toContain('<project-knowledge>\n# app')
+  // Without a knowledge file, a refresh is a first onboarding.
+  expect(onboardingTask({ name: 'app', path: '/work/app' }, true)).toContain('Learn the project app')
+  const json = JSON.parse(projectJson(p))
+  expect([json.knowledgeAt, 'stale' in json, 'knowledge' in json]).toEqual(['abc1234', false, false])
+  expect(parseProject('app', projectJson(p))!.knowledgeAt).toBe('abc1234')
+  expect(parseProject('app', JSON.stringify({ path: '/work/app', knowledgeAt: 'not a commit; rm -rf' }))!.knowledgeAt).toBeUndefined()
 })

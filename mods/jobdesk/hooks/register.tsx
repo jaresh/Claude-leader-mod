@@ -7,7 +7,7 @@ import type { Ledger, Runner } from './budget'
 import { hostOf, mayUse, redact, touchesStore } from './credentials'
 import { leadSettings } from './leader'
 import type { LeadSettings } from './leader'
-import { applyKnowledge, isProjectName, knowledgeOf, mergeWorkflows, onboardingTask, parseProject, projectJson, projectName, PROJECTS_DIR, projectSection, scanFacts, toolPrefix, withFacts } from './projects'
+import { applyKnowledge, COMMIT, isProjectName, knowledgeOf, mergeWorkflows, onboardingTask, parseProject, projectJson, projectName, PROJECTS_DIR, projectSection, scanFacts, staleOf, toolPrefix, withFacts } from './projects'
 import { describeOutcome, firstPr, outcomeOf, WATCH_FOR } from './outcome'
 import type { BranchFacts } from './outcome'
 import { busy, parseSlots, readiness, slotsFor } from './queue'
@@ -466,14 +466,57 @@ async function createProject($: $, name: string, about: string): Promise<string>
   return `Project ${p.name} created: ${dir}, a new git repository on main${commit.exitCode === 0 ? ' with a first commit' : ' (no first commit: set your git user.name and user.email, then commit the README)'}. Jobs on ${p.name} run there; there is no onboarding, as there is no code yet.`
 }
 
-/** Starts the project's onboarding job: it studies the code and drafts knowledge.md for the owner to accept. */
-async function startOnboarding($: $, name: string): Promise<string> {
+/**
+ * Starts the project's onboarding job: it studies the code and drafts knowledge.md for the owner to accept.
+ * A refresh does the same from the knowledge file as it stands, when it went stale.
+ */
+async function startOnboarding($: $, name: string, refresh = false): Promise<string> {
   const p = (await read($, projects))[name]
   if (!p) return `There is no project ${name}.`
   if (p.missing) return `The project ${name}'s folder ${p.path} is not there.`
-  const made = await queueJob($, { kind: 'onboarding', title: `Learn ${name}`, task: onboardingTask(p), project: name })
-  if (made.id !== undefined) await saveProject($, { ...p, onboarding: 'started' })
+  if (refresh && !p.knowledge) return `${name} has no knowledge file to refresh: /project onboard ${name} writes one.`
+  const made = await queueJob($, { kind: 'onboarding', title: `${refresh ? 'Refresh' : 'Learn'} ${name}`, task: onboardingTask(p, refresh), project: name })
+  if (made.id !== undefined && !refresh) await saveProject($, { ...p, onboarding: 'started' })
   return made.text
+}
+
+/** The commit a project's folder is at, or undefined when git can't tell. */
+async function headOf($: $, path: string): Promise<string | undefined> {
+  const r = await $.process.run(['git', '-C', path, 'rev-parse', 'HEAD'], { timeoutMs: 30_000 }).catch(() => undefined)
+  const head = r?.exitCode === 0 ? r.stdout.trim() : ''
+  return COMMIT.test(head) ? head : undefined
+}
+
+/**
+ * Whether each project's knowledge has gone stale since the commit it was
+ * written against: read from git only. A project that went stale gets a log
+ * line with the refresh command; the owner decides whether to run it.
+ */
+async function checkKnowledge($: $): Promise<void> {
+  for (const p of Object.values(await read($, projects))) {
+    if (p.missing || !p.knowledge) continue
+    if (!p.knowledgeAt) {
+      // Knowledge accepted before commits were recorded: measured from here on.
+      const head = await headOf($, p.path)
+      if (head) await saveProject($, { ...p, knowledgeAt: head })
+      continue
+    }
+    const git = async (args: string[]) => {
+      const r = await $.process.run(['git', '-C', p.path, ...args], { timeoutMs: 60_000 }).catch(() => undefined)
+      return r?.exitCode === 0 ? r.stdout : undefined
+    }
+    // A commit git no longer knows (history rewritten) says nothing either way.
+    const count = Number((await git(['rev-list', '--count', `${p.knowledgeAt}..HEAD`]))?.trim())
+    const diff = await git(['diff', '--name-only', p.knowledgeAt, 'HEAD'])
+    if (!Number.isInteger(count) || diff === undefined) continue
+    const stale = staleOf(p.knowledge, { commits: count, changed: diff.split('\n').map(l => l.trim()).filter(Boolean) })
+    if (stale === p.stale) continue
+    await update($, projects, all => (all[p.name] ? { ...all, [p.name]: { ...all[p.name]!, stale } } : all))
+    if (stale) {
+      await addLog($, 'note', `⚠ ${p.name}: knowledge may be stale (${stale}). /project refresh ${p.name} starts a refresh job.`)
+      $.ui.toast(`⚠ ${p.name}: knowledge may be stale`)
+    }
+  }
 }
 
 /** After projects change: the tools' project lists and the leader's tools follow. */
@@ -776,7 +819,7 @@ async function projectsLine($: $): Promise<string> {
   const all = Object.values(await read($, projects))
   if (all.length === 0) return 'Projects: none yet (project_add adds one).'
   // As doctor says it: the knowledge file decides, not what onboarding last reported.
-  const state = (p: Project) => (p.missing ? 'folder missing' : p.knowledge ? 'knowledge ready' : p.onboarding === 'started' ? 'onboarding' : 'no knowledge yet')
+  const state = (p: Project) => (p.missing ? 'folder missing' : p.knowledge ? (p.stale ? `knowledge stale: ${p.stale}, /project refresh ${p.name}` : 'knowledge ready') : p.onboarding === 'started' ? 'onboarding' : 'no knowledge yet')
   return `Projects: ${all.map(p => `${p.name} (${p.path}${p.language ? `, ${p.language}` : ''}; ${state(p)})`).join(' · ')}`
 }
 
@@ -1389,8 +1432,10 @@ async function acceptKnowledge($: $, job: Job, picked: Option | undefined, text:
   if (!p || !job.knowledgeDraft) return `Job #${job.id} has no knowledge file to save: choose an option that sends it back.`
   const now = await $.clock.now()
   await $.fs.write(`${await projectDir($, p.name)}/knowledge.md`, job.knowledgeDraft)
-  await saveProject($, { ...p, knowledge: undefined, workflows: undefined, onboarding: 'done' })
-  await update($, projects, all => ({ ...all, [p.name]: { ...all[p.name]!, knowledge: job.knowledgeDraft, onboarding: 'done' as const } }))
+  // The commit it was written against: the next check measures how far the code has moved from it.
+  const knowledgeAt = (await headOf($, p.path)) ?? p.knowledgeAt
+  await saveProject($, { ...p, knowledge: undefined, workflows: undefined, onboarding: 'done', knowledgeAt })
+  await update($, projects, all => ({ ...all, [p.name]: { ...all[p.name]!, knowledge: job.knowledgeDraft, onboarding: 'done' as const, knowledgeAt, stale: undefined } }))
   const lines = job.knowledgeDraft.split('\n').length
   await update($, jobs, list => list.map(j => (j.id === job.id ? { ...j, answers: [...(j.answers ?? []), answerOf(j, now, 'approve', picked, text)] } : j)))
   await patch($, job.id, j => ({ ...j, status: 'done', phase: j.phases.length, ask: undefined, result: `knowledge of ${p.name} saved: projects/${p.name}/knowledge.md, ${lines} lines` }))
@@ -1843,6 +1888,9 @@ export const register: Register = (on, options) => {
     // What became of finished jobs' branches: checked now, then hourly while a job is still watched.
     await checkOutcomes($).catch(() => undefined)
     $.clock.every(3_600_000, () => void checkOutcomes($).catch(() => undefined))
+    // Whether each project's knowledge still matches its code: now, then every six hours.
+    await checkKnowledge($).catch(() => undefined)
+    $.clock.every(21_600_000, () => void checkKnowledge($).catch(() => undefined))
     await $.agent.register({
       name: 'worker',
       description: 'A jobdesk worker. Started by the jobdesk tools, not directly.',
@@ -1910,7 +1958,7 @@ export const register: Register = (on, options) => {
         },
       },
     })
-    await $.command.register({ name: 'project', description: 'Projects: /project (list), /project add <path or git URL> [name], /project new <name> [what it is for], /project scan <name>, /project onboard <name>, /project remove <name>' })
+    await $.command.register({ name: 'project', description: 'Projects: /project (list), /project add <path or git URL> [name], /project new <name> [what it is for], /project scan <name>, /project onboard <name>, /project refresh <name>, /project remove <name>' })
     await $.command.register({ name: 'jobdesk', description: 'Set up and check jobdesk: /jobdesk init writes your config, /jobdesk doctor checks tools, Copilot, credentials and limits, /jobdesk digest shows the day' })
     await $.command.register({ name: 'jobs', description: 'Open the Jobs pane; /jobs clean removes the worktrees of ended jobs (their branches stay)' })
     await $.command.register({ name: 'gates', description: 'Auto-gates: gates jobdesk approves by itself. /gates lists them, /gates off N removes one' })
@@ -2012,6 +2060,7 @@ export const register: Register = (on, options) => {
     if (sub === 'add') return { text: rest[0] ? await addProject($, rest[0], rest[1]) : 'Usage: /project add <absolute path or git URL> [name]' }
     if (sub === 'new') return { text: rest[0] ? await createProject($, rest[0], rest.slice(1).join(' ')) : 'Usage: /project new <name> [what it is for]' }
     if (sub === 'onboard') return { text: await startOnboarding($, name) }
+    if (sub === 'refresh') return { text: await startOnboarding($, name, true) }
     if (sub === 'scan') {
       const p = all[name]
       if (!p) return { text: `There is no project ${name}.` }

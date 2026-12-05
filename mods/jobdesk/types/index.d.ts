@@ -138,6 +138,10 @@ export type Project = {
   scannedAt?: number
   onboarding?: 'pending' | 'started' | 'done'
   knowledge?: string
+  /** The commit the knowledge file was written against (HEAD when the owner accepted it). */
+  knowledgeAt?: string
+  /** Why the knowledge looks stale now, from the last check; not saved in project.json. */
+  stale?: string
   workflows?: Workflows
   missing?: boolean
 }

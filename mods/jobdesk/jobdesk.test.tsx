@@ -1078,6 +1078,42 @@ test("what a worker learned about its project goes to that project's retro, and 
   expect(writes.find(w => w.path === '/repo/projects/app/knowledge.md')!.text).toBe('# app\nInvoices live in billing/.\n\n## Learned\n- Prices are in billing/prices.go\n')
 })
 
+// git in /work/app: three commits since abc1234, one of them in billing/; HEAD is now def5678.
+const movedOn = (argv: readonly string[]) => {
+  const cmd = argv.join(' ')
+  if (cmd === 'git -C /work/app rev-list --count abc1234..HEAD') return { exitCode: 0, stdout: '3\n' }
+  if (cmd === 'git -C /work/app diff --name-only abc1234 HEAD') return { exitCode: 0, stdout: 'billing/invoice.go\nREADME.md\n' }
+  if (cmd === 'git -C /work/app rev-parse HEAD') return { exitCode: 0, stdout: 'def5678\n' }
+  return undefined
+}
+
+test("knowledge that went stale is flagged with a refresh the owner may start; the refreshed file is measured from the new commit", async ($, on) => {
+  const { spawns, writes } = world(on, appProject({ knowledgeAt: 'abc1234' }), { run: movedOn })
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  const status = String((await $.tool.call({ tool: 'mcp__jobdesk__job_status' })).result)
+  expect(status).toContain('app (/work/app, Go; knowledge stale: billing changed in 3 commits since it was written, /project refresh app)')
+  // Nothing runs by itself: the refresh waits for the owner.
+  expect(spawns).toHaveLength(0)
+  await $.command.run({ command: 'project', args: 'refresh app' })
+  expect(spawns[0]!.prompt).toContain('Refresh what the leader knows about the project app')
+  expect(spawns[0]!.prompt).toContain('written at commit abc1234')
+  expect(spawns[0]!.prompt).toContain('Invoices live in billing/.')
+  await $.agent.report(report('a1', '<project-knowledge>\n# app\nInvoices live in billing/; PDFs in billing/pdf.\n</project-knowledge>\n<job-input type="review">Updated\n<option recommended approve>Accept</option>\n<option>Redo</option></job-input>'))
+  await $.tool.call({ tool: 'mcp__jobdesk__job_answer', job: 1, option: 1 })
+  expect(writes.find(w => w.path === '/repo/projects/app/knowledge.md')!.text).toBe('# app\nInvoices live in billing/; PDFs in billing/pdf.\n')
+  expect(JSON.parse(writes.filter(w => w.path === '/repo/projects/app/project.json').at(-1)!.text).knowledgeAt).toBe('def5678')
+  expect(String((await $.tool.call({ tool: 'mcp__jobdesk__job_status' })).result)).toContain('app (/work/app, Go; knowledge ready)')
+  // A project with no knowledge file has nothing to refresh.
+  expect(String((await $.command.run({ command: 'project', args: 'refresh nope' })).text)).toBe('There is no project nope.')
+})
+
+test('knowledge accepted before commits were recorded is measured from the commit the leader first sees', async ($, on) => {
+  const { writes } = world(on, appProject(), { run: movedOn })
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  expect(JSON.parse(writes.filter(w => w.path === '/repo/projects/app/project.json').at(-1)!.text).knowledgeAt).toBe('def5678')
+  expect(String((await $.tool.call({ tool: 'mcp__jobdesk__job_status' })).result)).toContain('knowledge ready')
+})
+
 test('outside its repo the leader is off: no tools, no pane, no model change; only the credential guard stays', async ($, on) => {
   const { tools } = world(on, {}, { cwd: '/work/other' })
   const sent: string[] = []

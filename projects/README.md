@@ -15,3 +15,9 @@ projects/<name>/
 Add a project with `./setup.sh --project <path>`, `/project add <path>` in the leader, or
 by asking the leader. A scan fills in project.json; an onboarding job (read-only) studies
 the code and drafts knowledge.md, which you accept at its gate. `/project` lists them.
+
+project.json remembers the commit knowledge.md was written against. At start and every
+six hours, the leader asks git how far the project has moved since. When a file or folder
+the knowledge names has changed, or after 50 commits, the project shows as stale, with
+`/project refresh <name>`. That command starts a read-only job that checks the file against
+the code and drafts an update for you to accept. Nothing starts by itself.

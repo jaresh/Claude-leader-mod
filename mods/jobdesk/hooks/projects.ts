@@ -100,12 +100,16 @@ export function parseProject(name: string, text: string): Project | undefined {
     commands: Object.fromEntries((['test', 'build', 'lint'] as const).map(k => [k, str(commands[k], 300)]).filter(([, v]) => v)),
     scannedAt: typeof raw.scannedAt === 'number' ? raw.scannedAt : undefined,
     onboarding: raw.onboarding === 'pending' || raw.onboarding === 'started' || raw.onboarding === 'done' ? raw.onboarding : undefined,
+    knowledgeAt: typeof raw.knowledgeAt === 'string' && COMMIT.test(raw.knowledgeAt) ? raw.knowledgeAt : undefined,
   }
 }
 
-/** What project.json holds: the facts, never the knowledge or the workflows (files of their own). */
+/** A full or short commit hash. */
+export const COMMIT = /^[0-9a-f]{7,40}$/
+
+/** What project.json holds: the facts, never the knowledge or the workflows (files of their own), nor what a check found. */
 export function projectJson(p: Project): string {
-  const { name: _n, knowledge: _k, workflows: _w, missing: _m, ...kept } = p
+  const { name: _n, knowledge: _k, workflows: _w, missing: _m, stale: _s, ...kept } = p
   return `${JSON.stringify(kept, null, 2)}\n`
 }
 
@@ -146,8 +150,26 @@ export function projectSection(p: Project, knowledgeLimit = 8000): string {
   return `${facts.join('\n')}${body}`
 }
 
-/** The onboarding job's task: study the project and write its knowledge file. */
-export function onboardingTask(p: Project): string {
+/**
+ * The onboarding job's task: study the project and write its knowledge file.
+ * A refresh (the knowledge went stale) starts from the file as it stands.
+ */
+export function onboardingTask(p: Project, refresh = false): string {
+  if (refresh && p.knowledge) {
+    return `Refresh what the leader knows about the project ${p.name} at ${p.path}. Read only: change nothing.
+
+Its knowledge file was written at commit ${p.knowledgeAt ?? '(unknown)'}, and the code has moved on since: ${p.stale ?? 'it may be out of date'}. Check its claims against the code now (git log and git diff from that commit show what changed). Keep what still holds, correct what does not, add what a new developer now needs, and drop what is gone. Keep the facts under "## Learned" that still hold: workers found them.
+
+The knowledge file now:
+${p.knowledge}
+
+In your final message, before the <job-input type="review"> block, write the whole updated file in one block:
+<project-knowledge>
+# ${p.name}
+(markdown, at most about 150 lines)
+</project-knowledge>
+In the review block, say in two or three lines what changed in it, with options to accept the new file or to ask for changes.`
+  }
   return `Learn the project ${p.name} at ${p.path} so that every later job on it starts with what it needs to know. Read only: change nothing.
 
 Study the code: what it is for, how it is laid out, how to build, test and run it (check the commands below, and correct them if they are wrong), its conventions (style, naming, tests, commits), the parts that are tricky or easy to break, and where the important things are.
@@ -201,4 +223,35 @@ export function applyKnowledge(md: string, ops: { add: string[]; remove: string[
   }
   while (out.length && out.at(-1) === '') out.pop()
   return `${out.join('\n')}\n`
+}
+
+/** Past this many commits since it was written, a knowledge file is stale even if none of its paths changed. */
+export const STALE_COMMITS = 50
+
+/** The project paths a knowledge file names: words with a slash, or a file name with an extension. URLs are not paths. */
+export function pathsIn(knowledge: string): string[] {
+  const out = new Set<string>()
+  for (const word of knowledge.split(/[\s`()[\]{}<>"',;*]+/)) {
+    if (!word || /^[a-z]+:/i.test(word) || word.startsWith('/')) continue
+    const bare = word.replace(/^\.\//, '').replace(/[.:!?]+$/, '')
+    const path = bare.replace(/\/+$/, '')
+    if (path.length < 3 || /^\.+$/.test(path)) continue
+    if (bare.includes('/') || /^[\w.-]+\.[a-z][a-z0-9]{0,5}$/i.test(path)) out.add(path)
+  }
+  return [...out]
+}
+
+/**
+ * Why a knowledge file looks stale, or undefined while it holds: a file or
+ * folder it names changed since it was written, or the project moved on by
+ * STALE_COMMITS commits or more.
+ */
+export function staleOf(knowledge: string, since: { commits: number; changed: string[] }): string | undefined {
+  if (since.commits <= 0) return undefined
+  const named = pathsIn(knowledge)
+  const hit = named.filter(n => since.changed.some(f => f === n || f.startsWith(`${n}/`) || f.endsWith(`/${n}`)))
+  const commits = `${since.commits} commit${since.commits === 1 ? '' : 's'}`
+  if (hit.length) return `${hit.slice(0, 3).join(', ')}${hit.length > 3 ? ` and ${hit.length - 3} more` : ''} changed in ${commits} since it was written`
+  if (since.commits >= STALE_COMMITS) return `${commits} since it was written`
+  return undefined
 }
