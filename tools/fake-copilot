@@ -8,19 +8,43 @@
 #   jobdesk option copilotCommand = /path/to/tools/fake-copilot
 #   FAKE_COPILOT_STEP=3   seconds per phase (default 3)
 #   FAKE_COPILOT_FAIL=1   exit 1 after the first phase, to test failures
+#   FAKE_COPILOT_TOOL=tb_x   after the first phase, call this jobdesk toolbox tool
+#   FAKE_COPILOT_ARGS='{"k":"v"}'   through the bridge MCP server in --additional-mcp-config
 set -u
-prompt=""; model=""; resume=""; denied=()
+prompt=""; model=""; resume=""; denied=(); mcp=""
 while [ $# -gt 0 ]; do
   case "$1" in
     -p) prompt="$2"; shift 2 ;;
     --model) model="$2"; shift 2 ;;
     --resume) resume="$2"; shift 2 ;;
     --deny-tool) denied+=("$2"); shift 2 ;;
+    --additional-mcp-config) mcp="${2#@}"; shift 2 ;;
     *) shift ;;
   esac
 done
 step="${FAKE_COPILOT_STEP:-3}"
-echo "fake-copilot: model=$model resume=${resume:-none} denied=[${denied[*]}]" >&2
+echo "fake-copilot: model=$model resume=${resume:-none} mcp=${mcp:-none} denied=[${denied[*]}]" >&2
+
+# Calls one tool of the jobdesk MCP server the way Copilot would: start it from
+# the config, initialize, list the tools, call one, print the text it answers.
+call_tool() {
+  python3 -I - "$mcp" "$1" "${FAKE_COPILOT_ARGS:-}" <<'PY'
+import json, subprocess, sys
+config, name, args = sys.argv[1], sys.argv[2], json.loads(sys.argv[3] or '{}')
+server = json.load(open(config))['mcpServers']['jobdesk']
+p = subprocess.Popen([server['command'], *server['args']], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+def rpc(msg):
+    p.stdin.write(json.dumps({'jsonrpc': '2.0', **msg}) + '\n'); p.stdin.flush()
+    return json.loads(p.stdout.readline()) if 'id' in msg else None
+rpc({'id': 1, 'method': 'initialize', 'params': {'protocolVersion': '2025-06-18', 'capabilities': {}, 'clientInfo': {'name': 'fake-copilot'}}})
+rpc({'method': 'notifications/initialized'})
+names = [t['name'] for t in rpc({'id': 2, 'method': 'tools/list'})['result']['tools']]
+answer = rpc({'id': 3, 'method': 'tools/call', 'params': {'name': name, 'arguments': args}})
+p.stdin.close(); p.wait(10)
+text = answer.get('result', {}).get('content', [{}])[0].get('text', '') or json.dumps(answer.get('error'))
+print(f"{len(names)} tools, write tools offered: {[n for n in names if n in ('tb_gh_pr_comment', 'tb_jira_comment')] or 'none'}; {name} -> {' '.join(text.split())[:160]}")
+PY
+}
 
 # The phases of this run: "Run now: Plan (read-only) → Implement → Verify."
 run=$(printf '%s\n' "$prompt" | grep -m1 '^Run now:' | sed -e 's/^Run now: //' -e 's/\.$//' -e 's/ (read-only)//g')
@@ -28,7 +52,7 @@ gate=$(printf '%s\n' "$prompt" | grep -o 'End this run with <job-input type="[a-
 title=$(printf '%s\n' "$prompt" | grep -m1 '^Job #' | sed 's/^Job #[0-9]* ([a-z-]*): //')
 
 IFS=$'\n' read -r -d '' -a phases < <(printf '%s' "$run" | sed 's/ → /\n/g'; printf '\0')
-n=0
+n=0; said=""
 for phase in "${phases[@]}"; do
   [ -z "$phase" ] && continue
   echo "JOB-PHASE: $phase · working on: $title"
@@ -36,12 +60,17 @@ for phase in "${phases[@]}"; do
   echo "  (fake) $phase step output"
   n=$((n + 1))
   if [ "${FAKE_COPILOT_FAIL:-0}" = 1 ]; then echo "fake-copilot: failing on purpose" >&2; exit 1; fi
+  if [ "$n" = 1 ] && [ -n "$mcp" ] && [ -n "${FAKE_COPILOT_TOOL:-}" ]; then
+    said=$(call_tool "$FAKE_COPILOT_TOOL" 2>&1)
+    echo "JOB-PHASE: $phase · $said"
+    [ -n "${FAKE_COPILOT_LOG:-}" ] && echo "$said" >> "$FAKE_COPILOT_LOG"
+  fi
   sleep "$step"
 done
 
 if [ -n "$gate" ]; then
   if [ "$gate" = plan-approval ]; then
-    echo "<job-input type=\"plan-approval\">(fake Copilot, model $model) Plan for \"$title\": 1. read the code involved, 2. make the smallest change, 3. run the tests."
+    echo "<job-input type=\"plan-approval\">(fake Copilot, model $model) Plan for \"$title\": 1. read the code involved, 2. make the smallest change, 3. run the tests.${said:+ Toolbox: $said}"
     echo "<option approve recommended>Approve the plan — smallest change, with tests</option>"
     echo "<option approve>Approve, skip the tests — faster, riskier</option>"
     echo "<option>Split it into two jobs — easier to review</option>"

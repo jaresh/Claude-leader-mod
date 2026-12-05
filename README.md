@@ -44,10 +44,14 @@ The leader can also hand a job to GitHub Copilot CLI: `job_start` with `runner: 
 - jobdesk starts Copilot as a child process (`hooks/copilot.ts` builds the command line). The worker prints `JOB-PHASE: <phase> · <note>` lines, which drive the live status, and ends with the same `<job-input>` / `<job-done>` blocks as a Claude worker.
 - After you answer a gate, the Copilot session is resumed if its output named a session id. Otherwise a fresh run starts with a summary of the earlier runs.
 - Cancelling kills the process.
-- **Not enforced by hooks:** Copilot's own tool calls don't pass through Claude Code, so read-only phases and "no push" rely on Copilot's permission flags (`--deny-tool write`, `--deny-tool 'shell(git push)'`, …), not on jobdesk's tool guard.
-- **Unverified:** the Copilot flags were written from its documentation and have not been run against a real Copilot CLI. Check them with `copilot --help` before relying on them.
+- **Toolbox and credentials through a bridge.** Each Copilot run gets the jobdesk toolbox as an MCP server, `bin/jobdesk-bridge`, passed with `--additional-mcp-config`.
+  - The bridge holds no tools and no credentials. It hands each call back to jobdesk over a Unix socket in `~/.claude/jobdesk/run` (folder 0700, socket 0600). jobdesk runs the tool exactly as it would for a Claude worker: read tools only, the credential policy, values cut out of the answer.
+  - Copilot's environment has every stored credential's name and `JOBDESK_VAULT_PASSPHRASE` blanked, so a value exported in your shell doesn't reach it. `COPILOT_GITHUB_TOKEN`, `GH_TOKEN` and `GITHUB_TOKEN` are left alone, since Copilot logs in with them.
+  - Copilot's output is redacted too: every value jobdesk has handed out this session is cut from its progress notes, gates and results.
+- **Not enforced by hooks:** Copilot's own tool calls don't pass through Claude Code, so read-only phases, "no push" and "don't read the store" rely on Copilot's permission flags (`--deny-tool write`, `--deny-tool 'shell(git push)'`, `--deny-tool 'shell(jobdesk-cred)'`, …), not on jobdesk's tool guard. A Copilot worker that reads the vault's key file with a plain `cat` isn't stopped. Use a passphrase or an OS keychain if that matters.
+- **Unverified:** the Copilot flags, `--additional-mcp-config` included, were written from its documentation and have not been run against a real Copilot CLI. Check them with `copilot --help` before relying on them.
 - Settings: `copilotCommand` (default `copilot`; e.g. `gh copilot --`) and `copilotModel` (default `claude-sonnet-4.5`).
-- `tools/fake-copilot` is a stand-in that prints the protocol without doing any work, for trying the flow without Copilot installed. Point `copilotCommand` at it.
+- `tools/fake-copilot` is a stand-in that prints the protocol without doing any work, for trying the flow without Copilot installed. Point `copilotCommand` at it. With `FAKE_COPILOT_TOOL=tb_<name>` (and `FAKE_COPILOT_ARGS` as JSON) it also calls that toolbox tool through the bridge, as Copilot would.
 
 ### Toolbox: core, project and personal tools
 
@@ -117,7 +121,7 @@ Secrets for toolbox tools, such as `JIRA_TOKEN` or `SERVICE_API_TOKEN`, stay enc
   - `/cred allow|revoke NAME TOOL` and `/cred hosts NAME HOST…` change the policy, kept in `~/.claude/jobdesk/credentials.json`.
   - `/cred import NAME` and `/cred forget NAME` add or remove a credential.
 - **Not covered:**
-  - A Copilot worker runs outside Claude Code's hooks. It gets no credentials, and its output is not redacted.
+  - A Copilot worker gets credentials only through toolbox tools, by way of the bridge (see [Copilot CLI jobs](#copilot-cli-jobs)). Its own shell commands run outside Claude Code's hooks: the store is kept from it by Copilot's deny flags and a blanked environment, not by jobdesk's guard.
   - The macOS Keychain and Secret Service backends were written from their documentation and have not been run here. The vault backend was tested.
 
 ### A stateless leader

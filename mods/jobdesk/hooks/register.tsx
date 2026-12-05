@@ -2,7 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
 import type { Answer, Ask, AskType, CredPolicy, Creds, Job, Kind, KindName, Layer, Leader, LogEntry, Option, RetroRecord, Toolbox, ToolDef, ToolFile, Workflows } from '../types'
-import { COPILOT_PROTOCOL, copilotArgv, phaseLine, sessionOf } from './copilot'
+import { bridgeConfig, COPILOT_PROTOCOL, copilotArgv, copilotEnv, phaseLine, sessionOf } from './copilot'
 import { afterGate, applyProposals, choices, parseAsk, parseProposals, pickOf, proposalLine, recordOf, segment } from './decide'
 import { countOp, mergeLayers, missingEnv, parseToolFile, repeatedOps, schemaOf, TOOL_PREFIX, toolArgv, toolSummary, upsertTool } from './toolbox'
 
@@ -193,21 +193,21 @@ function lessons(job: Job, wf: Workflows): string {
 }
 
 /** The toolbox tools a worker may call, listed in its first prompt. */
-function toolList(tb: Toolbox): string {
+function toolList(tb: Toolbox, named: (tool: string) => string = T): string {
   const usable = tb.tools.filter(t => t.access === 'read')
   if (usable.length === 0) return ''
   return `\n\nToolbox: call these instead of working the commands out again (write tools are the owner's):\n${usable
-    .map(t => `- ${T(TOOL_PREFIX + t.name)}(${t.params.map(p => p.name).join(', ')}): ${t.description}`)
+    .map(t => `- ${named(TOOL_PREFIX + t.name)}(${t.params.map(p => p.name).join(', ')}): ${t.description}`)
     .join('\n')}`
 }
 
-function firstPrompt(job: Job, wf: Workflows, tb?: Toolbox): string {
+function firstPrompt(job: Job, wf: Workflows, tb?: Toolbox, named?: (tool: string) => string): string {
   return `Job #${job.id} (${job.kind}): ${job.title}
 
 Task:
 ${job.task}
 
-${describeRun(job)}${lessons(job, wf)}${tb ? toolList(tb) : ''}`
+${describeRun(job)}${lessons(job, wf)}${tb ? toolList(tb, named) : ''}`
 }
 
 type $ = EngineInterface
@@ -602,18 +602,29 @@ async function finishRun($: $, job: Job, outcome: 'completed' | 'failed' | 'stop
  */
 async function runCopilot($: $, next: Job, prompt: string, handoff: string, wf: Workflows): Promise<string> {
   const resume = next.session
+  const tb = await read($, toolbox)
+  const bridge = await openBridge($, next, tb)
   const text = resume
     ? prompt
-    : `${COPILOT_PROTOCOL}\n${OPTIONS_RULE}\n\n${firstPrompt(next, wf)}${handoff ? `\n\nEarlier runs of this job, in short:${handoff}\n\n${prompt}` : ''}`
+    : `${COPILOT_PROTOCOL}\n${OPTIONS_RULE}\n\n${firstPrompt(next, wf, bridge ? tb : undefined, n => n)}${handoff ? `\n\nEarlier runs of this job, in short:${handoff}\n\n${prompt}` : ''}`
   const model = next.model ?? COPILOT.model
-  const argv = copilotArgv({ command: COPILOT.command, model, prompt: text, resume, readOnly: segment(next.phases, next.phase).every(p => p.readOnly) })
+  const argv = copilotArgv({
+    command: COPILOT.command,
+    model,
+    prompt: text,
+    resume,
+    readOnly: segment(next.phases, next.phase).every(p => p.readOnly),
+    mcpConfig: bridge?.config,
+  })
   await patch($, next.id, j => ({ ...j, phase: next.phase, status: 'running', model, agentId: undefined, ask: undefined, note: `starting ${argv[0]}…` }))
-  const stream = $.process.spawn({ argv, cwd: await $.session.cwd() })
+  // Stored credentials and the vault passphrase are blanked in Copilot's environment: it reaches them only through the bridge.
+  const stream = $.process.spawn({ argv, cwd: await $.session.cwd(), env: copilotEnv((await read($, creds)).names) })
   let isStopped = false
   live.set(next.id, () => {
     isStopped = true
     void stream.return(undefined as never)
   })
+  if (bridge) void serveBridge($, next.id, bridge.socket, () => live.has(next.id))
   void (async () => {
     let out = ''
     let err = ''
@@ -631,7 +642,7 @@ async function runCopilot($: $, next: Job, prompt: string, handoff: string, wf: 
         while ((nl = pending.indexOf('\n')) >= 0) {
           const line = pending.slice(0, nl)
           pending = pending.slice(nl + 1)
-          const seen = phaseLine(line)
+          const seen = phaseLine(redact(line, secrets))
           if (seen) await noteJob($, next.id, seen.phase, seen.note)
         }
       }
@@ -641,15 +652,92 @@ async function runCopilot($: $, next: Job, prompt: string, handoff: string, wf: 
       code = -1
     }
     live.delete(next.id)
+    // The bridge removes its socket as it ends; the run's tool list and config go with the run.
+    if (bridge) await $.process.run(['rm', '-f', bridge.config, bridge.tools], { timeoutMs: 10_000 }).catch(() => undefined)
     if (isStopped) return
     const session = sessionOf(out + err)
     if (session) await patch($, next.id, j => ({ ...j, session }))
     const job = (await read($, jobs)).find(j => j.id === next.id)
     if (!job || job.status === 'cancelled') return
-    const said = await finishRun($, job, code === 0 ? 'completed' : 'failed', code === 0 ? out : `${out}\n${err}`.trim() || `exit ${code}`)
+    // Whatever Copilot printed, a value jobdesk handed out this session is cut from it before the owner or the leader reads it.
+    const said = await finishRun($, job, code === 0 ? 'completed' : 'failed', redact(code === 0 ? out : `${out}\n${err}`.trim() || `exit ${code}`, secrets))
     if (said) await $.prompt.submit({ text: said })
   })()
   return `Job #${next.id} (${next.kind}) started on Copilot (${model}): ${chain({ ...next, status: 'running' })}`
+}
+
+// ---- the toolbox bridge for Copilot workers
+
+/**
+ * Prepares the bridge for one Copilot run: the read tools it offers and the
+ * MCP config that has Copilot start it. Copilot runs its tool calls itself,
+ * out of the mod's hooks, so the bridge hands each toolbox call back here,
+ * where it runs as a Claude worker's would. Undefined when there is nothing
+ * to offer or no place for the socket.
+ */
+async function openBridge($: $, job: Job, tb: Toolbox): Promise<{ socket: string; config: string; tools: string } | undefined> {
+  if (!tb.tools.some(t => t.access === 'read')) return undefined
+  const dir = `${await home($)}/.claude/jobdesk/run`
+  const socket = `${dir}/job-${job.id}.sock`
+  // A Unix socket's path has room for about 100 bytes.
+  if (socket.length > 100) {
+    await addLog($, 'cred', `⚿ no toolbox for Copilot job #${job.id}: the socket path is too long`, job.id)
+    return undefined
+  }
+  try {
+    await $.process.run(['mkdir', '-p', '-m', '700', dir], { timeoutMs: 10_000 })
+    const tools = `${dir}/job-${job.id}-tools.json`
+    const config = `${dir}/job-${job.id}-mcp.json`
+    const offered = tb.tools
+      .filter(t => t.access === 'read')
+      .map(t => ({ name: TOOL_PREFIX + t.name, description: `[jobdesk toolbox · ${t.category ?? t.type}] ${t.description}`, inputSchema: schemaOf(t) }))
+    await $.fs.write(tools, JSON.stringify(offered))
+    await $.fs.write(config, bridgeConfig(`${$.plugin.root}/bin/jobdesk-bridge`, socket, tools))
+    return { socket, config, tools }
+  } catch (error) {
+    await addLog($, 'cred', `⚿ no toolbox for Copilot job #${job.id}: ${String(error).slice(0, 60)}`, job.id)
+    return undefined
+  }
+}
+
+/** One toolbox call from a Copilot worker, under a Claude worker's rules: read tools only, the credential policy, redaction. */
+export async function bridgeCall($: $, id: number, name: string, input: Record<string, unknown>): Promise<{ text: string; isError?: boolean }> {
+  const tool = (await read($, toolbox)).tools.find(t => TOOL_PREFIX + t.name === name)
+  if (!tool) return { text: `There is no toolbox tool ${name}.`, isError: true }
+  if (tool.access !== 'read') {
+    return { text: `${name} acts outside this machine, which is the owner's call. Ask with <job-input type="question">.`, isError: true }
+  }
+  await patch($, id, j => ({ ...j, toolsUsed: { ...j.toolsUsed, [name]: (j.toolsUsed?.[name] ?? 0) + 1 } }))
+  return { text: redact(await runTool($, tool, input), secrets) }
+}
+
+/** Answers the bridge's calls while the Copilot run lives: long polls over its socket. */
+async function serveBridge($: $, id: number, socket: string, isAlive: () => boolean): Promise<void> {
+  const url = 'http://jobdesk'
+  while (isAlive()) {
+    let res: { status: number; text: string }
+    try {
+      res = await $.http.fetch(`${url}/next`, { socketPath: socket })
+    } catch {
+      // Copilot hasn't started the bridge yet, or has ended it.
+      await $.clock.sleep(500)
+      continue
+    }
+    if (res.status !== 200) {
+      if (res.status !== 204) await $.clock.sleep(500)
+      continue
+    }
+    let call: { id: string; tool: string; arguments?: Record<string, unknown> }
+    try {
+      call = JSON.parse(res.text)
+    } catch {
+      continue
+    }
+    const answer = await bridgeCall($, id, call.tool, call.arguments ?? {}).catch(error => ({ text: `jobdesk failed: ${String(error)}`, isError: true }))
+    await $.http
+      .fetch(`${url}/result`, { method: 'POST', socketPath: socket, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id: call.id, ...answer }) })
+      .catch(() => undefined)
+  }
 }
 
 /** A worker's progress note: the live line on its card, the log, and the retro record. */

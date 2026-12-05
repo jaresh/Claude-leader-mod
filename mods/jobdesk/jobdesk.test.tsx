@@ -495,3 +495,73 @@ test('credentials: tools get the ones the policy allows, agents never see a valu
   expect(status).toContain('jobdesk-cred set NAME')
   expect(status).not.toContain('s3cr3t-value')
 })
+
+test('a Copilot worker reaches the toolbox through the bridge, under a Claude worker\'s rules', async ($, on) => {
+  const core = {
+    tools: [
+      { name: 'jira_issue', type: 'http', access: 'read', params: [{ name: 'key', description: 'k' }], request: { method: 'GET', url: '${JIRA_URL}/issue/{key}', auth: 'bearer:${JIRA_TOKEN}' } },
+      { name: 'jira_comment', type: 'http', access: 'write', params: [{ name: 'key', description: 'k' }], request: { method: 'POST', url: '${JIRA_URL}/issue/{key}/comment', auth: 'bearer:${JIRA_TOKEN}' } },
+    ],
+  }
+  const { runs, writes } = world(
+    on,
+    { CORE: JSON.stringify(core), '/home/me/.claude/jobdesk/config.json': JSON.stringify({ env: { JIRA_URL: 'https://acme.atlassian.net' } }) },
+    { creds: { JIRA_TOKEN: 's3cr3t-value' }, stdout: 'the service echoed s3cr3t-value' },
+  )
+  // The bridge, as the mod sees it over its socket: three calls from Copilot, then nothing.
+  const calls = [
+    { id: 'c1', tool: 'tb_jira_issue', arguments: { key: 'ABC-1' } },
+    { id: 'c2', tool: 'tb_jira_comment', arguments: { key: 'ABC-1' } },
+    { id: 'c3', tool: 'tb_nope', arguments: {} },
+  ]
+  const results: { id: string; text: string; isError?: boolean }[] = []
+  let answered = () => {}
+  const allAnswered = new Promise<void>(resolve => (answered = resolve))
+  const sockets = new Set<string>()
+  on('http.fetch', (_, e) => {
+    sockets.add(String(e.init?.socketPath))
+    if (e.url.endsWith('/result')) {
+      results.push(JSON.parse(String(e.init?.body)))
+      if (results.length === calls.length) answered()
+      return { value: { status: 200, ok: true, headers: {}, text: '{"ok":true}' } }
+    }
+    const call = calls[results.length]
+    return { value: call && results.length < calls.length ? { status: 200, ok: true, headers: {}, text: JSON.stringify(call) } : { status: 204, ok: true, headers: {}, text: '' } }
+  })
+  on('clock.sleep', () => ({ value: undefined }))
+  // Copilot itself: it waits for its tool calls, then prints the token it saw somewhere, and ends at the plan gate.
+  const spawned: { argv: readonly string[]; env?: Record<string, string> }[] = []
+  on('process.spawn', async function* (_, e) {
+    spawned.push({ argv: e.argv, env: e.env })
+    yield { stream: 'stdout' as const, text: 'JOB-PHASE: Plan · token is s3cr3t-value\n' }
+    await allAnswered
+    yield { stream: 'stdout' as const, text: '<job-input type="plan-approval">Plan, found s3cr3t-value in .env\n<option recommended approve>Go</option>\n<option>Stop</option></job-input>\n' }
+    return { value: { code: 0, signal: null } }
+  })
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'mcp__jobdesk__tb_jira_issue', key: 'ABC-0' }) // the leader's own call: the value is now known
+  await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'investigation', title: 'Look', task: 'Look at ABC-1', runner: 'copilot' })
+  await allAnswered
+  for (let i = 0; i < 20 && !String(JSON.stringify((await $.tool.call({ tool: 'mcp__jobdesk__job_status' })).result)).includes('needs'); i++) await new Promise(r => setTimeout(r, 10))
+
+  // Copilot was started with the bridge and without the credential or the passphrase in its environment.
+  const argv = spawned[0]!.argv
+  expect(argv[argv.indexOf('--additional-mcp-config') + 1]).toBe('@/home/me/.claude/jobdesk/run/job-1-mcp.json')
+  expect(spawned[0]!.env).toEqual({ JOBDESK_VAULT_PASSPHRASE: '', JIRA_TOKEN: '' })
+  const offered = JSON.parse(writes.find(w => w.path.endsWith('job-1-tools.json'))!.text) as { name: string }[]
+  expect(offered.map(t => t.name)).toEqual(['tb_jira_issue'])
+  expect(writes.find(w => w.path.endsWith('job-1-mcp.json'))!.text).toContain('/home/me/.claude/jobdesk/run/job-1.sock')
+  expect([...sockets]).toEqual(['/home/me/.claude/jobdesk/run/job-1.sock'])
+
+  // The read tool ran here with the credential; Copilot got the answer redacted. Write and unknown tools were refused.
+  expect(runs.filter(r => r.argv[0] === 'bash').map(r => r.env?.JIRA_TOKEN)).toEqual(['s3cr3t-value', 's3cr3t-value'])
+  expect(results[0]).toEqual({ id: 'c1', text: 'the service echoed [credential JIRA_TOKEN]' })
+  expect(results[1]!.isError).toBe(true)
+  expect(results[1]!.text).toContain("the owner's call")
+  expect(results[2]!.isError).toBe(true)
+
+  // What Copilot printed reaches the owner and the leader redacted.
+  const status = String((await $.tool.call({ tool: 'mcp__jobdesk__job_status' })).result)
+  expect(status).toContain('found [credential JIRA_TOKEN] in .env')
+  expect(status).not.toContain('s3cr3t-value')
+})

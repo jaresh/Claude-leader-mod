@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+"""jobdesk bridge: the toolbox for a Copilot worker, as an MCP server.
+
+Copilot CLI starts this as a local (stdio) MCP server, from the config jobdesk
+writes for each Copilot run. It holds no tools and no credentials of its own:
+each tool call is handed to the jobdesk mod, which runs the tool under the same
+rules as for a Claude worker (read tools only, the credential policy, values
+cut out of results), and the mod's answer is returned to Copilot.
+
+The mod talks to the bridge over a Unix socket in a private folder (0700):
+  GET  /next     the next call waiting, as JSON {id, tool, arguments}; 204 after a wait
+  POST /result   {id, text, isError}: the answer to a call
+  GET  /health   ok
+
+  jobdesk-bridge --socket PATH --tools PATH [--timeout SECONDS]
+
+--tools names a JSON file: [{name, description, inputSchema}], written by the mod.
+"""
+import argparse, json, os, queue, socket, socketserver, sys, threading
+from http.server import BaseHTTPRequestHandler
+
+PROTOCOL = '2025-06-18'
+calls = queue.Queue()
+waiting = {}
+lock = threading.Lock()
+out_lock = threading.Lock()
+
+
+def send(msg):
+    with out_lock:
+        sys.stdout.write(json.dumps(msg) + '\n')
+        sys.stdout.flush()
+
+
+class Waiter:
+    def __init__(self):
+        self.done = threading.Event()
+        self.answer = None
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def reply(self, code, body=None):
+        data = b'' if body is None else json.dumps(body).encode()
+        self.send_response(code)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        if self.path == '/health':
+            return self.reply(200, {'ok': True})
+        if self.path.startswith('/next'):
+            try:
+                return self.reply(200, calls.get(timeout=10))
+            except queue.Empty:
+                return self.reply(204)
+        self.reply(404, {'error': 'no such path'})
+
+    def do_POST(self):
+        if self.path != '/result':
+            return self.reply(404, {'error': 'no such path'})
+        body = json.loads(self.rfile.read(int(self.headers.get('Content-Length') or 0)) or b'{}')
+        with lock:
+            w = waiting.get(body.get('id'))
+        if not w:
+            return self.reply(404, {'error': 'no call with that id'})
+        w.answer = body
+        w.done.set()
+        self.reply(200, {'ok': True})
+
+
+class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+
+    def get_request(self):
+        req, _ = super().get_request()
+        return req, ('jobdesk', 0)
+
+
+def serve(path):
+    folder = os.path.dirname(path)
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    os.chmod(folder, 0o700)
+    if os.path.exists(path):
+        os.unlink(path)
+    old = os.umask(0o177)
+    try:
+        server = Server(path, Handler)
+    finally:
+        os.umask(old)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def call_tool(n, name, arguments, timeout):
+    w = Waiter()
+    key = f'c{n}'
+    with lock:
+        waiting[key] = w
+    calls.put({'id': key, 'tool': name, 'arguments': arguments})
+    ok = w.done.wait(timeout)
+    with lock:
+        waiting.pop(key, None)
+    if not ok:
+        return {'content': [{'type': 'text', 'text': f'jobdesk did not answer {name} within {timeout}s.'}], 'isError': True}
+    a = w.answer
+    return {'content': [{'type': 'text', 'text': str(a.get('text', ''))}], 'isError': bool(a.get('isError'))}
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument('--socket', required=True)
+    p.add_argument('--tools', required=True)
+    p.add_argument('--timeout', type=int, default=300)
+    opts = p.parse_args()
+    with open(opts.tools) as f:
+        tools = json.load(f)
+    names = {t['name'] for t in tools}
+    server = serve(opts.socket)
+    n = 0
+    try:
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            method, mid = msg.get('method'), msg.get('id')
+            if mid is None:
+                continue  # a notification: nothing to answer
+            if method == 'initialize':
+                asked = (msg.get('params') or {}).get('protocolVersion') or PROTOCOL
+                send({'jsonrpc': '2.0', 'id': mid, 'result': {
+                    'protocolVersion': asked,
+                    'capabilities': {'tools': {}},
+                    'serverInfo': {'name': 'jobdesk', 'version': '0.1.0'},
+                    'instructions': 'The jobdesk toolbox: call these instead of working the commands out again.'}})
+            elif method == 'tools/list':
+                send({'jsonrpc': '2.0', 'id': mid, 'result': {'tools': tools}})
+            elif method == 'tools/call':
+                params = msg.get('params') or {}
+                name = params.get('name')
+                if name not in names:
+                    send({'jsonrpc': '2.0', 'id': mid, 'error': {'code': -32602, 'message': f'no tool {name}'}})
+                    continue
+                n += 1
+                args = params.get('arguments') or {}
+                # Answer in a thread: Copilot may call tools in parallel.
+                threading.Thread(target=lambda m=mid, k=n, t=name, a=args: send(
+                    {'jsonrpc': '2.0', 'id': m, 'result': call_tool(k, t, a, opts.timeout)}), daemon=True).start()
+            elif method == 'ping':
+                send({'jsonrpc': '2.0', 'id': mid, 'result': {}})
+            else:
+                send({'jsonrpc': '2.0', 'id': mid, 'error': {'code': -32601, 'message': f'unknown method {method}'}})
+    finally:
+        server.shutdown()
+        try:
+            os.unlink(opts.socket)
+        except OSError:
+            pass
+
+
+if __name__ == '__main__':
+    main()
