@@ -128,12 +128,12 @@ Secrets for toolbox tools, such as `JIRA_TOKEN` or `SERVICE_API_TOKEN`, stay enc
 
 The leader holds no job state of its own; jobdesk does.
 
-- **Status at any time.** `job_status` returns the whole system:
-  - every job, with its phases, what it waits for and its options;
-  - the job kinds and the retro queue;
-  - the toolbox by category;
-  - where Claude and Copilot stand against their spend limits.
-  The leader is told to call it instead of relying on memory.
+- **Status at any time, kept short.** `job_status` returns what the leader can act on, and the leader is told to call it instead of relying on memory. It lists:
+  - the open jobs, with their phases, what each waits for and its options;
+  - jobs that ended since its last call;
+  - the retro queue;
+  - one line of spend against the limits.
+  Ended jobs it has already seen are counted, not listed again. `full: true` adds every earlier job, the job kinds and the toolbox.
 - **A small leader model.** The leader dispatches and relays; the work happens in workers. So jobdesk sends the leader's own requests to `leaderModel`, which defaults to Haiku 5.5, much cheaper per token. Workers keep their models.
   - **Context ceiling:** `leaderMaxTokens`, 100k by default. Right after a turn that leaves the context above 80% of it, jobdesk compacts the leader, so it stays under the ceiling and every request stays cheap.
   - A request that still goes over the ceiling, for example after one huge tool result, goes to the session's own model for that request, and the pane shows that in amber.

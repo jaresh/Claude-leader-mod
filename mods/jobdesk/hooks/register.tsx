@@ -1168,7 +1168,9 @@ export const register: Register = (on, options) => {
     await $.tool.register({
       name: 'job_status',
       isDeferred: false,
-      description: "The whole jobdesk state, always current: every job (kind, phase chain, status, what it waits for with its options, ★ = recommended, retro proposals, results), the job kinds, the retro queue and the toolbox. jobdesk keeps this state, not your conversation: call this whenever you need it instead of relying on memory, which idle compaction trims.",
+      description:
+        "jobdesk's state, always current. By default, short: the open jobs (status, what each waits for with its options, ★ = recommended), jobs that ended since your last call, the retro queue and where Claude and Copilot stand against their spend limits. full: true adds every earlier job, the job kinds and the toolbox. jobdesk keeps this state, not your conversation: call this instead of relying on memory, which compaction trims.",
+      inputSchema: { type: 'object', properties: { full: { type: 'boolean', description: 'Everything: earlier jobs, job kinds, the toolbox' } } },
     })
     await $.tool.register({
       name: 'job_answer',
@@ -1419,8 +1421,29 @@ export const register: Register = (on, options) => {
     return { result: await answerJob($, id, decision, String(a.text ?? ''), option) }
   })
 
-  on('tool.run', own('job_status'), async $ => {
-    const list = await read($, jobs)
+  on('tool.run', own('job_status'), async ($, e) => {
+    const all = await read($, jobs)
+    const full = args(e).full === true
+    const seen = new Set((await read($, leader)).seenEnded ?? [])
+    const ended = all.filter(j => isEnded(j.status)).map(j => j.id)
+    await update($, leader, l => ({ ...l, seenEnded: ended.slice(-200) }))
+    if (!full) {
+      // Short: what the leader can act on. Ended jobs it has seen already are counted, not listed.
+      const shown = all.filter(j => !isEnded(j.status) || !seen.has(j.id))
+      const older = all.length - shown.length
+      const queuedN = (await read($, queue)).length
+      const b = await read($, budget)
+      const now = await $.clock.now()
+      const money = b.cfg ? `Budget: ${RUNNERS.map(r => brief(standing(b.cfg!, b.ledger, r, now))).join(' · ')} → next job: ${route('auto', false, b.cfg, b.ledger, now).runner ?? 'none (ask the owner)'}` : ''
+      const lines = [
+        shown.length ? statusText(shown) : all.length ? 'Nothing open, and nothing ended since your last look.' : 'No jobs yet.',
+        older ? `(${older} earlier job${older === 1 ? '' : 's'} ended; full: true lists them)` : '',
+        queuedN ? `Retro queue: ${queuedN} finished job${queuedN === 1 ? '' : 's'} (retro_run starts a retro)` : '',
+        money,
+      ]
+      return { result: lines.filter(Boolean).join('\n') }
+    }
+    const list = all
     const queued = (await read($, queue)).length
     const wf = await read($, workflows)
     const tb = await read($, toolbox)

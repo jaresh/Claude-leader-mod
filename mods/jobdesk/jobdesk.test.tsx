@@ -327,7 +327,7 @@ test('finished jobs queue for a retro; the owner accepts proposals and they chan
   expect(wf.guidance.leader).toEqual(['Give each job one change.'])
   expect(wf.guidance.worker).toBeUndefined()
   expect(wf.retros[0].applied.map((p: { id: string }) => p.id)).toEqual(['p1', 'p2'])
-  expect(String((await $.tool.call({ tool: 'mcp__jobdesk__job_status' })).result)).toContain('Retro queue: 0 finished jobs; 1 retros applied so far')
+  expect(String((await $.tool.call({ tool: 'mcp__jobdesk__job_status', full: true })).result)).toContain('Retro queue: 0 finished jobs; 1 retros applied so far')
   expect(tools.filter(t => t.startsWith('job_start:')).length).toBe(2)
 
   // New jobs of the kind follow the new phases; the leader's prompt carries the new rule.
@@ -601,7 +601,7 @@ test('spend limits: the leader tracks Claude and Copilot spend and delegates by 
   // This session spends $8 more: $18 of $25 today is past 70%, so the next job goes to Copilot.
   spend.usd = 8
   await clock.advance(3_000)
-  const status = String((await $.tool.call({ tool: 'mcp__jobdesk__job_status' })).result)
+  const status = String((await $.tool.call({ tool: 'mcp__jobdesk__job_status', full: true })).result)
   expect(status).toContain('claude $18 of $25 today, $18 of $400 this month · near its limit')
   expect(status).toContain('→ a job with runner auto goes to copilot')
   // Copilot's figures in dollars and in the AI credits its usage page shows.
@@ -612,9 +612,9 @@ test('spend limits: the leader tracks Claude and Copilot spend and delegates by 
   expect(second).toContain('started on Copilot')
   expect(second).toContain('Budget: claude $18 of $25 today')
   expect(spawned).toHaveLength(1)
-  for (let i = 0; i < 20 && !String((await $.tool.call({ tool: 'mcp__jobdesk__job_status' })).result).includes('copilot $0.08'); i++) await clock.advance(10)
+  for (let i = 0; i < 20 && !String((await $.tool.call({ tool: 'mcp__jobdesk__job_status', full: true })).result).includes('copilot $0.08'); i++) await clock.advance(10)
   // Copilot's run cost its two premium requests.
-  expect(String((await $.tool.call({ tool: 'mcp__jobdesk__job_status' })).result)).toContain('copilot $0.08 of $300 this month')
+  expect(String((await $.tool.call({ tool: 'mcp__jobdesk__job_status', full: true })).result)).toContain('copilot $0.08 of $300 this month')
   expect(said.join('\n')).toContain('(investigation, Copilot) "B" is done')
 
   // The owner asked for Claude anyway: force runs it there.
@@ -650,4 +650,21 @@ test('the leader runs on a small model under a context ceiling', async ($, on) =
   context.tokens = 120_000
   for await (const _ of $.turn.step({ turnId: 't3', index: 0, model: 'claude-opus-5-5', messageCount: 9 } as never));
   expect(sent.at(-1)!.model).toBe('claude-opus-5-5')
+})
+
+test('job_status is short: open jobs and the ones that ended since the last look, not the kinds or the toolbox', async ($, on) => {
+  const { spawns } = world(on)
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'investigation', title: 'Why slow', task: 'Find out' })
+  const short = String((await $.tool.call({ tool: 'mcp__jobdesk__job_status' })).result)
+  expect(short).toContain('#1 investigation "Why slow": running')
+  expect(short).not.toContain('Kinds:')
+  expect(short).not.toContain('Toolbox')
+  await $.agent.report(report(`a${spawns.length}`, '<job-input type="plan-approval">Plan: read logs\n<option recommended approve>Go</option>\n<option>Stop</option></job-input>'))
+  await $.tool.call({ tool: 'mcp__jobdesk__job_answer', job: 1, decision: 'cancel' })
+  // Ended since the last look: shown once, then counted.
+  expect(String((await $.tool.call({ tool: 'mcp__jobdesk__job_status' })).result)).toContain('#1 investigation "Why slow": cancelled')
+  const later = String((await $.tool.call({ tool: 'mcp__jobdesk__job_status' })).result)
+  expect(later).toContain('(1 earlier job ended; full: true lists them)')
+  expect(String((await $.tool.call({ tool: 'mcp__jobdesk__job_status', full: true })).result)).toContain('Kinds:')
 })

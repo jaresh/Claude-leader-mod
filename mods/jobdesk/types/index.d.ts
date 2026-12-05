@@ -203,6 +203,8 @@ export type Leader = {
   model?: string
   steps?: number
   overSteps?: number
+  /** Ended jobs the leader has read in job_status: the short status counts them instead of listing them again. */
+  seenEnded?: number[]
 }
 
 /** The developer's spend limits (from their config) and the ledger of what each runner spent. */
