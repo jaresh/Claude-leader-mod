@@ -17,7 +17,18 @@ export type Option = { label: string; detail?: string; recommended?: boolean; ap
 export type Ask = { type: AskType; text: string; at: number; options?: Option[] }
 
 /** How the owner answered one gate or question, kept for the retro. */
-export type Answer = { at: number; gate: AskType; phase: string; decision: string; option?: string; text?: string }
+export type Answer = {
+  at: number
+  gate: AskType
+  phase: string
+  decision: string
+  option?: string
+  text?: string
+  /** The option picked was the one the worker recommended. */
+  recommended?: boolean
+  /** jobdesk answered by an auto-gate rule, not the owner. */
+  auto?: boolean
+}
 
 export type JobStatus = 'queued' | 'running' | 'needs-input' | 'done' | 'failed' | 'cancelled'
 
@@ -79,7 +90,7 @@ export type OpCount = { n: number; example: string }
 /** A change a retro proposes; the owner accepts or rejects each one. */
 export type Proposal = {
   id: string
-  type: 'workflow' | 'worker-guidance' | 'leader-guidance' | 'tool'
+  type: 'workflow' | 'worker-guidance' | 'leader-guidance' | 'tool' | 'auto-gate'
   title: string
   why: string
   /** The job numbers that show the pattern. */
@@ -90,6 +101,8 @@ export type Proposal = {
   kind?: string
   about?: string
   phases?: Phase[]
+  /** auto-gate: the gate's phase name (with `kind`). */
+  phase?: string
   /** worker-guidance: `all` or a kind. */
   scope?: string
   /** worker-guidance and leader-guidance: the rule to add. */
@@ -181,7 +194,15 @@ export type Workflows = {
   kinds?: Record<string, Kind>
   guidance?: { leader?: string[]; worker?: Record<string, string[]> }
   retros?: { at: number; job: number; jobs: number[]; applied: { id: string; type: string; title: string; why: string }[]; rejected: { id: string; title: string }[] }[]
+  /** Gates jobdesk approves with the worker's recommended option, without asking: the owner accepted each from a retro. */
+  autoGates?: AutoGate[]
 }
+
+/** A gate the owner always approved as recommended: jobdesk approves it by itself. */
+export type AutoGate = { kind: string; phase: string; why: string; retro: number; at: number }
+
+/** How the owner answered one gate of one kind, across finished jobs: the evidence for an auto-gate. */
+export type GateStat = { kind: string; phase: string; asked: number; asRecommended: number; sentBack: number; jobs: number[] }
 
 /** One line of the session log. */
 export type LogEntry = { at: number; job?: number; kind: 'start' | 'phase' | 'gate' | 'answer' | 'done' | 'fail' | 'deny' | 'note' | 'retro' | 'leader' | 'cred'; text: string }

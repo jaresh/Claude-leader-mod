@@ -6,7 +6,7 @@ import { addSpend, brief, copilotCost, describe, emptyLedger, newSpend, parseBud
 import type { Ledger, Runner } from './budget'
 import { busy, parseSlots, readiness, slotsFor } from './queue'
 import { bridgeConfig, COPILOT_PROTOCOL, copilotArgv, copilotEnv, phaseLine, sessionOf } from './copilot'
-import { afterGate, applyProposals, choices, parseAsk, parseProposals, pickOf, proposalLine, recordOf, segment } from './decide'
+import { afterGate, applyProposals, autoGateFor, choices, gateStats, parseAsk, parseProposals, pickOf, proposalLine, recordOf, segment } from './decide'
 import { countOp, mergeLayers, missingEnv, parseToolFile, repeatedOps, schemaOf, TOOL_PREFIX, toolArgv, toolSummary, upsertTool } from './toolbox'
 
 // jobdesk: the leader session hands typed jobs to worker subagents. Each kind
@@ -174,6 +174,8 @@ Rules:
   {"type":"tool","layer":"project" or "personal","tool":{"name":"snake_case","description":"…","system":"github|jira|…","access":"read" or "write","params":[{"name":"pr","description":"…"}],"run":"bash using \"$1\", \"$2\" … in params order","needs":["ENV_VAR"]}}
     Or an http tool, for a service API: {"name":…,"type":"http","access":"read","category":"data","request":{"method":"GET","url":"\${SERVICE_URL}/items/{id}","auth":"bearer:\${SERVICE_TOKEN}"},"pick":"jq filter","params":[…]}
     A tool for an operation workers repeat (see "Repeated operations"), so they call it next time instead of working it out again. Check the toolbox first: do not propose what a tool already does. "project" when it helps everyone on this repo; "personal" when it depends on the owner's own setup. Never put a secret in "run": name the variable in "needs". "write" for anything that changes something outside the machine.
+  {"type":"auto-gate","kind":"<kind>","phase":"<the gate's phase name>"}
+    jobdesk then approves that gate by itself with the worker's recommended option, without asking the owner. Only for a gate the owner approved as recommended every time it was asked, at least 3 times, and never sent back (see "Gates"). Never for a question.
   Each also has "title" (a few words), "why" (one or two sentences naming the pattern), "evidence" (job numbers) and "recommended" (true when you would apply it).
 - End your final message with both blocks, in this order:
   <retro-proposals>[ the JSON array ]</retro-proposals>
@@ -660,7 +662,15 @@ async function finishRun($: $, job: Job, outcome: 'completed' | 'failed' | 'stop
   // A gate, a question, or a report with no marker: the owner decides.
   const ask: Ask = parsed.ask ? { ...parsed.ask, at: now } : { type: job.kind === 'retro' ? 'review' : 'question', text: text.trim().slice(-1500), at: now }
   const proposals = job.kind === 'retro' ? (parseProposals(text) ?? []) : undefined
-  await patch($, job.id, j => ({ ...j, status: 'needs-input', ask, ...(proposals ? { proposals, picks: {} } : {}) }))
+  const waiting = await patch($, job.id, j => ({ ...j, status: 'needs-input', ask, ...(proposals ? { proposals, picks: {} } : {}) }))
+  // A gate the owner accepted an auto-gate for: approved with the worker's recommendation, without asking.
+  const rule = waiting ? autoGateFor(waiting, (await read($, workflows)).autoGates) : undefined
+  const best = rule && waiting?.ask ? choices(waiting.ask).findIndex(o => o.recommended && o.approve) : -1
+  if (rule && best >= 0) {
+    $.ui.toast(`⏩ job #${job.id}: ${rule.phase} auto-approved`)
+    await answerJob($, job.id, 'approve', '', best + 1, true)
+    return undefined
+  }
   $.ui.toast(`⏸ job #${job.id} needs you: ${job.kind === 'retro' ? 'retro proposals' : ask.type}`)
   void $.ui.notify(`Job #${job.id} (${job.kind}) waits for your ${ask.type}`, { title: 'jobdesk' })
   return undefined
@@ -942,6 +952,11 @@ ${JSON.stringify(kindsOf(wf), null, 1)}
 Guidance now in use:
 ${JSON.stringify(wf.guidance ?? {}, null, 1)}
 
+Gates: how the owner answered each, by kind and phase (asRecommended: approved with the recommended option, no note of their own):
+${JSON.stringify(gateStats(records), null, 1)}
+
+Auto-gates in use: ${JSON.stringify(wf.autoGates ?? [])}
+
 Repeated operations across these jobs (a command's shape, the jobs, how often, one real example):
 ${JSON.stringify(repeatedOps(records), null, 1)}
 
@@ -992,10 +1007,12 @@ async function applyRetro($: $, job: Job, note: string): Promise<string> {
 
 export type Decision = 'approve' | 'changes' | 'answer' | 'cancel'
 
-function answerOf(job: Job, at: number, decision: string, option?: Option, text?: string): Answer {
+function answerOf(job: Job, at: number, decision: string, option?: Option, text?: string, auto = false): Answer {
   const gate = segment(job.phases, job.phase).at(-1)?.name ?? ''
   const answer: Answer = { at, gate: job.ask?.type ?? 'question', phase: gate, decision }
   if (option) answer.option = option.label
+  if (option?.recommended) answer.recommended = true
+  if (auto) answer.auto = true
   if (text?.trim()) answer.text = text.trim().slice(0, 300)
   return answer
 }
@@ -1005,7 +1022,7 @@ function answerOf(job: Job, at: number, decision: string, option?: Option, text?
  * leader. `option` (1-based) picks one of the job's options: it decides
  * approve or not by itself, and `text` rides along as a note.
  */
-export async function answerJob($: $, id: number, decision: Decision, text = '', option?: number): Promise<string> {
+export async function answerJob($: $, id: number, decision: Decision, text = '', option?: number, auto = false): Promise<string> {
   const job = (await read($, jobs)).find(j => j.id === id)
   if (!job) return `There is no job #${id}.`
   if (decision === 'cancel') {
@@ -1045,9 +1062,9 @@ export async function answerJob($: $, id: number, decision: Decision, text = '',
     prompt = `The owner answers your question:\n${said}\n\nContinue.\n${describeRun(job)}`
   }
   const now = await $.clock.now()
-  await update($, jobs, list => list.map(j => (j.id === id ? { ...j, answers: [...(j.answers ?? []), answerOf(j, now, decision, picked, text)] } : j)))
+  await update($, jobs, list => list.map(j => (j.id === id ? { ...j, answers: [...(j.answers ?? []), answerOf(j, now, decision, picked, text, auto)] } : j)))
   const handoff = `\n- ${job.ask.type} asked of the owner: ${job.ask.text}\n- The owner's decision: ${decision}${said ? `: ${said.replace(/\n/g, ' ')}` : ''}`
-  await addLog($, 'answer', `owner: ${picked ? `“${picked.label}”` : decision}${text.trim() ? ` · ${text.trim().slice(0, 60)}` : ''}`, id)
+  await addLog($, 'answer', `${auto ? '⏩ auto-gate' : 'owner'}: ${picked ? `“${picked.label}”` : decision}${text.trim() ? ` · ${text.trim().slice(0, 60)}` : ''}`, id)
   // A job from an earlier session has no worker left to fork: a fresh one starts with the handoff.
   const forkOf = job.restored ? undefined : job.agentId
   const resumed = job.restored ? { ...next, restored: undefined, session: undefined } : next
@@ -1304,6 +1321,7 @@ export const register: Register = (on, options) => {
       description: 'Run a retro over the finished jobs in the retro queue. A retro agent proposes changes to job workflows and to worker and leader guidance; the owner accepts or rejects each in the Jobs pane, and the accepted ones are written to .claude/jobdesk/workflows.json.',
     })
     await $.command.register({ name: 'jobs', description: 'Open the Jobs pane' })
+    await $.command.register({ name: 'gates', description: 'Auto-gates: gates jobdesk approves by itself. /gates lists them, /gates off N removes one' })
     await $.command.register({ name: 'budget', description: 'Spend limits for Claude and Copilot: /budget, /budget spent claude|copilot today|month USD, /budget reload' })
     await $.command.register({
       name: 'job',
@@ -1370,6 +1388,27 @@ export const register: Register = (on, options) => {
     if (e.traits.includes('bare')) return composed
     const wf = await read($, workflows)
     return { sections: [...composed.sections, { id: 'jobdesk:leader', text: leaderSection(wf), scope: 'session' as const }] }
+  })
+
+  on('command.run', { command: 'gates' }, async ($, e) => {
+    const [sub, n] = String(e.args ?? '').trim().split(/\s+/)
+    const wf = await read($, workflows)
+    const rules = wf.autoGates ?? []
+    if (sub === 'off') {
+      const i = Number(n) - 1
+      const gone = rules[i]
+      if (!gone) return { text: `No auto-gate ${n}. /gates lists them.` }
+      const next = { ...wf, autoGates: rules.filter((_, k) => k !== i) }
+      await $.fs.write(`${await $.session.cwd()}/${WF_FILE}`, `${JSON.stringify(next, null, 2)}\n`)
+      await update($, workflows, () => next)
+      await addLog($, 'retro', `⏩ owner removed the auto-gate ${gone.kind} at ${gone.phase}`)
+      return { text: `Removed: ${gone.kind} at ${gone.phase}. That gate asks you again.` }
+    }
+    return {
+      text: rules.length
+        ? `Auto-gates (approved with the worker's recommended option, without asking you):\n${rules.map((g, i) => `${i + 1}. ${g.kind} at ${g.phase} · from retro #${g.retro}: ${g.why}`).join('\n')}\n\n/gates off N asks you again at that gate.`
+        : 'No auto-gates. A retro proposes one for a gate you always approve as recommended.',
+    }
   })
 
   on('command.run', { command: 'budget' }, async ($, e) => {

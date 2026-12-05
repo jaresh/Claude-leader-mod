@@ -1,5 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 
+import { autoGateFor, gateStats } from './hooks/decide'
+
 import { addSpend, copilotCost, dayKey, describe, emptyLedger, newSpend, parseBudgets, route, setSpent, spent, standing, toUsd } from './hooks/budget'
 
 const NOW = new Date(2026, 4, 20, 15, 0).getTime()
@@ -67,4 +69,20 @@ test('a Copilot run costs its premium requests', () => {
   expect(copilotCost('Total usage est:       3 Premium requests\nTotal duration: 41s', cfg.copilot)).toEqual({ usd: 0.12, requests: 3 })
   expect(copilotCost('no summary', { premiumRequestUsd: 0.05 })).toEqual({ usd: 0.05 })
   expect(copilotCost('no summary', { perRunUsd: 0.5 })).toEqual({ usd: 0.5 })
+})
+
+test('gate counts show which gates the owner always approves as recommended', () => {
+  const rec = (job: number, answers: { phase: string; decision: string; recommended?: boolean; text?: string; auto?: boolean }[]) =>
+    ({ job, kind: 'investigation', answers: answers.map(a => ({ at: 1, gate: 'plan-approval', ...a })) }) as never
+  const stats = gateStats([
+    rec(1, [{ phase: 'Plan', decision: 'approve', recommended: true }, { phase: 'Findings', decision: 'changes' }]),
+    rec(2, [{ phase: 'Plan', decision: 'approve', recommended: true }]),
+    rec(3, [{ phase: 'Plan', decision: 'approve', recommended: true, text: 'also check X' }]),
+    rec(4, [{ phase: 'Plan', decision: 'approve', recommended: true, auto: true }]),
+  ])
+  expect(stats[0]).toEqual({ kind: 'investigation', phase: 'Plan', asked: 3, asRecommended: 2, sentBack: 0, jobs: [1, 2, 3] })
+  expect(stats[1]).toEqual({ kind: 'investigation', phase: 'Findings', asked: 1, asRecommended: 0, sentBack: 1, jobs: [1] })
+  const job = { kind: 'investigation', phase: 0, phases: [{ name: 'Plan', gate: 'plan-approval' }, { name: 'Go' }], ask: { type: 'plan-approval', text: '', at: 1 } } as never
+  expect(autoGateFor(job, [{ kind: 'investigation', phase: 'Plan', why: '', retro: 1, at: 1 }])?.phase).toBe('Plan')
+  expect(autoGateFor(job, [{ kind: 'implementation', phase: 'Plan', why: '', retro: 1, at: 1 }])).toBeUndefined()
 })

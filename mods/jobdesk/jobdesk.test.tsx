@@ -709,3 +709,21 @@ test('a plan in one call: jobs queue, wait for each other and for a free slot, a
   expect(end).toContain('#4 implementation "Release notes": cancelled')
   expect(end).toContain('not started: #2 cancelled')
 })
+
+test('auto-gates: a gate the owner always approved as recommended is approved without asking', async ($, on) => {
+  const wf = { autoGates: [{ kind: 'investigation', phase: 'Plan', why: 'approved as recommended 4 of 4 times', retro: 9, at: 1 }] }
+  const { spawns } = world(on, { '/repo/.claude/jobdesk/workflows.json': JSON.stringify(wf) })
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'investigation', title: 'Why slow', task: 'Find out' })
+  // The plan gate passes by itself with the recommended option; the next run starts at once.
+  await $.agent.report(report('a1', '<job-input type="plan-approval">Plan: read logs\n<option>Stop</option>\n<option recommended approve>Go</option></job-input>'))
+  expect(spawns).toHaveLength(2)
+  expect(spawns[1]!.prompt).toContain('The owner chose: "Go"')
+  // The findings gate has no rule: it asks the owner.
+  await $.agent.report(report('a2', '<job-input type="review">Findings: cache\n<option recommended approve>Accept</option></job-input>'))
+  const status = String((await $.tool.call({ tool: 'mcp__jobdesk__job_status' })).result)
+  expect(status).toContain('waits for review')
+  // /gates lists the rule and can switch it off.
+  expect(String((await $.command.run({ command: 'gates', args: '' })).text)).toContain('1. investigation at Plan · from retro #9')
+  expect(String((await $.command.run({ command: 'gates', args: 'off 1' })).text)).toContain('That gate asks you again')
+})

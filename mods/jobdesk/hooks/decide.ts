@@ -2,7 +2,7 @@
 // the record a finished job leaves in the retro queue, a retro's proposals
 // and how accepted ones change the workflows file.
 
-import type { Ask, Job, Kind, Option, Phase, Proposal, RetroRecord, Workflows } from '../types'
+import type { Ask, AutoGate, GateStat, Job, Kind, Option, Phase, Proposal, RetroRecord, Workflows } from '../types'
 import { toolOf, toolSummary } from './toolbox'
 
 /** The phases one run covers: from `from` up to and including the first gate. */
@@ -140,7 +140,7 @@ export function parseProposals(text: string): Proposal[] | undefined {
   raw.slice(0, 8).forEach((r, i) => {
     const p = r as Record<string, unknown>
     const type = p?.type
-    if (type !== 'workflow' && type !== 'worker-guidance' && type !== 'leader-guidance' && type !== 'tool') return
+    if (type !== 'workflow' && type !== 'worker-guidance' && type !== 'leader-guidance' && type !== 'tool' && type !== 'auto-gate') return
     const base: Proposal = {
       id: `p${i + 1}`,
       type,
@@ -149,7 +149,12 @@ export function parseProposals(text: string): Proposal[] | undefined {
       evidence: Array.isArray(p.evidence) ? p.evidence.map(Number).filter(n => Number.isInteger(n)) : [],
       recommended: p.recommended === true,
     }
-    if (type === 'tool') {
+    if (type === 'auto-gate') {
+      const kind = String(p.kind ?? '')
+      const phase = String(p.phase ?? '')
+      if (!KIND_NAME.test(kind) || kind === 'retro' || !phase) return
+      out.push({ ...base, kind, phase: phase.slice(0, 40) })
+    } else if (type === 'tool') {
       const tool = toolOf(p.tool ?? p)
       if (!tool) return
       out.push({ ...base, tool, layer: p.layer === 'personal' || p.scope === 'personal' ? 'personal' : 'project' })
@@ -167,6 +172,35 @@ export function parseProposals(text: string): Proposal[] | undefined {
   return out
 }
 
+/**
+ * How the owner answered each gate, by kind and phase, across finished jobs:
+ * asked, approved with the recommended option and no note of their own, or
+ * sent back. A gate always approved as recommended is a candidate auto-gate.
+ */
+export function gateStats(records: readonly RetroRecord[]): GateStat[] {
+  const by = new Map<string, GateStat>()
+  for (const r of records) {
+    for (const a of r.answers) {
+      if (a.auto) continue
+      const key = `${r.kind}/${a.phase}`
+      const s = by.get(key) ?? { kind: r.kind, phase: a.phase, asked: 0, asRecommended: 0, sentBack: 0, jobs: [] }
+      s.asked++
+      if (a.decision === 'approve' && a.recommended && !a.text) s.asRecommended++
+      if (a.decision === 'changes') s.sentBack++
+      if (!s.jobs.includes(r.job)) s.jobs.push(r.job)
+      by.set(key, s)
+    }
+  }
+  return [...by.values()].sort((a, b) => b.asked - a.asked)
+}
+
+/** The auto-gate rule that answers this job's gate now, if any. */
+export function autoGateFor(job: Job, rules: readonly AutoGate[] | undefined): AutoGate | undefined {
+  if (job.kind === 'retro' || !job.ask || job.ask.type === 'question') return undefined
+  const phase = segment(job.phases, job.phase).at(-1)?.name
+  return rules?.find(g => g.kind === job.kind && g.phase === phase)
+}
+
 /** The workflows file after the accepted proposals of retro job `job`. */
 export function applyProposals(
   wf: Workflows,
@@ -181,6 +215,11 @@ export function applyProposals(
   const rejected = all.filter(p => !applied.includes(p))
   for (const p of applied) {
     if (p.type === 'tool') continue // a tool goes to its layer's tools.json: see register.tsx
+    if (p.type === 'auto-gate' && p.kind && p.phase) {
+      const rule: AutoGate = { kind: p.kind, phase: p.phase, why: p.why, retro: job.id, at }
+      next.autoGates = [...(next.autoGates ?? []).filter(g => !(g.kind === p.kind && g.phase === p.phase)), rule]
+      continue
+    }
     if (p.type === 'workflow' && p.kind && p.phases) {
       next.kinds = { ...next.kinds, [p.kind]: { about: p.about ?? kinds[p.kind]?.about ?? p.title, phases: p.phases } }
     } else if (p.type === 'worker-guidance' && p.text) {
@@ -212,6 +251,7 @@ export function proposalLine(p: Proposal): string {
     return `${p.tool.type} tool ${p.tool.name}(${params}) · ${p.layer} · ${p.tool.access}: ${toolSummary(p.tool).slice(0, 140)}`
   }
   if (p.type === 'workflow') return `${p.kind}: ${(p.phases ?? []).map(ph => ph.name + (ph.gate ? '⏸' : '') + (ph.readOnly ? '(ro)' : '')).join(' → ')}`
+  if (p.type === 'auto-gate') return `auto-approve ${p.kind} at ${p.phase} with the worker's recommended option`
   if (p.type === 'worker-guidance') return `workers (${p.scope || 'all'}): ${p.text}`
   return `leader: ${p.text}`
 }

@@ -237,6 +237,11 @@ When you want a retro, press that button, type `/retro`, or ask the leader (`ret
   - The file also keeps a history of each retro: what was applied and why.
 - The reviewed jobs then leave the queue.
 
+**Auto-gates.** jobdesk records whether you approved a gate with the worker's recommended option, unchanged.
+- **What the retro sees.** It gets those counts per job kind and gate. For a gate you approved as recommended every time, at least 3 times, it may propose an auto-gate.
+- **What changes once you accept.** jobdesk approves that gate by itself with the recommended option, notes it in the log (`⏩ auto-gate`), and keeps the job moving with no wait for you or the leader. Questions are never auto-answered.
+- **Seeing and removing them.** `/gates` lists the rules; `/gates off N` makes that gate ask you again. The rules live in `.claude/jobdesk/workflows.json`, in the repo for review.
+
 ### Run it
 
 ```sh
