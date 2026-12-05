@@ -18,12 +18,15 @@ import { countOp, mergeLayers, missingEnv, parseToolFile, repeatedOps, schemaOf,
 // answers it (plan approval, review) in the Jobs pane or through the leader.
 // Every gate offers options with one recommended, and the owner's own answer.
 // Finished jobs queue for a retro, whose accepted proposals change the
-// workflows and guidance in .claude/jobdesk/workflows.json.
+// workflows and guidance in local/workflows.json.
 
 const PANE = 'jobdesk'
 const WORKER = 'jobdesk:worker'
 const RETRO = 'jobdesk:retro'
-const WF_FILE = '.claude/jobdesk/workflows.json'
+// Everything the leader keeps lives in its own repo, ignored by git: local/ (your config, tools, credential
+// policy and vault, run files, worktrees), projects/ (each project's setup and knowledge), repos/ (cloned projects).
+const LOCAL = 'local'
+const WF_FILE = `${LOCAL}/workflows.json`
 const T = (name: string) => `mcp__jobdesk__${name}`
 // The mod's own tools are typed only once it has loaded: match them by exact name, read their input loosely.
 const own = (name: string) => ({ tool: T(name) as unknown as RegExp })
@@ -38,14 +41,20 @@ const queue = atom({ plugin: 'jobdesk', key: 'queue' } as const, [] as RetroReco
 const workflows = atom({ plugin: 'jobdesk', key: 'workflows' } as const, {} as Workflows)
 /** The merged toolbox: core, project and personal tools. */
 const toolbox = atom({ plugin: 'jobdesk', key: 'toolbox' } as const, { tools: [], env: {}, disabled: [], uses: {} } as Toolbox)
-const PROJECT_TOOLS = '.claude/jobdesk/tools.json'
 /** The leader's loop: busy or idle since when, and its last idle compaction. */
 const leader = atom({ plugin: 'jobdesk', key: 'leader' } as const, { isBusy: false, lastActive: 0 } as Leader)
 /** The credential store: names, policy and use counts; values live only in the OS keychain or the vault. */
 const creds = atom({ plugin: 'jobdesk', key: 'creds' } as const, { backend: '?', names: [], policy: {}, uses: {} } as Creds)
+/** A short stable name for a path (FNV-1a), for folders that must stay short. */
+function hash(text: string): string {
+  let h = 0x811c9dc5
+  for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 0x01000193) >>> 0
+  return h.toString(36)
+}
+
 /** Values fetched this session, held in memory only, for tools' processes and for redaction. */
 const secrets = new Map<string, string>()
-// The developer's settings from ~/.claude/jobdesk/config.json (spend limits, slots, worktrees, digest) and the
+// The developer's settings from local/config.json (spend limits, slots, worktrees, digest) and the
 // ledger of what each runner spent (shared by every session, in the store).
 const settings = atom({ plugin: 'jobdesk', key: 'settings' } as const, { ledger: { days: {}, seen: {} } } as DevSettings)
 const SPEND_KEY = 'spend'
@@ -56,7 +65,7 @@ const projects = atom({ plugin: 'jobdesk', key: 'projects' } as const, {} as Rec
  * The leader's own settings. It only dispatches and relays, so a small, cheap
  * model does, and a context compacted before it grows keeps every request
  * cheap. Each developer sets them: the plugin's options give the defaults,
- * `leader` in ~/.claude/jobdesk/config.json overrides them.
+ * `leader` in local/config.json overrides them.
  *   model        the leader's requests go to it ('' = the session's model)
  *   effort       how hard it thinks (low … max; unset = the model's default)
  *   compactAt    compact right after a turn that leaves this much context (0 = never)
@@ -395,7 +404,17 @@ async function scanProject($: $, p: Project): Promise<Project> {
 
 /** Adds a project on disk: its file, a scan, and (unless told not to) the onboarding job that writes its knowledge. */
 async function addProject($: $, path: string, name?: string, onboard = true): Promise<string> {
-  const clean = path.trim().replace(/\/+$/, '')
+  let clean = path.trim().replace(/\/+$/, '')
+  // A git URL is cloned into repos/<name> in the leader's repo.
+  if (/^(https?:\/\/|ssh:\/\/|git@|file:\/\/)/.test(clean)) {
+    const chosen = name?.trim() || projectName(clean.replace(/\.git$/, ''))
+    const into = `${await $.session.cwd()}/repos/${chosen}`
+    if (await $.fs.exists(into)) return `${into} is there already: add it by its path.`
+    const cloned = await $.process.run(['git', 'clone', clean, into], { timeoutMs: 600_000 })
+    if (cloned.exitCode !== 0) return `Could not clone ${clean}: ${cloned.stderr.trim().split('\n').at(-1)}`
+    clean = into
+    name = chosen
+  }
   if (!clean.startsWith('/')) return `Give the project's folder as an absolute path (got "${path}").`
   if (!(await $.fs.exists(clean))) return `There is no folder ${clean}.`
   const all = await read($, projects)
@@ -428,6 +447,15 @@ async function afterProjectsChanged($: $): Promise<void> {
   await registerStartTool($)
 }
 
+/** The leader's data folder: local/ in its repo, where the leader runs. */
+async function dataDir($: $): Promise<string> {
+  return `${await $.session.cwd()}/${LOCAL}`
+}
+
+// Whether this session is the leader: Claude Code started in the leader's repo (./leader). Anywhere else the mod
+// stays out of the way: no tools, no pane, no model or compaction changes; the credential guard alone stays on.
+let ACTIVE = false
+
 async function home($: $): Promise<string> {
   return (await $.env.get('HOME')) ?? ''
 }
@@ -435,8 +463,7 @@ async function home($: $): Promise<string> {
 /** Where a layer's tools.json lives (core: a folder of files, one per system, shipped with the mod). */
 async function layerPath($: $, layer: Layer): Promise<string> {
   if (layer === 'core') return `${$.plugin.root}/toolbox`
-  if (layer === 'project') return `${await $.session.cwd()}/${PROJECT_TOOLS}`
-  return `${await home($)}/.claude/jobdesk/tools.json`
+  return `${await dataDir($)}/tools.json`
 }
 
 /** Every tools file of a layer: its tools.json, then each *.json in its tools/ folder (core: toolbox/*.json). */
@@ -465,7 +492,7 @@ async function readToolFile($: $, path: string): Promise<ToolFile | undefined> {
 async function loadToolbox($: $): Promise<void> {
   const layers: { layer: Layer; file: ToolFile }[] = []
   const files: string[] = []
-  for (const layer of ['core', 'project', 'personal'] as const) {
+  for (const layer of ['core', 'personal'] as const) {
     for (const path of await layerFiles($, layer)) {
       const file = await readToolFile($, path)
       if (!file) continue
@@ -474,7 +501,7 @@ async function loadToolbox($: $): Promise<void> {
     }
   }
   // The personal config: variables (never secrets: keep those in the environment) and core tools switched off.
-  const config = await readToolFile($, `${await home($)}/.claude/jobdesk/config.json`)
+  const config = await readToolFile($, `${await dataDir($)}/config.json`)
   if (config) layers.push({ layer: 'personal', file: config })
   const merged = mergeLayers(layers)
   // Each project's own tools: tb_<project>_<tool>, run in that project.
@@ -517,11 +544,11 @@ const NEEDS_CHECK = 'm=; for v in $JOBDESK_NEEDS; do [ -n "${!v}" ] || m="$m $v"
 // ---- credentials
 
 async function credBin($: $): Promise<string[]> {
-  return ['python3', `${$.plugin.root}/bin/jobdesk-cred`]
+  return ['env', `JOBDESK_DIR=${await dataDir($)}`, 'python3', `${$.plugin.root}/bin/jobdesk-cred`]
 }
 
 async function policyPath($: $): Promise<string> {
-  return `${await home($)}/.claude/jobdesk/credentials.json`
+  return `${await dataDir($)}/credentials.json`
 }
 
 /** Reads the store's backend and names (never values) and the policy file. */
@@ -645,7 +672,7 @@ async function runToolNow($: $, tool: ToolDef, input: Record<string, unknown>, c
       timeoutMs: 120_000,
     })
     if (out.exitCode === 97) {
-      return `${tool.name} ${out.stderr.trim()}. Set them in the environment, or (not secrets) under "env" in ~/.claude/jobdesk/config.json.`
+      return `${tool.name} ${out.stderr.trim()}. Set them in the environment, or (not secrets) under "env" in local/config.json.`
     }
     const text = redact(`${out.stdout}${out.isStdoutTruncated ? '\n…(cut)' : ''}`.slice(0, 30_000), secrets)
     return out.exitCode === 0 ? text || '(no output)' : `${tool.name} exited ${out.exitCode}.\n${redact(out.stderr.slice(-3000), secrets)}\n${text.slice(0, 3000)}`
@@ -664,7 +691,7 @@ async function loadSettings($: $): Promise<void> {
   let digest: string | undefined
   let leaderRaw: unknown
   try {
-    const path = `${await home($)}/.claude/jobdesk/config.json`
+    const path = `${await dataDir($)}/config.json`
     if (await $.fs.exists(path)) {
       const raw = JSON.parse(String(await $.fs.read(path))) as { budgets?: unknown; parallel?: unknown; worktrees?: unknown; digest?: unknown; leader?: unknown }
       leaderRaw = raw.leader
@@ -713,7 +740,8 @@ async function countClaudeSpend($: $): Promise<void> {
 async function projectsLine($: $): Promise<string> {
   const all = Object.values(await read($, projects))
   if (all.length === 0) return 'Projects: none yet (project_add adds one).'
-  const state = (p: Project) => (p.missing ? 'folder missing' : p.onboarding === 'done' || p.knowledge ? 'knowledge ready' : p.onboarding === 'started' ? 'onboarding' : 'no knowledge yet')
+  // As doctor says it: the knowledge file decides, not what onboarding last reported.
+  const state = (p: Project) => (p.missing ? 'folder missing' : p.knowledge ? 'knowledge ready' : p.onboarding === 'started' ? 'onboarding' : 'no knowledge yet')
   return `Projects: ${all.map(p => `${p.name} (${p.path}${p.language ? `, ${p.language}` : ''}; ${state(p)})`).join(' · ')}`
 }
 
@@ -722,7 +750,7 @@ async function budgetText($: $): Promise<string> {
   const b = await read($, settings)
   const now = await $.clock.now()
   if (!b.cfg) {
-    return `Spend limits: none set (budgets in ~/.claude/jobdesk/config.json); jobs go where asked.\n${RUNNERS.map(r => `  ${describe(standing({}, b.ledger, r, now))}`).join('\n')}`
+    return `Spend limits: none set (budgets in local/config.json); jobs go where asked.\n${RUNNERS.map(r => `  ${describe(standing({}, b.ledger, r, now))}`).join('\n')}`
   }
   const next = route('auto', false, b.cfg, b.ledger, now)
   return `Spend limits (estimates):\n${RUNNERS.map(r => `  ${describe(standing(b.cfg!, b.ledger, r, now))}`).join('\n')}\n  → a job with runner auto goes to ${next.runner ?? 'none: no runner has budget left'}`
@@ -918,7 +946,7 @@ async function runCopilot($: $, next: Job, prompt: string, handoff: string, wf: 
 
 /**
  * The worktree a job that changes code runs in: made at its first run (a new
- * branch jobdesk/job-<id>-<stamp> from HEAD, in ~/.claude/jobdesk/worktrees),
+ * branch jobdesk/job-<id>-<stamp> from HEAD, in local/worktrees),
  * reused after. None for read-only kinds, retros, outside git, or when the
  * owner set "worktrees": false.
  */
@@ -932,7 +960,7 @@ async function ensureWorktree($: $, job: Job): Promise<Job['worktree']> {
   const base = head.stdout.trim()
   const stamp = (await $.clock.now()).toString(36)
   const branch = `jobdesk/job-${job.id}-${stamp}`
-  const path = `${await home($)}/.claude/jobdesk/worktrees/${root.split('/').pop() ?? 'repo'}-job-${job.id}-${stamp}`
+  const path = `${await dataDir($)}/worktrees/${root.split('/').pop() ?? 'repo'}-job-${job.id}-${stamp}`
   const made = await git(['worktree', 'add', '-b', branch, path, base])
   if (made.exitCode !== 0) {
     await addLog($, 'note', `no worktree: ${made.stderr.trim().slice(0, 70)}; the job runs in the repo`, job.id)
@@ -975,13 +1003,10 @@ async function changesIn($: $, tree: NonNullable<Job['worktree']>): Promise<stri
  */
 async function openBridge($: $, job: Job, tb: Toolbox): Promise<{ socket: string; config: string; tools: string } | undefined> {
   if (!tb.tools.some(t => t.access === 'read')) return undefined
-  const dir = `${await home($)}/.claude/jobdesk/run`
+  // A Unix socket's path has room for about 100 bytes: a leader repo deep in the tree uses a short private folder.
+  const local = `${await dataDir($)}/run`
+  const dir = `${local}/job-${job.id}.sock`.length <= 100 ? local : `/tmp/jobdesk-${hash(local)}`
   const socket = `${dir}/job-${job.id}.sock`
-  // A Unix socket's path has room for about 100 bytes.
-  if (socket.length > 100) {
-    await addLog($, 'cred', `⚿ no toolbox for Copilot job #${job.id}: the socket path is too long`, job.id)
-    return undefined
-  }
   try {
     await $.process.run(['mkdir', '-p', '-m', '700', dir], { timeoutMs: 10_000 })
     const tools = `${dir}/job-${job.id}-tools.json`
@@ -1211,11 +1236,11 @@ async function applyRetro($: $, job: Job, note: string): Promise<string> {
       for (const layer of ['project', 'personal'] as const) {
         const tools = applied.filter(x => x.type === 'tool' && x.tool && x.layer === layer).map(x => x.tool!)
         if (tools.length === 0) continue
-        const path = layer === 'project' && p ? `${await projectDir($, p.name)}/tools.json` : await layerPath($, layer)
+        const path = layer === 'project' && p ? `${await projectDir($, p.name)}/tools.json` : await layerPath($, 'personal')
         let file = await readToolFile($, path)
         for (const tool of tools) file = upsertTool(file, tool)
         await $.fs.write(path, `${JSON.stringify(file, null, 2)}\n`)
-        written.push(layer === 'project' ? (p ? `projects/${p.name}/tools.json` : PROJECT_TOOLS) : '~/.claude/jobdesk/tools.json')
+        written.push(layer === 'project' && p ? `projects/${p.name}/tools.json` : `${LOCAL}/tools.json`)
       }
       if (p) {
         await $.fs.write(`${await projectDir($, p.name)}/workflows.json`, `${JSON.stringify(next, null, 2)}\n`)
@@ -1244,7 +1269,7 @@ async function applyRetro($: $, job: Job, note: string): Promise<string> {
   await patch($, job.id, j => ({ ...j, status: 'done', phase: j.phases.length, ask: undefined, result }))
   await addLog($, 'retro', `↻ retro ${result}${written.length ? ` → ${written.join(', ')}` : ''}`, job.id)
   $.ui.toast(`↻ retro: ${result}`)
-  return `Retro job #${job.id}: ${result}.${written.length ? ` Written to ${written.join(', ')}; review the repo files and commit them.` : ''}`
+  return `Retro job #${job.id}: ${result}.${written.length ? ` Written to ${written.join(', ')} in the leader's repo.` : ''}`
 }
 
 type Decision = 'approve' | 'changes' | 'answer' | 'cancel'
@@ -1625,9 +1650,9 @@ async function doctor($: $): Promise<string> {
   return `jobdesk doctor: ${counts['✓'] ?? 0} ok, ${counts['!'] ?? 0} to look at, ${counts['✗'] ?? 0} broken\n${lines.join('\n')}`
 }
 
-/** Writes a starting ~/.claude/jobdesk/config.json for this machine, unless one exists. */
+/** Writes a starting local/config.json for this machine, unless one exists. */
 async function initConfig($: $): Promise<string> {
-  const path = `${await home($)}/.claude/jobdesk/config.json`
+  const path = `${await dataDir($)}/config.json`
   if (await $.fs.exists(path)) return `${path.replace(await home($), '~')} exists; jobdesk leaves it as it is. /jobdesk doctor checks it.`
   const copilot = (await $.process.run([...COPILOT.command.trim().split(/\s+/), '--version'], { timeoutMs: 20_000 }).catch(() => undefined))?.exitCode === 0
   const config = {
@@ -1642,7 +1667,7 @@ async function initConfig($: $): Promise<string> {
   await $.fs.write(path, `${JSON.stringify(config, null, 2)}\n`)
   await loadSettings($)
   return [
-    `Wrote ~/.claude/jobdesk/config.json${copilot ? '' : ' (Copilot CLI not found: Claude only)'}. Fill in:`,
+    `Wrote local/config.json${copilot ? '' : ' (Copilot CLI not found: Claude only)'}. Fill in:`,
     '- budgets: your limits in dollars (0 means none yet). Copilot counts AI credits at creditUsd each: 40,000 AIC at 0.01 is "monthly": 400.',
     '- switchAt: the share of a limit at which jobs move to the other runner.',
     '- parallel: how many jobs each runner runs at once.',
@@ -1695,6 +1720,8 @@ export const register: Register = (on, options) => {
   if (typeof options?.copilotCommand === 'string' && options.copilotCommand.trim()) COPILOT.command = options.copilotCommand
   if (typeof options?.copilotModel === 'string' && options.copilotModel.trim()) COPILOT.model = options.copilotModel
   on('session.start', async ($, e, next) => {
+    ACTIVE = await $.fs.exists(`${await $.session.cwd()}/mods/jobdesk/hooks/register.tsx`)
+    if (!ACTIVE) return next(e)
     await loadState($)
     await loadProjects($)
     await loadToolbox($)
@@ -1761,14 +1788,14 @@ export const register: Register = (on, options) => {
       inputSchema: {
         type: 'object',
         properties: {
-          path: { type: 'string', description: "The project's folder, absolute" },
+          path: { type: 'string', description: "The project's folder, absolute; or a git URL, cloned into the leader's repos/" },
           name: { type: 'string', description: 'A short name (lower case, dashes); from the folder name when left out' },
           onboard: { type: 'boolean', description: 'false: no onboarding job now' },
         },
         required: ['path'],
       },
     })
-    await $.command.register({ name: 'project', description: 'Projects: /project (list), /project add <path> [name], /project scan <name>, /project onboard <name>, /project remove <name>' })
+    await $.command.register({ name: 'project', description: 'Projects: /project (list), /project add <path or git URL> [name], /project scan <name>, /project onboard <name>, /project remove <name>' })
     await $.command.register({ name: 'jobdesk', description: 'Set up and check jobdesk: /jobdesk init writes your config, /jobdesk doctor checks tools, Copilot, credentials and limits, /jobdesk digest shows the day' })
     await $.command.register({ name: 'jobs', description: 'Open the Jobs pane; /jobs clean removes the worktrees of ended jobs (their branches stay)' })
     await $.command.register({ name: 'gates', description: 'Auto-gates: gates jobdesk approves by itself. /gates lists them, /gates off N removes one' })
@@ -1807,6 +1834,7 @@ export const register: Register = (on, options) => {
   // The leader's requests go to the leader model (Haiku by default) while its context is under the ceiling;
   // a request over it, which compaction should have prevented, goes to the session's own model. Workers keep theirs.
   on('turn.step', async function* ($, e, next) {
+    if (!ACTIVE) return yield* next(e)
     if (e.agentId !== undefined) {
       // A Claude worker's request: the model its current phase names, one tier down while Claude is near its spend limit.
       const job = (await read($, jobs)).find(j => j.agentId === e.agentId)
@@ -1830,12 +1858,12 @@ export const register: Register = (on, options) => {
   // The leader's loop: busy while a main turn runs, active as of its end. Subagents' turns don't count.
   on('turn.start', async ($, e, next) => {
     const started = await next(e)
-    if (e.agentId === undefined) await update($, leader, l => ({ ...l, isBusy: true }))
+    if (ACTIVE && e.agentId === undefined) await update($, leader, l => ({ ...l, isBusy: true }))
     return started
   })
   on('turn.complete', async ($, e, next) => {
     const done = await next(e)
-    if (e.agentId === undefined) {
+    if (ACTIVE && e.agentId === undefined) {
       const now = await $.clock.now()
       await update($, leader, l => ({ ...l, isBusy: false, lastActive: now, isCompactedSinceActive: false }))
       void ceilingCompact($).catch(() => undefined)
@@ -1866,7 +1894,7 @@ export const register: Register = (on, options) => {
     const [sub = '', ...rest] = String(e.args ?? '').trim().split(/\s+/).filter(Boolean)
     const name = rest[0] ?? ''
     const all = await read($, projects)
-    if (sub === 'add') return { text: rest[0] ? await addProject($, rest[0], rest[1]) : 'Usage: /project add <absolute path> [name]' }
+    if (sub === 'add') return { text: rest[0] ? await addProject($, rest[0], rest[1]) : 'Usage: /project add <absolute path or git URL> [name]' }
     if (sub === 'onboard') return { text: await startOnboarding($, name) }
     if (sub === 'scan') {
       const p = all[name]
@@ -1935,8 +1963,8 @@ export const register: Register = (on, options) => {
     }
     const b = await read($, settings)
     const help = b.cfg
-      ? '\n\n/budget spent claude|copilot today|month AMOUNT [aic] sets a figure from the real dashboard (Copilot shows AI credits: add aic, e.g. /budget spent copilot month 8500 aic). Limits: budgets in ~/.claude/jobdesk/config.json; /budget reload re-reads it.'
-      : '\n\nSet your own limits in ~/.claude/jobdesk/config.json, in dollars, e.g.\n  "budgets": { "claude": { "daily": 25, "monthly": 400 }, "copilot": { "monthly": 300 }, "switchAt": 0.7 }\nCopilot counts AI credits at $0.01 each (creditUsd), so 30,000 AIC is "monthly": 300. Then /budget reload.'
+      ? '\n\n/budget spent claude|copilot today|month AMOUNT [aic] sets a figure from the real dashboard (Copilot shows AI credits: add aic, e.g. /budget spent copilot month 8500 aic). Limits: budgets in local/config.json; /budget reload re-reads it.'
+      : '\n\nSet your own limits in local/config.json, in dollars, e.g.\n  "budgets": { "claude": { "daily": 25, "monthly": 400 }, "copilot": { "monthly": 300 }, "switchAt": 0.7 }\nCopilot counts AI credits at $0.01 each (creditUsd), so 30,000 AIC is "monthly": 300. Then /budget reload.'
     return { text: `${await budgetText($)}\n\nClaude spend is what Claude Code estimates for the sessions jobdesk runs in, not the bill; Copilot's is counted from the premium requests its runs report.${help}` }
   })
 
@@ -1957,7 +1985,7 @@ export const register: Register = (on, options) => {
     const homeDir = await home($)
     const cwd = await $.session.cwd()
     const read_ = (tb.files ?? []).map(f => f.replace(`${homeDir}/`, '~/').replace(`${cwd}/`, '').replace(`${$.plugin.root}/`, '<mod>/'))
-    return { text: `jobdesk toolbox\n${rows.join('\n')}${config}${off}\n\nRead from: ${read_.join(', ') || '(no files)'}\nAdd core tools as a file in the mod's toolbox/ folder; project tools in ${PROJECT_TOOLS} or .claude/jobdesk/tools/*.json; personal ones in ~/.claude/jobdesk/tools.json or tools/*.json.` }
+    return { text: `jobdesk toolbox\n${rows.join('\n')}${config}${off}\n\nRead from: ${read_.join(', ') || '(no files)'}\nAdd core tools as a file in the mod's toolbox/ folder; a project's in projects/<name>/tools.json; your own in local/tools.json or local/tools/*.json.` }
   })
 
   on('tool.run', own('cred_status'), async $ => ({ result: await credReport($) })).catch((_$, _e, next) => ({ result: `jobdesk: cred_status failed: ${String(next.error ?? 'unknown error').slice(0, 300)}` }))
@@ -1997,7 +2025,7 @@ export const register: Register = (on, options) => {
   // Secrets stay out of every model's sight: no agent reads the store, and values are cut out of tool results.
   // (Matched on every tool name: the worker guard below is this plugin's one unmatched tool.call hook.)
   on('tool.call', { tool: /^/ }, async ($, e, next) => {
-    if (touchesStore(e.tool, args(e))) {
+    if (touchesStore(e.tool, args(e), [await dataDir($)])) {
       await addLog($, 'cred', `⚿ blocked ${e.tool} on the credential store${e.agentId ? ' (a worker)' : ''}`)
       return { deny: 'jobdesk: the credential store is not for agents. Toolbox tools get the credentials they may use; cred_status lists them.' }
     }

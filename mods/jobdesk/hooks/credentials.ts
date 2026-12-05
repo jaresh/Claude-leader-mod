@@ -30,10 +30,12 @@ export function redact(text: string, known: Map<string, string>): string {
   return out
 }
 
-/** Files of the store that no agent may read or change: the vault, its key, the policy and the index. */
-const STORE_FILES = /\.claude\/jobdesk\/(vault\.json|vault\.key|credentials\.json|credentials-index\.json)/
-/** The store's folder itself, or a wildcard in it: `cat ~/.claude/jobdesk/*`, a Grep or Glob over the folder. */
-const STORE_FOLDER = /\.claude\/jobdesk\/?(?=$|[\s'"*?[{;|&)>])/
+const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+
+/** The store's folders: the leader's data folder, and ~/.claude/jobdesk where earlier versions kept it. */
+function storeFolders(dirs: readonly string[]): string {
+  return [...dirs.map(d => escape(d.replace(/\/+$/, ''))), '\\.claude\\/jobdesk'].join('|')
+}
 /** Commands that would read a secret out of a store. */
 const STORE_READS = /jobdesk-cred\S*\s+get\b|find-generic-password|secret-tool\s+lookup|vault\.key|vault\.json/
 
@@ -42,7 +44,12 @@ const STORE_READS = /jobdesk-cred\S*\s+get\b|find-generic-password|secret-tool\s
  * path, the folder or a wildcard in it, or a command that reads a secret.
  * Other files there (config.json, tools.json, worktrees/...) stay reachable.
  */
-export function touchesStore(tool: string, input: Record<string, unknown>): boolean {
+export function touchesStore(tool: string, input: Record<string, unknown>, dirs: readonly string[] = []): boolean {
+  const folders = storeFolders(dirs)
+  // Files of the store that no agent may read or change: the vault, its key, the policy and the index.
+  const STORE_FILES = new RegExp(`(?:${folders})\\/(vault\\.json|vault\\.key|credentials\\.json|credentials-index\\.json)`)
+  // The store's folder itself, or a wildcard in it: `cat local/*`, a Grep or Glob over the folder.
+  const STORE_FOLDER = new RegExp(`(?:${folders})\\/?(?=$|[\\s'"*?[{;|&)>])`)
   const paths = [input.file_path, input.notebook_path, input.path, input.pattern].filter((v): v is string => typeof v === 'string')
   if (paths.some(p => STORE_FILES.test(p) || STORE_FOLDER.test(p))) return true
   // A command on any tool, not only Bash: a shell by another name reads the store just as well.

@@ -161,11 +161,12 @@ test('workers may not push, and the leader can relay a cancel', async ($, on) =>
 })
 
 /** The engine beneath the mod, shared by the tests below: spawns and file writes are recorded. */
-function world(on: Parameters<Parameters<typeof test>[1]>[1], seed: Record<string, string> = {}, opts: { store?: Record<string, unknown>; ownClock?: boolean; creds?: Record<string, string>; stdout?: string; spend?: { usd: number }; context?: { tokens: number }; agentTokens?: number } = {}) {
+function world(on: Parameters<Parameters<typeof test>[1]>[1], seed: Record<string, string> = {}, opts: { store?: Record<string, unknown>; ownClock?: boolean; creds?: Record<string, string>; stdout?: string; spend?: { usd: number }; context?: { tokens: number }; agentTokens?: number; cwd?: string } = {}) {
   const spawns: { prompt: string; subagent_type?: string; parentAgentId?: string; description?: string }[] = []
   const writes: { path: string; text: string }[] = []
   const tools: string[] = []
-  const files: Record<string, string> = { ...seed }
+  // The leader runs in its own repo: /repo, which holds the mod.
+  const files: Record<string, string> = { '/repo/mods/jobdesk/hooks/register.tsx': '', ...seed }
   on('command.register', (_, e) => ({ value: { command: e.name } }))
   on('tool.register', (_, e) => {
     tools.push(`${e.name}:${JSON.stringify(e.inputSchema ?? {})}`)
@@ -179,7 +180,7 @@ function world(on: Parameters<Parameters<typeof test>[1]>[1], seed: Record<strin
     return { value: { isSent: true, channel: 'terminal_bell' } }
   })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('session.cwd', () => ({ value: '/repo' }))
+  on('session.cwd', () => ({ value: opts.cwd ?? '/repo' }))
   on('env.get', (_, e) => ({ value: e.name === 'HOME' ? '/home/me' : undefined }))
   // The mod's own core toolbox is read from its root: the tests give it as CORE.
   const at = (path: string) => (path.endsWith('/toolbox/core.json') ? 'CORE' : path)
@@ -228,9 +229,11 @@ function world(on: Parameters<Parameters<typeof test>[1]>[1], seed: Record<strin
   const helper: string[][] = []
   on('process.run', (_, e) => {
     // The credential helper, answered from a store in memory.
-    if (e.argv[0] === 'python3') {
-      helper.push([...e.argv.slice(2)])
-      const [cmd, name = ''] = e.argv.slice(2)
+    const cred = e.argv.findIndex(a => a.endsWith('/bin/jobdesk-cred'))
+    if (cred >= 0) {
+      expect(e.argv.slice(0, 2)).toEqual(['env', 'JOBDESK_DIR=/repo/local'])
+      helper.push([...e.argv.slice(cred + 1)])
+      const [cmd, name = ''] = e.argv.slice(cred + 1)
       const vault = opts.creds ?? {}
       const out = (stdout: string, exitCode = 0, stderr = '') => ({ value: { exitCode, stdout, stderr, isStdoutTruncated: false, isStderrTruncated: false } })
       if (cmd === 'backend') return out('vault\n')
@@ -336,7 +339,7 @@ test('finished jobs queue for a retro; the owner accepts proposals and they chan
   await ui.press({ key: 'apply-3' })
 
   expect(writes).toHaveLength(1)
-  expect(writes[0]!.path).toBe('/repo/.claude/jobdesk/workflows.json')
+  expect(writes[0]!.path).toBe('/repo/local/workflows.json')
   const wf = JSON.parse(writes[0]!.text)
   expect(wf.kinds.implementation.phases.map((p: { name: string }) => p.name)).toEqual(['Plan', 'Test first', 'Implement', 'Review'])
   expect(wf.guidance.leader).toEqual(['Give each job one change.'])
@@ -354,7 +357,7 @@ test('finished jobs queue for a retro; the owner accepts proposals and they chan
   await ui.unmount()
 })
 
-test('the toolbox: core, project and personal layers; workers get read tools; a retro turns a repeated operation into a tool', async ($, on) => {
+test('the toolbox: core and your own layers; workers get read tools; a retro turns a repeated operation into a tool', async ($, on) => {
   const core = {
     tools: [
       { name: 'gh_pr_view', access: 'read', description: 'core view', params: [{ name: 'pr', description: 'PR' }], run: 'gh pr view "$1"' },
@@ -364,9 +367,14 @@ test('the toolbox: core, project and personal layers; workers get read tools; a 
   }
   const { spawns, tools, files, runs } = world(on, {
     CORE: JSON.stringify(core),
-    '/repo/.claude/jobdesk/tools.json': JSON.stringify({ tools: [{ name: 'gh_pr_view', access: 'read', description: 'project view', params: [{ name: 'pr', description: 'PR' }], run: 'gh pr view "$1" --json files' }] }),
-    '/home/me/.claude/jobdesk/tools.json': JSON.stringify({ tools: [{ name: 'my_board', access: 'read', description: 'my board', needs: ['MY_TOKEN'], params: [{ name: 'team', description: 'team' }], run: 'echo "$1"' }] }),
-    '/home/me/.claude/jobdesk/config.json': JSON.stringify({ env: { JIRA_URL: 'https://jira.example' }, disable: ['jira_comment'] }),
+    // Your own tools, in the leader's local/: one of them replaces a core tool of the same name.
+    '/repo/local/tools.json': JSON.stringify({
+      tools: [
+        { name: 'gh_pr_view', access: 'read', description: 'my view', params: [{ name: 'pr', description: 'PR' }], run: 'gh pr view "$1" --json files' },
+        { name: 'my_board', access: 'read', description: 'my board', needs: ['MY_TOKEN'], params: [{ name: 'team', description: 'team' }], run: 'echo "$1"' },
+      ],
+    }),
+    '/repo/local/config.json': JSON.stringify({ env: { JIRA_URL: 'https://jira.example' }, disable: ['jira_comment'] }),
   })
   await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
   const registered = tools.map(t => t.split(':')[0])
@@ -386,7 +394,7 @@ test('the toolbox: core, project and personal layers; workers get read tools; a 
 
   // Workers see the read tools in their prompt, may call them, and may not call write tools.
   await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'review-followup', title: 'PR 12', task: 'Fix the findings.' })
-  expect(spawns[0]!.prompt).toContain('mcp__jobdesk__tb_gh_pr_view(pr): project view')
+  expect(spawns[0]!.prompt).toContain('mcp__jobdesk__tb_gh_pr_view(pr): my view')
   expect(spawns[0]!.prompt).not.toContain('tb_gh_pr_comment')
   const comment = await $.tool.call({ tool: 'mcp__jobdesk__tb_gh_pr_comment', agentId: 'a1', pr: '12', body: 'done' })
   expect(String(comment.deny ?? comment.text)).toContain('acts outside this machine')
@@ -402,7 +410,7 @@ test('the toolbox: core, project and personal layers; workers get read tools; a 
   const retro = spawns.at(-1)!.prompt
   expect(retro).toContain('"op": "gh run view N --log-failed"')
   expect(retro).toContain('- my_board (personal, read): my board')
-  expect(retro).toContain('- gh_pr_view (project, read): project view')
+  expect(retro).toContain('- gh_pr_view (personal, read): my view')
 
   const proposal = {
     type: 'tool',
@@ -415,10 +423,9 @@ test('the toolbox: core, project and personal layers; workers get read tools; a 
   }
   await $.agent.report({ ...report(`a${spawns.length}`, `<retro-proposals>${JSON.stringify([proposal])}</retro-proposals><job-input type="review">CI logs by hand.</job-input>`), subagentType: 'jobdesk:retro' })
   const applied = await $.tool.call({ tool: 'mcp__jobdesk__job_answer', job: 3, decision: 'approve' })
-  expect(String(applied.result)).toContain('~/.claude/jobdesk/tools.json')
-  const personal = JSON.parse(files['/home/me/.claude/jobdesk/tools.json']!)
-  expect(personal.tools.map((t: { name: string }) => t.name)).toEqual(['my_board', 'gh_failed_log'])
-  expect(files['/repo/.claude/jobdesk/tools.json']).not.toContain('gh_failed_log')
+  expect(String(applied.result)).toContain('local/tools.json')
+  const personal = JSON.parse(files['/repo/local/tools.json']!)
+  expect(personal.tools.map((t: { name: string }) => t.name)).toEqual(['gh_pr_view', 'my_board', 'gh_failed_log'])
   expect(tools.map(t => t.split(':')[0])).toContain('tb_gh_failed_log')
 })
 
@@ -430,7 +437,7 @@ test('the leader is stateless: jobs outlive the session, and an idle leader is c
   // The store as the earlier session left it.
   // A one-minute idle time, set as a developer would, keeps the clock's walk short.
   const config = { leader: { idleMinutes: 1 } }
-  const { spawns } = world(on, { '/home/me/.claude/jobdesk/config.json': JSON.stringify(config) }, { store: { 'jobs:/repo': earlier }, ownClock: true })
+  const { spawns } = world(on, { '/repo/local/config.json': JSON.stringify(config) }, { store: { 'jobs:/repo': earlier }, ownClock: true })
   const clock = mock.clock(on, { now: 1_000 })
   on('turn.start', () => ({ turnId: 't1' }))
   on('turn.complete', () => ({ text: 'ok' }))
@@ -473,7 +480,7 @@ test('credentials: tools get the ones the policy allows, agents never see a valu
   const leaky = { tools: [{ name: 'my_dump', access: 'read', description: 'echo', needs: ['JIRA_TOKEN'], params: [], run: 'echo "$JIRA_TOKEN"' }] }
   const { runs, helper } = world(
     on,
-    { CORE: JSON.stringify(core), '/home/me/.claude/jobdesk/tools.json': JSON.stringify(leaky), '/home/me/.claude/jobdesk/config.json': JSON.stringify({ env: { JIRA_URL: 'https://acme.atlassian.net' } }) },
+    { CORE: JSON.stringify(core), '/repo/local/tools.json': JSON.stringify(leaky), '/repo/local/config.json': JSON.stringify({ env: { JIRA_URL: 'https://acme.atlassian.net' } }) },
     { creds: { JIRA_TOKEN: 's3cr3t-value', JIRA_EMAIL: 'me@example.com' }, stdout: 'header was s3cr3t-value' },
   )
   // Every run answers with the token in it (stdout above), as a misbehaving service or tool would.
@@ -505,9 +512,9 @@ test('credentials: tools get the ones the policy allows, agents never see a valu
   // No agent reads the store or its files, the leader included.
   const get = await $.tool.call({ tool: 'Bash', command: 'python3 ~/.claude/plugins/jobdesk/bin/jobdesk-cred get JIRA_TOKEN' })
   expect(String(get.deny ?? get.text)).toContain('not for agents')
-  const read = await $.tool.call({ tool: 'Read', file_path: '/home/me/.claude/jobdesk/vault.key' })
+  const read = await $.tool.call({ tool: 'Read', file_path: '/repo/local/vault.key' })
   expect(String(read.deny ?? read.text)).toContain('not for agents')
-  const policy = await $.tool.call({ tool: 'Write', file_path: '/home/me/.claude/jobdesk/credentials.json', content: '{}' })
+  const policy = await $.tool.call({ tool: 'Write', file_path: '/repo/local/credentials.json', content: '{}' })
   expect(String(policy.deny ?? policy.text)).toContain('not for agents')
 
   // The leader sees names and policy, never a value.
@@ -526,7 +533,7 @@ test('a Copilot worker reaches the toolbox through the bridge, under a Claude wo
   }
   const { runs, writes } = world(
     on,
-    { CORE: JSON.stringify(core), '/home/me/.claude/jobdesk/config.json': JSON.stringify({ env: { JIRA_URL: 'https://acme.atlassian.net' } }) },
+    { CORE: JSON.stringify(core), '/repo/local/config.json': JSON.stringify({ env: { JIRA_URL: 'https://acme.atlassian.net' } }) },
     { creds: { JIRA_TOKEN: 's3cr3t-value' }, stdout: 'the service echoed s3cr3t-value' },
   )
   // The bridge, as the mod sees it over its socket: three calls from Copilot, then nothing.
@@ -567,12 +574,12 @@ test('a Copilot worker reaches the toolbox through the bridge, under a Claude wo
 
   // Copilot was started with the bridge and without the credential or the passphrase in its environment.
   const argv = spawned[0]!.argv
-  expect(argv[argv.indexOf('--additional-mcp-config') + 1]).toBe('@/home/me/.claude/jobdesk/run/job-1-mcp.json')
+  expect(argv[argv.indexOf('--additional-mcp-config') + 1]).toBe('@/repo/local/run/job-1-mcp.json')
   expect(spawned[0]!.env).toEqual({ JOBDESK_VAULT_PASSPHRASE: '', JIRA_TOKEN: '' })
   const offered = JSON.parse(writes.find(w => w.path.endsWith('job-1-tools.json'))!.text) as { name: string }[]
   expect(offered.map(t => t.name)).toEqual(['tb_jira_issue'])
-  expect(writes.find(w => w.path.endsWith('job-1-mcp.json'))!.text).toContain('/home/me/.claude/jobdesk/run/job-1.sock')
-  expect([...sockets]).toEqual(['/home/me/.claude/jobdesk/run/job-1.sock'])
+  expect(writes.find(w => w.path.endsWith('job-1-mcp.json'))!.text).toContain('/repo/local/run/job-1.sock')
+  expect([...sockets]).toEqual(['/repo/local/run/job-1.sock'])
 
   // The read tool ran here with the credential; Copilot got the answer redacted. Write and unknown tools were refused.
   expect(runs.filter(r => r.argv[0] === 'bash').map(r => r.env?.JIRA_TOKEN)).toEqual(['s3cr3t-value', 's3cr3t-value'])
@@ -596,7 +603,7 @@ test('spend limits: the leader tracks Claude and Copilot spend and delegates by 
   })()
   // An earlier session today already spent $10 on Claude: the ledger in the store.
   const store: Record<string, unknown> = { spend: { days: { [day]: { claude: 10 } }, seen: {} } }
-  const { spawns, statuses } = world(on, { '/home/me/.claude/jobdesk/config.json': JSON.stringify(config) }, { ownClock: true, spend, store })
+  const { spawns, statuses } = world(on, { '/repo/local/config.json': JSON.stringify(config) }, { ownClock: true, spend, store })
   const clock = mock.clock(on, { now: 1_000 })
   const said: string[] = []
   on('prompt.submit', (_, e) => {
@@ -675,7 +682,7 @@ test('the leader runs on a small model under a context ceiling', async ($, on) =
 test('each developer sets the leader: model, effort, auto-compact and idle compaction', async ($, on) => {
   const config = { leader: { model: 'claude-sonnet-5-5', effort: 'low', compactAt: 60_000, idleMinutes: 0 } }
   const context = { tokens: 30_000 }
-  world(on, { '/home/me/.claude/jobdesk/config.json': JSON.stringify(config) }, { context })
+  world(on, { '/repo/local/config.json': JSON.stringify(config) }, { context })
   const sent: { model: string; effort?: unknown }[] = []
   on('turn.step', async function* (_, e) {
     sent.push({ model: e.model, effort: e.effort })
@@ -723,7 +730,7 @@ test('job_status is short: open jobs and the ones that ended since the last look
 
 test('a plan in one call: jobs queue, wait for each other and for a free slot, and start by themselves', async ($, on) => {
   const config = { parallel: { claude: 1 } }
-  const { spawns } = world(on, { '/home/me/.claude/jobdesk/config.json': JSON.stringify(config) })
+  const { spawns } = world(on, { '/repo/local/config.json': JSON.stringify(config) })
   await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
   const plan = String(
     (
@@ -764,7 +771,7 @@ test('a plan in one call: jobs queue, wait for each other and for a free slot, a
 
 test('auto-gates: a gate the owner always approved as recommended is approved without asking', async ($, on) => {
   const wf = { autoGates: [{ kind: 'investigation', phase: 'Plan', why: 'approved as recommended 4 of 4 times', retro: 9, at: 1 }] }
-  const { spawns } = world(on, { '/repo/.claude/jobdesk/workflows.json': JSON.stringify(wf) })
+  const { spawns } = world(on, { '/repo/local/workflows.json': JSON.stringify(wf) })
   await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
   await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'investigation', title: 'Why slow', task: 'Find out' })
   // The plan gate passes by itself with the recommended option; the next run starts at once.
@@ -791,7 +798,7 @@ test('a phase names its model; near the Claude limit workers run a tier down', a
   }
   const spend = { usd: 0 }
   const config = { budgets: { claude: { daily: 10 }, switchAt: 0.7 } }
-  const { spawns } = world(on, { '/repo/.claude/jobdesk/workflows.json': JSON.stringify(wf), '/home/me/.claude/jobdesk/config.json': JSON.stringify(config) }, { ownClock: true, spend, store: {} })
+  const { spawns } = world(on, { '/repo/local/workflows.json': JSON.stringify(wf), '/repo/local/config.json': JSON.stringify(config) }, { ownClock: true, spend, store: {} })
   const clock = mock.clock(on, { now: 1_000 })
   const sent: string[] = []
   on('turn.step', async function* (_, e) {
@@ -830,7 +837,7 @@ test('a job that changes code runs in a worktree and branch of its own; a read-o
   const add = runs.find(r => r.argv.includes('worktree'))!.argv
   expect(add.slice(0, 6)).toEqual(['git', '-C', '/repo', 'worktree', 'add', '-b'])
   expect(add[6]).toMatch(/^jobdesk\/job-1-/)
-  expect(String((spawns[0] as { cwd?: string }).cwd)).toMatch(/^\/home\/me\/\.claude\/jobdesk\/worktrees\/repo-job-1-/)
+  expect(String((spawns[0] as { cwd?: string }).cwd)).toMatch(/^\/repo\/local\/worktrees\/repo-job-1-/)
   expect((spawns[1] as { cwd?: string }).cwd).toBeUndefined()
   expect(runs.filter(r => r.argv.includes('worktree'))).toHaveLength(1)
 })
@@ -891,8 +898,8 @@ test('/jobdesk init writes a config to fill in; /jobdesk doctor checks the setup
   const { files } = world(on, {}, { stdout: help })
   await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
   const init = String((await $.command.run({ command: 'jobdesk', args: 'init' })).text)
-  expect(init).toContain('Wrote ~/.claude/jobdesk/config.json')
-  const written = JSON.parse(files['/home/me/.claude/jobdesk/config.json']!)
+  expect(init).toContain('Wrote local/config.json')
+  const written = JSON.parse(files['/repo/local/config.json']!)
   expect(written.budgets.copilot).toEqual({ monthly: 0, creditUsd: 0.01 })
   expect(written.parallel).toEqual({ claude: 3, copilot: 2 })
   // A second init leaves the file alone.
@@ -907,7 +914,7 @@ test('/jobdesk init writes a config to fill in; /jobdesk doctor checks the setup
 test('the daily digest: once, at the time the owner set, with what finished, what waits and the spend', async ($, on) => {
   const evening = new Date(2026, 4, 20, 18, 30).getTime()
   const config = { digest: '18:00', budgets: { claude: { daily: 30 } } }
-  const { notes } = world(on, { '/home/me/.claude/jobdesk/config.json': JSON.stringify(config) }, { ownClock: true, store: {} })
+  const { notes } = world(on, { '/repo/local/config.json': JSON.stringify(config) }, { ownClock: true, store: {} })
   const clock = mock.clock(on, { now: evening - 30 * 60_000 - 30_000 })
   await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
   await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'investigation', title: 'Why slow', task: 'x', runner: 'claude' })
@@ -928,7 +935,7 @@ test('the daily digest: once, at the time the owner set, with what finished, wha
 })
 
 test('a plan links its items by position: same titles are fine, and an item whose dependency was not made is not queued', async ($, on) => {
-  world(on, { '/home/me/.claude/jobdesk/config.json': JSON.stringify({ parallel: { claude: 1 } }) })
+  world(on, { '/repo/local/config.json': JSON.stringify({ parallel: { claude: 1 } }) })
   await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
   const plan = String(
     (
@@ -989,7 +996,7 @@ test("a project's code changes happen in a worktree of that project, not of the 
   await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'implementation', title: 'Fix', task: 'x', project: 'app', runner: 'claude' })
   const add = runs.find(r => r.argv.includes('worktree'))!.argv
   expect(add.slice(0, 5)).toEqual(['git', '-C', '/work/app', 'worktree', 'add'])
-  expect(add[7]).toMatch(/^\/home\/me\/\.claude\/jobdesk\/worktrees\/app-job-1-/)
+  expect(add[7]).toMatch(/^\/repo\/local\/worktrees\/app-job-1-/)
 })
 
 test('adding a project: a scan, then an onboarding job whose knowledge file is saved when the owner accepts it', async ($, on) => {
@@ -1047,9 +1054,24 @@ test("a retro on a project's jobs writes what it learns into that project", asyn
   expect(projectWf.guidance.worker).toEqual({ all: ['run make test before saying done'] })
   expect(projectWf.guidance.leader).toBeUndefined()
   // The lesson for the leader goes to the leader's own workflows.
-  const leaderWf = JSON.parse(writes.find(w => w.path === '/repo/.claude/jobdesk/workflows.json')!.text)
+  const leaderWf = JSON.parse(writes.find(w => w.path === '/repo/local/workflows.json')!.text)
   expect(leaderWf.guidance.leader).toEqual(['name the billing module in tasks'])
   // The next job on app follows the project's lesson.
   await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'investigation', title: 'B', task: 'b', project: 'app', runner: 'claude' })
   expect(spawns.at(-1)!.prompt).toContain('- run make test before saying done')
+})
+
+test('outside its repo the leader is off: no tools, no pane, no model change; only the credential guard stays', async ($, on) => {
+  const { tools } = world(on, {}, { cwd: '/work/other' })
+  const sent: string[] = []
+  on('turn.step', async function* (_, e) {
+    sent.push(e.model)
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'end_turn', usage: null } as never
+  })
+  await $.session.start({ cwd: '/work/other', surface: 'terminal', isInteractive: true })
+  expect(tools).toEqual([])
+  for await (const _ of $.turn.step({ turnId: 't', index: 0, model: 'claude-opus-5-5', messageCount: 3 } as never));
+  expect(sent).toEqual(['claude-opus-5-5'])
+  const read = await $.tool.call({ tool: 'Read', file_path: '/home/me/.claude/' + 'jobdesk/vault.key' })
+  expect(String(read.deny ?? read.text)).toContain('not for agents')
 })

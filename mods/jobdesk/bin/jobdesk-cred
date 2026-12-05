@@ -20,7 +20,8 @@ Backends, the first that works unless JOBDESK_CRED_BACKEND names one:
 """
 import getpass, hashlib, hmac, json, os, secrets, shutil, subprocess, sys
 
-DIR = os.path.join(os.path.expanduser('~'), '.claude', 'jobdesk')
+# The store's folder: the leader's local/ (jobdesk sets JOBDESK_DIR), else ~/.claude/jobdesk.
+DIR = os.environ.get('JOBDESK_DIR') or os.path.join(os.path.expanduser('~'), '.claude', 'jobdesk')
 VAULT = os.path.join(DIR, 'vault.json')
 KEYFILE = os.path.join(DIR, 'vault.key')
 SERVICE = 'jobdesk'

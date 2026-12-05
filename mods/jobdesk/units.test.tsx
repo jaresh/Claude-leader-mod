@@ -71,7 +71,7 @@ test('the credential store is out of reach: its files, its folder, wildcards in 
     ['Bash', { command: 'security find-generic-password -s jobdesk -w' }],
     ['PowerShell', { command: 'Get-Content ~/.claude/jobdesk/vault.key' }],
   ] as const
-  for (const [tool, input] of refused) expect([tool, input, touchesStore(tool, input)]).toEqual([tool, input, true])
+  for (const [tool, input] of refused) expect([tool, input, touchesStore(tool, input, ['/repo/local'])]).toEqual([tool, input, true])
   const allowed = [
     ['Read', { file_path: `${H}/config.json` }],
     ['Read', { file_path: `${H}/tools.json` }],
@@ -79,7 +79,11 @@ test('the credential store is out of reach: its files, its folder, wildcards in 
     ['Bash', { command: 'python3 bin/jobdesk-cred list' }],
     ['Grep', { pattern: 'jobdesk', path: '/repo' }],
   ] as const
-  for (const [tool, input] of allowed) expect([tool, input, touchesStore(tool, input)]).toEqual([tool, input, false])
+  for (const [tool, input] of allowed) expect([tool, input, touchesStore(tool, input, ['/repo/local'])]).toEqual([tool, input, false])
+  // The leader's data folder is the store too; its other files stay reachable.
+  expect(touchesStore('Read', { file_path: '/repo/local/vault.key' }, ['/repo/local'])).toBe(true)
+  expect(touchesStore('Bash', { command: 'ls /repo/local/' }, ['/repo/local'])).toBe(true)
+  expect(touchesStore('Read', { file_path: '/repo/local/config.json' }, ['/repo/local'])).toBe(false)
   // A command that is not text is not read as one.
   expect(touchesStore('Bash', { command: ['cat', `${H}/vault.key`] })).toBe(false)
   // The leader's settings from a value that is not an object: the defaults.
