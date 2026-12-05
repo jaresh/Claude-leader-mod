@@ -910,24 +910,39 @@ async function startJob(
   force = false,
   after: number[] = [],
 ): Promise<string> {
+  return (await queueJob($, kind, title, task, requested, model, retroOf, force, after)).text
+}
+
+/** startJob's work: the job's number when one was made, and what to tell the caller. */
+async function queueJob(
+  $: $,
+  kind: KindName,
+  title: string,
+  task: string,
+  requested: Runner | 'auto' = 'auto',
+  model?: string,
+  retroOf?: number[],
+  force = false,
+  after: number[] = [],
+): Promise<{ id?: number; text: string }> {
   const kinds = kindsOf(await read($, workflows))
   const def = kind === 'retro' ? RETRO_KIND : kinds[kind]
-  if (!def) return `Unknown kind "${kind}". Kinds: ${Object.keys(kinds).join(', ')}.`
+  if (!def) return { text: `Unknown kind "${kind}". Kinds: ${Object.keys(kinds).join(', ')}.` }
   const known = new Set((await read($, jobs)).map(j => j.id))
   const unknown = after.filter(id => !known.has(id))
-  if (unknown.length) return `There is no job ${unknown.map(id => `#${id}`).join(', ')} to wait for.`
+  if (unknown.length) return { text: `There is no job ${unknown.map(id => `#${id}`).join(', ')} to wait for.` }
   const now = await $.clock.now()
   // A retro runs at once, on Claude. Any other job joins the queue, which starts it now if it can.
   if (kind === 'retro') {
     const job = await addJob($, { kind, title, task, phases: def.phases, runner: 'claude', status: 'running', retroOf }, now)
     await addLog($, 'retro', `started retro: ${title}`, job.id)
     void $.ui.open({ id: PANE, title: 'Jobs' })
-    return spawnRun($, job, '')
+    return { id: job.id, text: await spawnRun($, job, '') }
   }
   const job = await addJob($, { kind, title, task, phases: def.phases, runner: requested === 'auto' ? 'claude' : requested, model, status: 'queued', after, request: { runner: requested, force } }, now)
   void $.ui.open({ id: PANE, title: 'Jobs' })
   const said = await pump($, job.id)
-  return said ?? `Job #${job.id} (${kind}) is queued: ${(await read($, jobs)).find(j => j.id === job.id)?.note ?? 'waiting'}.`
+  return { id: job.id, text: said ?? `Job #${job.id} (${kind}) is queued: ${(await read($, jobs)).find(j => j.id === job.id)?.note ?? 'waiting'}.` }
 }
 
 async function addJob($: $, fields: Omit<Job, 'id' | 'phase' | 'startedAt' | 'updatedAt' | 'history'>, now: number): Promise<Job> {
@@ -1825,12 +1840,18 @@ export const register: Register = (on, options) => {
     const out: string[] = []
     for (const [i, item] of items.entries()) {
       const nums = (v: unknown) => (Array.isArray(v) ? v.map(Number).filter(Number.isFinite) : [])
-      const after = [...nums(item.after), ...nums(item.afterItems).map(n => ids[n - 1]).filter((n): n is number => n !== undefined)]
+      const missing = nums(item.afterItems).filter(n => !Number.isFinite(ids[n - 1] ?? NaN))
+      if (missing.length) {
+        ids[i] = NaN
+        out.push(`${i + 1}. Not queued: item ${missing.join(', ')} it waits for was not made (or comes later in the list).`)
+        continue
+      }
+      const after = [...nums(item.after), ...nums(item.afterItems).map(n => ids[n - 1]!)]
       const runner = item.runner === 'claude' || item.runner === 'copilot' ? (item.runner as Runner) : 'auto'
-      const said = await startJob($, String(item.kind), String(item.title ?? `job ${i + 1}`), String(item.task ?? ''), runner, undefined, undefined, false, after)
-      const made = (await read($, jobs)).at(-1)
-      if (made && made.title === String(item.title ?? `job ${i + 1}`)) ids.push(made.id)
-      out.push(`${i + 1}. ${said}`)
+      const made = await queueJob($, String(item.kind), String(item.title ?? `job ${i + 1}`), String(item.task ?? ''), runner, undefined, undefined, false, after)
+      // A later item's afterItems names this one by position: a job that was not made leaves a gap, never another job's number.
+      ids[i] = made.id ?? NaN
+      out.push(`${i + 1}. ${made.text}`)
     }
     return { result: out.join('\n') }
   }).catch((_$, _e, next) => ({ result: `jobdesk: jobs_start failed: ${String(next.error ?? 'unknown error').slice(0, 300)}` }))

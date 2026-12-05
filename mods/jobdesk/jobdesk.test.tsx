@@ -900,3 +900,27 @@ test('the daily digest: once, at the time the owner set, with what finished, wha
   expect(sent[0]).toContain('⏸ #2 Flaky test: plan-approval')
   expect(sent[0]).toContain('Spend: claude $0.00/30 day')
 })
+
+test('a plan links its items by position: same titles are fine, and an item whose dependency was not made is not queued', async ($, on) => {
+  world(on, { '/home/me/.claude/jobdesk/config.json': JSON.stringify({ parallel: { claude: 1 } }) })
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  const plan = String(
+    (
+      await $.tool.call({
+        tool: 'mcp__jobdesk__jobs_start',
+        jobs: [
+          { kind: 'nope', title: 'Bad kind', task: 'x' },
+          { kind: 'investigation', title: 'Needs the bad one', task: 'y', afterItems: [1] },
+          { kind: 'investigation', title: 'Same', task: 'first' },
+          { kind: 'investigation', title: 'Same', task: 'second', afterItems: [3] },
+          { kind: 'investigation', title: 'Forward', task: 'z', afterItems: [6] },
+        ],
+      })
+    ).result,
+  )
+  expect(plan).toContain('1. Unknown kind "nope"')
+  expect(plan).toContain('2. Not queued: item 1 it waits for was not made')
+  expect(plan).toContain('3. Job #1 (investigation) started')
+  expect(plan).toContain('4. Job #2 (investigation) is queued: waits for #1')
+  expect(plan).toContain('5. Not queued: item 6 it waits for was not made (or comes later in the list)')
+})
