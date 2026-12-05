@@ -805,6 +805,8 @@ test('a phase names its model; near the Claude limit workers run a tier down', a
   await step(`a${spawns.length}`)
   // The run after the plan starts at Reproduce (haiku) before the worker reports it.
   expect(sent).toEqual(['opus', 'haiku', 'haiku', 'sonnet', 'haiku'])
+  // job_status says which model the worker runs on now.
+  expect(String((await $.tool.call({ tool: 'mcp__jobdesk__job_status' })).result)).toMatch(/running \(worker a\d+, haiku\)/)
 })
 
 test('a job that changes code runs in a worktree and branch of its own; a read-only one in the repo', async ($, on) => {

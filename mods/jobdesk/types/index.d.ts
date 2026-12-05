@@ -234,10 +234,8 @@ export type Leader = {
   tokensBefore?: number
   tokensAfter?: number
   isCompactedSinceActive?: boolean
-  /** The model the leader's last request went to, and how many went over the context ceiling to the session's model. */
+  /** The model the leader's last request went to. */
   model?: string
-  steps?: number
-  overSteps?: number
   /** Ended jobs the leader has read in job_status: the short status counts them instead of listing them again. */
   seenEnded?: number[]
 }

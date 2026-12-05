@@ -1307,7 +1307,7 @@ function statusText(list: Job[]): string {
     .map(j => {
       const opts = j.ask && j.kind !== 'retro' ? choices(j.ask) : []
       return [
-        `#${j.id} ${j.kind} "${j.title}": ${j.status}${j.agentId ? ` (worker ${j.agentId})` : ''}`,
+        `#${j.id} ${j.kind} "${j.title}": ${j.status}${j.agentId ? ` (worker ${j.agentId}${j.modelNow && j.status === 'running' ? `, ${j.modelNow}` : ''})` : ''}`,
         `  ${chain(j)}`,
         j.ask ? `  waits for ${j.ask.type}: ${j.ask.text}` : '',
         ...opts.map((o, i) => `    ${i + 1}. ${o.label}${o.recommended ? ' ★ recommended' : ''}${o.approve ? ' (approves)' : ''}${o.detail ? ` — ${o.detail}` : ''}`),
@@ -1656,7 +1656,8 @@ export const register: Register = (on, options) => {
     const tokens = (await $.session.usage().catch(() => undefined))?.context?.tokens ?? 0
     const over = overCeiling(tokens)
     const model = LEAD.model && !over ? LEAD.model : e.model
-    await update($, leader, l => ({ ...l, model, steps: (l.steps ?? 0) + 1, overSteps: (l.overSteps ?? 0) + (over ? 1 : 0) }))
+    // Written only when it changes: each write redraws the pane.
+    if ((await read($, leader)).model !== model) await update($, leader, l => ({ ...l, model }))
     return yield* next({ ...e, model, ...(LEAD.effort ? { effort: LEAD.effort } : {}) })
   })
 
