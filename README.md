@@ -131,7 +131,8 @@ The leader holds no job state of its own; jobdesk does.
 - **Status at any time.** `job_status` returns the whole system:
   - every job, with its phases, what it waits for and its options;
   - the job kinds and the retro queue;
-  - the toolbox by category.
+  - the toolbox by category;
+  - where Claude and Copilot stand against their spend limits.
   The leader is told to call it instead of relying on memory.
 - **Jobs outlive the session.** jobdesk saves the jobs per project.
   - A restart brings them back.
@@ -141,6 +142,39 @@ The leader holds no job state of its own; jobdesk does.
   - It runs once per idle stretch and never while a turn runs.
   - The pane shows `leader idle 3m` and then `compacted 14:05 · 120k → 18k`.
   - The settings are `idleCompactMinutes` (0 turns it off) and `idleCompactMinTokens`.
+
+### Spend limits: Claude and Copilot
+
+Each developer sets their own limits, and the leader delegates by them: when one runner nears a limit, jobs go to the other.
+
+```jsonc
+// ~/.claude/jobdesk/config.json (personal, not in the repo)
+{
+  "budgets": {
+    "claude":  { "daily": 25, "monthly": 400 },
+    "copilot": { "monthly": 300, "premiumRequestUsd": 0.04 },
+    "switchAt": 0.7          // share of a limit at which jobs move to the other runner; per runner too
+  }
+}
+```
+
+- **Routing.** `job_start` takes `runner: "auto"` by default.
+  - A runner under its `switchAt` share takes the job. Claude is preferred; `"prefer": "copilot"` turns that round.
+  - A runner past its share hands jobs to the other while that one has room. With the example above, at $17.50 of $25 today Claude's jobs go to Copilot.
+  - When both are past their shares, the one with more room left takes the job. When both are at a limit, nothing starts and the leader asks you.
+  - A runner with no limits set isn't used as a fallback: a developer without Copilot leaves `copilot` out.
+  - A runner you name yourself runs there whatever the limits: `/job claude <kind> <task>`, or the leader's `force: true` when you ask for it.
+- **Tracking.**
+  - **Ledger:** spend is kept per day and per runner in jobdesk's store, shared by every session and project. Months sum their days.
+  - **Claude:** every few seconds, jobdesk adds what the session's Claude Code cost estimate grew by. That covers the leader and its Claude workers.
+  - **Copilot:** each run adds its premium requests, read from the usage summary Copilot prints, times `premiumRequestUsd`. A run with no summary counts as one request, or as `perRunUsd`.
+  - **Per job:** each job also records what its runs cost, and retros see it.
+- **These figures are estimates, not the bill.**
+  - Claude Code prices its requests locally.
+  - Claude usage outside jobdesk sessions isn't counted.
+  - The wording of Copilot's usage summary wasn't checked against a real Copilot CLI.
+  - `/budget spent claude today 12.40` (or `copilot month 85`) sets a figure from the real dashboard. `/budget` shows where each runner stands; `/budget reload` re-reads the config.
+- **Where you see it.** The pane shows `$ budget claude $18.20/25 day $140/400 mo · copilot $85/300 mo · next job → copilot`. `job_status` gives the leader the same, and the leader is told to keep its own turns short when Claude is near its limit.
 
 ### Job kinds
 

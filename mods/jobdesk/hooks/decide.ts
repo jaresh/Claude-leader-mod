@@ -102,6 +102,7 @@ export function recordOf(job: Job): RetroRecord {
     fallbacks: job.fallbacks ?? 0,
     ops: job.ops,
     toolsUsed: job.toolsUsed,
+    cost: job.cost,
     endedAt: job.updatedAt,
   }
 }

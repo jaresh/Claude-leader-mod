@@ -1,7 +1,9 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { Answer, Ask, AskType, CredPolicy, Creds, Job, Kind, KindName, Layer, Leader, LogEntry, Option, RetroRecord, Toolbox, ToolDef, ToolFile, Workflows } from '../types'
+import type { Answer, Ask, AskType, Budget, CredPolicy, Creds, Job, Kind, KindName, Layer, Leader, LogEntry, Option, RetroRecord, Toolbox, ToolDef, ToolFile, Workflows } from '../types'
+import { addSpend, copilotCost, describe, emptyLedger, newSpend, parseBudgets, route, RUNNERS, setSpent, standing } from './budget'
+import type { Ledger, Runner } from './budget'
 import { bridgeConfig, COPILOT_PROTOCOL, copilotArgv, copilotEnv, phaseLine, sessionOf } from './copilot'
 import { afterGate, applyProposals, choices, parseAsk, parseProposals, pickOf, proposalLine, recordOf, segment } from './decide'
 import { countOp, mergeLayers, missingEnv, parseToolFile, repeatedOps, schemaOf, TOOL_PREFIX, toolArgv, toolSummary, upsertTool } from './toolbox'
@@ -38,6 +40,9 @@ const leader = atom({ plugin: 'jobdesk', key: 'leader' } as const, { isBusy: fal
 const creds = atom({ plugin: 'jobdesk', key: 'creds' } as const, { backend: '?', names: [], policy: {}, uses: {} } as Creds)
 /** Values fetched this session, held in memory only, for tools' processes and for redaction. */
 const secrets = new Map<string, string>()
+// The developer's spend limits and the ledger of what each runner spent (shared by every session, in the store).
+const budget = atom({ plugin: 'jobdesk', key: 'budget' } as const, { ledger: { days: {}, seen: {} } } as Budget)
+const SPEND_KEY = 'spend'
 /** Files of the store that no agent may read or change: the vault, its key, the policy and the index. */
 const CRED_FILES = /\.claude\/jobdesk\/(vault\.json|vault\.key|credentials\.json|credentials-index\.json)/
 /** Commands that would read a secret out of a store. */
@@ -510,6 +515,56 @@ async function runTool($: $, tool: ToolDef, input: Record<string, unknown>): Pro
   }
 }
 
+// ---- spend limits
+
+/** Reads the limits from the personal config and the ledger from the store. */
+async function loadBudget($: $): Promise<void> {
+  let cfg: Budget['cfg']
+  try {
+    const path = `${await home($)}/.claude/jobdesk/config.json`
+    if (await $.fs.exists(path)) cfg = parseBudgets((JSON.parse(String(await $.fs.read(path))) as { budgets?: unknown }).budgets)
+  } catch {
+    // A broken config sets no limits; /tools shows the file was skipped.
+  }
+  const ledger = ((await $.store.get(SPEND_KEY).catch(() => undefined)) as Ledger | undefined) ?? emptyLedger()
+  await update($, budget, b => ({ ...b, cfg, ledger }))
+}
+
+/** Changes the ledger in the store (re-read first: other sessions write it too) and here. */
+async function changeLedger($: $, fn: (l: Ledger) => Ledger): Promise<Ledger> {
+  const stored = ((await $.store.get(SPEND_KEY).catch(() => undefined)) as Ledger | undefined) ?? emptyLedger()
+  const ledger = fn({ days: stored.days ?? {}, seen: stored.seen ?? {} })
+  await $.store.set(SPEND_KEY, ledger)
+  await update($, budget, b => ({ ...b, ledger }))
+  return ledger
+}
+
+/** Counts what this session spent since last time: the leader and its Claude workers, as /cost estimates it. */
+async function countClaudeSpend($: $): Promise<void> {
+  const usage = await $.session.usage()
+  const total = usage.cost?.usd
+  if (total === undefined) return
+  const key = String(usage.startedAt)
+  const seen = (await read($, budget)).ledger.seen?.[key]
+  const add = newSpend(total, seen)
+  if (seen !== undefined && add < 0.01) return
+  const now = await $.clock.now()
+  await changeLedger($, l => {
+    const counted = newSpend(total, l.seen[key])
+    const seenNow = Object.fromEntries([...Object.entries(l.seen).filter(([k]) => k !== key).slice(-49), [key, total]])
+    return { ...addSpend(l, 'claude', counted, now), seen: seenNow }
+  })
+}
+
+/** Where each runner stands, one line each, for the leader. */
+async function budgetText($: $): Promise<string> {
+  const b = await read($, budget)
+  if (!b.cfg) return 'Spend limits: none set (budgets in ~/.claude/jobdesk/config.json); jobs go where asked.'
+  const now = await $.clock.now()
+  const next = route('auto', false, b.cfg, b.ledger, now)
+  return `Spend limits (estimates):\n${RUNNERS.map(r => `  ${describe(standing(b.cfg!, b.ledger, r, now))}`).join('\n')}\n  → a job with runner auto goes to ${next.runner ?? 'none: no runner has budget left'}`
+}
+
 async function refreshStatus($: $): Promise<void> {
   const list = await read($, jobs)
   const count = (s: Job['status']) => list.filter(j => j.status === s).length
@@ -657,6 +712,11 @@ async function runCopilot($: $, next: Job, prompt: string, handoff: string, wf: 
     if (isStopped) return
     const session = sessionOf(out + err)
     if (session) await patch($, next.id, j => ({ ...j, session }))
+    // What the run cost, from Copilot's usage summary: on the job and in the ledger.
+    const cost = copilotCost(`${out}\n${err}`, (await read($, budget)).cfg?.copilot)
+    const at = await $.clock.now()
+    await changeLedger($, l => addSpend(l, 'copilot', cost.usd, at)).catch(() => undefined)
+    await patch($, next.id, j => ({ ...j, cost: (j.cost ?? 0) + cost.usd }))
     const job = (await read($, jobs)).find(j => j.id === next.id)
     if (!job || job.status === 'cancelled') return
     // Whatever Copilot printed, a value jobdesk handed out this session is cut from it before the owner or the leader reads it.
@@ -753,15 +813,25 @@ export async function startJob(
   kind: KindName,
   title: string,
   task: string,
-  runner: Job['runner'] = 'claude',
+  requested: Runner | 'auto' = 'auto',
   model?: string,
   retroOf?: number[],
+  force = false,
 ): Promise<string> {
   const kinds = kindsOf(await read($, workflows))
   const def = kind === 'retro' ? RETRO_KIND : kinds[kind]
   if (!def) return `Unknown kind "${kind}". Kinds: ${Object.keys(kinds).join(', ')}.`
-  if (kind === 'retro') runner = 'claude'
   const now = await $.clock.now()
+  // The owner's spend limits pick the runner: one near its limit hands jobs to the other. A retro runs here, on Claude.
+  const b = await read($, budget)
+  const routed = kind === 'retro' ? { runner: 'claude' as const } : route(requested, force, b.cfg, b.ledger, now)
+  if (!routed.runner) {
+    await addLog($, 'leader', `$ not started: ${title}`)
+    return routed.refused ?? 'No runner has budget left.'
+  }
+  const runner: Runner = routed.runner
+  if (runner !== 'copilot') model = undefined
+  if (routed.note) await addLog($, 'leader', `$ ${routed.note}`.slice(0, 120))
   let job: Job | undefined
   await update($, jobs, list => {
     const id = list.reduce((max, j) => Math.max(max, j.id), 0) + 1
@@ -770,7 +840,8 @@ export async function startJob(
   })
   await addLog($, kind === 'retro' ? 'retro' : 'start', `started ${kind}${runner === 'copilot' ? ' on Copilot' : ''}: ${title}`, job!.id)
   void $.ui.open({ id: PANE, title: 'Jobs' })
-  return spawnRun($, job!, '')
+  const started = await spawnRun($, job!, '')
+  return routed.note ? `${started}\nBudget: ${routed.note}` : started
 }
 
 /** Starts a retro over everything in the queue. */
@@ -926,14 +997,19 @@ async function registerStartTool($: $): Promise<void> {
   await $.tool.register({
     name: 'job_start',
     isDeferred: false,
-    description: `Start a delegated job run by a worker in the background. Kinds: ${names.map(k => `${k} (${kinds[k]!.about}; ${kinds[k]!.phases.map(p => p.name + (p.gate ? '⏸' : '')).join(' → ')})`).join('; ')}. ⏸ phases wait for the owner, who answers in the Jobs pane. Returns the job number.${learned.length ? ` Lessons from the owner's retros, follow them when you delegate: ${learned.map(r => `(${r})`).join(' ')}` : ''}`,
+    description: `Start a delegated job run by a worker in the background. Kinds: ${names.map(k => `${k} (${kinds[k]!.about}; ${kinds[k]!.phases.map(p => p.name + (p.gate ? '⏸' : '')).join(' → ')})`).join('; ')}. ⏸ phases wait for the owner, who answers in the Jobs pane. The runner follows the owner's spend limits for Claude and Copilot (job_status shows them). Returns the job number.${learned.length ? ` Lessons from the owner's retros, follow them when you delegate: ${learned.map(r => `(${r})`).join(' ')}` : ''}`,
     inputSchema: {
       type: 'object',
       properties: {
         kind: { type: 'string', enum: names },
         title: { type: 'string', description: 'A few words' },
         task: { type: 'string', description: 'Everything the worker needs to know' },
-        runner: { type: 'string', enum: ['claude', 'copilot'], description: 'claude (default): a subagent of this session. copilot: GitHub Copilot CLI as a separate process.' },
+        runner: {
+          type: 'string',
+          enum: ['auto', 'claude', 'copilot'],
+          description: "auto (default): jobdesk picks by the owner's spend limits. claude: a subagent of this session. copilot: GitHub Copilot CLI as a separate process. A runner near its limit hands the job to the other.",
+        },
+        force: { type: 'boolean', description: 'Only when the owner asked for this runner in spite of its spend limit: run it there anyway.' },
         model: { type: 'string', description: 'For copilot: the model to run on, e.g. claude-sonnet-4.5' },
       },
       required: ['kind', 'title', 'task'],
@@ -949,6 +1025,7 @@ function leaderSection(wf: Workflows): string {
 - When the owner must decide something, ask with the AskUserQuestion tool rather than in prose: 2-4 options, the one you recommend first with "(Recommended)" in its label, each with a one-line trade-off. The owner can always type their own answer.
 - When the owner asks about a job that waits, show its options from ${T('job_status')} (★ marks the worker's recommendation) the same way, and pass the pick to ${T('job_answer')} as \`option\`, with any words of their own as \`text\`.
 - Never ask the owner to paste a secret into the chat, and never read one out. Toolbox tools get credentials from the jobdesk credential store by themselves; ${T('cred_status')} lists what is stored and what is missing. To add one, the owner runs, in a terminal of their own: python3 <jobdesk>/bin/jobdesk-cred set NAME (the exact command is in /cred).
+- The owner has spend limits for Claude and for Copilot. Start jobs with runner auto (the default) and jobdesk picks the runner by them: when one is near its limit, jobs go to the other. Pass runner and force: true only when the owner asks for a runner in spite of its limit. When job_start says no runner has budget left, ask the owner. ${T('job_status')} shows where each stands; keep your own turns short when Claude is near its limit.
 - Finished jobs go to a retro queue. When the owner asks for a retro, call ${T('retro_run')}; its proposals wait for the owner in the Jobs pane.
 - The jobdesk toolbox (${T(TOOL_PREFIX)}* tools: GitHub, Jira and the project's and owner's own) does common operations in one call: use them before working out commands, and name the useful ones in a job's task. A "write" tool acts outside this machine: ask the owner first.${learned.length ? `\n\nLessons from earlier retros, follow them:\n${learned.map(r => `- ${r}`).join('\n')}` : ''}`
 }
@@ -1048,6 +1125,7 @@ export const register: Register = (on, options) => {
     await loadState($)
     await loadToolbox($)
     await loadCreds($)
+    await loadBudget($)
     await $.agent.register({
       name: 'worker',
       description: 'A jobdesk worker. Started by the jobdesk tools, not directly.',
@@ -1096,9 +1174,10 @@ export const register: Register = (on, options) => {
       description: 'Run a retro over the finished jobs in the retro queue. A retro agent proposes changes to job workflows and to worker and leader guidance; the owner accepts or rejects each in the Jobs pane, and the accepted ones are written to .claude/jobdesk/workflows.json.',
     })
     await $.command.register({ name: 'jobs', description: 'Open the Jobs pane' })
+    await $.command.register({ name: 'budget', description: 'Spend limits for Claude and Copilot: /budget, /budget spent claude|copilot today|month USD, /budget reload' })
     await $.command.register({
       name: 'job',
-      description: `Start a job: /job [copilot] <${Object.keys(kindsOf(await read($, workflows))).join('|')}> <task>`,
+      description: `Start a job: /job [claude|copilot] <${Object.keys(kindsOf(await read($, workflows))).join('|')}> <task>`,
     })
     await $.command.register({ name: 'retro', description: 'Run a retro over the finished jobs: /retro, or /retro queue to list them' })
     await $.command.register({ name: 'tools', description: 'The jobdesk toolbox: core, project and personal tools. /tools reload re-reads the files' })
@@ -1113,6 +1192,7 @@ export const register: Register = (on, options) => {
     $.clock.every(3000, () => {
       void saveJobs($).catch(() => undefined)
       void idleCompact($).catch(() => undefined)
+      void countClaudeSpend($).catch(() => undefined)
     })
     // Animate while anything runs or waits: spinners, the pulsing gate card, the growing lanes.
     $.clock.every(250, () => {
@@ -1148,6 +1228,25 @@ export const register: Register = (on, options) => {
     if (e.traits.includes('bare')) return composed
     const wf = await read($, workflows)
     return { sections: [...composed.sections, { id: 'jobdesk:leader', text: leaderSection(wf), scope: 'session' as const }] }
+  })
+
+  on('command.run', { command: 'budget' }, async ($, e) => {
+    const [sub, who, period, amount] = String(e.args ?? '').trim().split(/\s+/)
+    if (sub === 'reload') await loadBudget($)
+    if (sub === 'spent') {
+      const value = Number(amount)
+      if ((who !== 'claude' && who !== 'copilot') || (period !== 'today' && period !== 'month') || !Number.isFinite(value) || value < 0) {
+        return { text: 'Usage: /budget spent claude|copilot today|month USD  (the figure from the real dashboard)' }
+      }
+      const now = await $.clock.now()
+      await changeLedger($, l => setSpent(l, who, period, value, now))
+      await addLog($, 'leader', `$ owner set ${who} spend ${period} to $${value}`)
+    }
+    const b = await read($, budget)
+    const help = b.cfg
+      ? '\n\n/budget spent claude|copilot today|month USD sets a figure from the real dashboard. Limits: budgets in ~/.claude/jobdesk/config.json; /budget reload re-reads it.'
+      : '\n\nSet your own limits in ~/.claude/jobdesk/config.json, e.g.\n  "budgets": { "claude": { "daily": 25, "monthly": 400 }, "copilot": { "monthly": 300 }, "switchAt": 0.7 }\nthen /budget reload.'
+    return { text: `${await budgetText($)}\n\nClaude spend is what Claude Code estimates for the sessions jobdesk runs in, not the bill; Copilot's is counted from the premium requests its runs report.${help}` }
   })
 
   on('command.run', { command: 'tools' }, async ($, e) => {
@@ -1247,12 +1346,12 @@ export const register: Register = (on, options) => {
   on('command.run', { command: 'job' }, async ($, e) => {
     const kinds = Object.keys(kindsOf(await read($, workflows)))
     const words = String(e.args ?? '').trim().split(/\s+/)
-    const onCopilot = words[0] === 'copilot'
-    if (onCopilot) words.shift()
+    // A runner the owner names runs there, whatever the limits; without one, the limits pick.
+    const named = words[0] === 'copilot' || words[0] === 'claude' ? (words.shift() as Runner) : undefined
     const [kind, ...rest] = words
     const task = rest.join(' ')
-    if (!kind || !kinds.includes(kind) || !task) return { text: `Usage: /job [copilot] <${kinds.join('|')}> <task>` }
-    return { text: await startJob($, kind, task.slice(0, 60), task, onCopilot ? 'copilot' : 'claude') }
+    if (!kind || !kinds.includes(kind) || !task) return { text: `Usage: /job [claude|copilot] <${kinds.join('|')}> <task>` }
+    return { text: await startJob($, kind, task.slice(0, 60), task, named ?? 'auto', undefined, undefined, named !== undefined) }
   })
 
   on('tool.run', own('job_start'), async ($, e) => ({
@@ -1261,8 +1360,10 @@ export const register: Register = (on, options) => {
       String(args(e).kind),
       String(args(e).title),
       String(args(e).task),
-      args(e).runner === 'copilot' ? 'copilot' : 'claude',
+      args(e).runner === 'copilot' || args(e).runner === 'claude' ? (args(e).runner as Runner) : 'auto',
       typeof args(e).model === 'string' ? (args(e).model as string) : undefined,
+      undefined,
+      args(e).force === true,
     ),
   }))
 
@@ -1292,6 +1393,7 @@ export const register: Register = (on, options) => {
       `Retro queue: ${queued} finished job${queued === 1 ? '' : 's'}${queued ? ' (retro_run starts a retro)' : ''}; ${wf.retros?.length ?? 0} retros applied so far`,
       `Toolbox (${tb.tools.length}): ${[...byCat].map(([c, names]) => `${c}: ${names.join(', ')}`).join(' · ')}`,
       lead.compactedAt ? `Leader: compacted after idle at ${clock(lead.compactedAt)}` : '',
+      await budgetText($),
     ]
       .filter(Boolean)
       .join('\n')
@@ -1352,6 +1454,9 @@ export const register: Register = (on, options) => {
     const job = (await read($, jobs)).find(j => j.agentId === e.agentId)
     if (!job) return next(e)
     if (job.status === 'cancelled') return { consumed: `job #${job.id} was cancelled` }
+    // The run's cost goes on the job; the ledger already has it, in the session's total.
+    const ran = (await $.agent.list().catch(() => [])).find(a => a.id === e.agentId)
+    if (ran?.cost?.usd) await patch($, job.id, j => ({ ...j, cost: (j.cost ?? 0) + ran.cost!.usd }))
     if (e.status !== 'completed') {
       return { text: (await finishRun($, job, e.status, e.text)) ?? `jobdesk: job #${job.id} waits for the owner` }
     }
@@ -1399,6 +1504,10 @@ export const register: Register = (on, options) => {
     const lead = await read($, leader)
     const cr = await read($, creds)
     const credUses = Object.values(cr.uses).reduce((a, b) => a + b, 0)
+    const bud = await read($, budget)
+    const stands = bud.cfg ? RUNNERS.map(r => standing(bud.cfg!, bud.ledger, r, now)) : []
+    const nextRunner = bud.cfg ? route('auto', false, bud.cfg, bud.ledger, now).runner : undefined
+    const money = (n: number) => `$${n < 100 ? n.toFixed(2) : Math.round(n)}`
     const calls = Object.values(tb.uses).reduce((a, b) => a + b, 0)
     const inLayer = (layer: Layer) => tb.tools.filter(t => t.layer === layer).length
 
@@ -1518,6 +1627,23 @@ export const register: Register = (on, options) => {
               <Text color={C.text}>idle {ago(now - lead.lastActive)}</Text>
             )}
             <Text color={C.dim}> · stateless · compacts after {IDLE.minutes}m idle</Text>
+          </Text>
+        )}
+        {stands.length > 0 && (
+          <Text>
+            <Text color={C.green} bold>$ budget </Text>
+            {stands.map((st, i) => (
+              <Text key={st.runner}>
+                {i > 0 && <Text color={C.dim}> · </Text>}
+                <Text color={st.runner === 'copilot' ? C.teal : C.blue}>{st.runner} </Text>
+                <Text color={st.state === 'out' ? C.red : st.state === 'low' ? C.amber : st.state === 'off' ? C.dim : C.text}>
+                  {st.state === 'off' ? 'no limit' : [st.daily ? `${money(st.today)}/${st.daily} day` : '', st.monthly ? `${money(st.month)}/${st.monthly} mo` : ''].filter(Boolean).join(' ')}
+                </Text>
+              </Text>
+            ))}
+            <Text color={C.dim}> · next job → </Text>
+            <Text color={nextRunner === 'copilot' ? C.teal : nextRunner ? C.blue : C.red}>{nextRunner ?? 'none'}</Text>
+            <Text color={C.dim}> · est. · /budget</Text>
           </Text>
         )}
         <Text>

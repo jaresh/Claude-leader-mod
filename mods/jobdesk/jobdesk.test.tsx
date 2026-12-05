@@ -46,7 +46,7 @@ test('a job runs to its plan gate, the owner approves in the pane, the job finis
   on('ui.toast', () => ({ value: undefined }))
   on('ui.invalidate', () => ({ value: undefined }))
   on('session.model', () => ({ value: 'opus' }))
-  on('session.usage', () => ({ value: { startedAt: 0, context: { tokens: 50_000, window: 200_000 }, rateLimits: [] } }))
+  on('session.usage', () => ({ value: { startedAt: 0, context: { tokens: 50_000, window: 200_000 }, rateLimits: [], ...(opts.spend ? { cost: { usd: opts.spend.usd } } : {}) } }))
 
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
 
@@ -146,7 +146,7 @@ test('workers may not push, and the leader can relay a cancel', async ($, on) =>
   on('ui.toast', () => ({ value: undefined }))
   on('ui.invalidate', () => ({ value: undefined }))
   on('session.model', () => ({ value: 'opus' }))
-  on('session.usage', () => ({ value: { startedAt: 0, context: { tokens: 50_000, window: 200_000 }, rateLimits: [] } }))
+  on('session.usage', () => ({ value: { startedAt: 0, context: { tokens: 50_000, window: 200_000 }, rateLimits: [], ...(opts.spend ? { cost: { usd: opts.spend.usd } } : {}) } }))
 
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'review-followup', title: 'PR 7', task: 'Fix review findings.' })
@@ -161,7 +161,7 @@ test('workers may not push, and the leader can relay a cancel', async ($, on) =>
 })
 
 /** The engine beneath the mod, shared by the tests below: spawns and file writes are recorded. */
-function world(on: Parameters<Parameters<typeof test>[1]>[1], seed: Record<string, string> = {}, opts: { store?: Record<string, unknown>; ownClock?: boolean; creds?: Record<string, string>; stdout?: string } = {}) {
+function world(on: Parameters<Parameters<typeof test>[1]>[1], seed: Record<string, string> = {}, opts: { store?: Record<string, unknown>; ownClock?: boolean; creds?: Record<string, string>; stdout?: string; spend?: { usd: number } } = {}) {
   const spawns: { prompt: string; subagent_type?: string; parentAgentId?: string; description?: string }[] = []
   const writes: { path: string; text: string }[] = []
   const tools: string[] = []
@@ -204,7 +204,7 @@ function world(on: Parameters<Parameters<typeof test>[1]>[1], seed: Record<strin
   on('ui.toast', () => ({ value: undefined }))
   on('ui.invalidate', () => ({ value: undefined }))
   on('session.model', () => ({ value: 'opus' }))
-  on('session.usage', () => ({ value: { startedAt: 0, context: { tokens: 50_000, window: 200_000 }, rateLimits: [] } }))
+  on('session.usage', () => ({ value: { startedAt: 0, context: { tokens: 50_000, window: 200_000 }, rateLimits: [], ...(opts.spend ? { cost: { usd: opts.spend.usd } } : {}) } }))
   const runs: { argv: readonly string[]; env?: Record<string, string> }[] = []
   const helper: string[][] = []
   on('process.run', (_, e) => {
@@ -564,4 +564,58 @@ test('a Copilot worker reaches the toolbox through the bridge, under a Claude wo
   const status = String((await $.tool.call({ tool: 'mcp__jobdesk__job_status' })).result)
   expect(status).toContain('found [credential JIRA_TOKEN] in .env')
   expect(status).not.toContain('s3cr3t-value')
+})
+
+test('spend limits: the leader tracks Claude and Copilot spend and delegates by it', async ($, on) => {
+  const config = { budgets: { claude: { daily: 25, monthly: 400 }, copilot: { monthly: 300 }, switchAt: 0.7 } }
+  const spend = { usd: 0 }
+  const day = (() => {
+    const d = new Date(1_000)
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+  })()
+  // An earlier session today already spent $10 on Claude: the ledger in the store.
+  const store: Record<string, unknown> = { spend: { days: { [day]: { claude: 10 } }, seen: {} } }
+  const { spawns } = world(on, { '/home/me/.claude/jobdesk/config.json': JSON.stringify(config) }, { ownClock: true, spend, store })
+  const clock = mock.clock(on, { now: 1_000 })
+  const said: string[] = []
+  on('prompt.submit', (_, e) => {
+    said.push(String(e.text))
+    return { drop: 'the test has no leader turn' }
+  })
+  const spawned: (readonly string[])[] = []
+  on('process.spawn', async function* (_, e) {
+    spawned.push(e.argv)
+    yield { stream: 'stdout' as const, text: '<job-done>done</job-done>\nTotal usage est: 2 Premium requests\n' }
+    return { value: { code: 0, signal: null } }
+  })
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+
+  // With room left, a job goes to Claude.
+  expect(String((await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'investigation', title: 'A', task: 'a' })).result)).not.toContain('Copilot')
+  expect(spawns).toHaveLength(1)
+
+  // This session spends $8 more: $18 of $25 today is past 70%, so the next job goes to Copilot.
+  spend.usd = 8
+  await clock.advance(3_000)
+  const status = String((await $.tool.call({ tool: 'mcp__jobdesk__job_status' })).result)
+  expect(status).toContain('claude $18 of $25 today, $18 of $400 this month · near its limit')
+  expect(status).toContain('→ a job with runner auto goes to copilot')
+  const second = String((await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'investigation', title: 'B', task: 'b', runner: 'claude' })).result)
+  expect(second).toContain('started on Copilot')
+  expect(second).toContain('Budget: claude $18 of $25 today')
+  expect(spawned).toHaveLength(1)
+  for (let i = 0; i < 20 && !String((await $.tool.call({ tool: 'mcp__jobdesk__job_status' })).result).includes('copilot $0.08'); i++) await clock.advance(10)
+  // Copilot's run cost its two premium requests.
+  expect(String((await $.tool.call({ tool: 'mcp__jobdesk__job_status' })).result)).toContain('copilot $0.08 of $300 this month')
+  expect(said.join('\n')).toContain('(investigation, Copilot) "B" is done')
+
+  // The owner asked for Claude anyway: force runs it there.
+  await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'investigation', title: 'C', task: 'c', runner: 'claude', force: true })
+  expect(spawns).toHaveLength(2)
+
+  // The owner corrects today's figure from the dashboard: Claude has room again.
+  await $.command.run({ command: 'budget', args: 'spent claude today 5' })
+  const shown = String((await $.command.run({ command: 'budget', args: '' })).text)
+  expect(shown).toContain('claude $5 of $25 today')
+  expect(shown).toContain('goes to claude')
 })

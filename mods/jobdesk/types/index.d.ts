@@ -135,6 +135,8 @@ export type Job = {
   /** Shell operations the job's workers ran, by shape, and toolbox tools they called. */
   ops?: Record<string, OpCount>
   toolsUsed?: Record<string, number>
+  /** What its runs cost so far, estimated, in US dollars. */
+  cost?: number
   /** Set when the job was restored from an earlier session. */
   restored?: boolean
   /** A retro job: the records it covers, its proposals and the owner's picks. */
@@ -165,6 +167,8 @@ export type RetroRecord = {
   fallbacks: number
   ops?: Record<string, OpCount>
   toolsUsed?: Record<string, number>
+  /** What the job's runs cost, estimated, in US dollars. */
+  cost?: number
   endedAt: number
 }
 
@@ -190,8 +194,35 @@ export type Creds = { backend: string; names: string[]; policy: Record<string, C
 /** The leader's loop as jobdesk sees it, for idle compaction. */
 export type Leader = { isBusy: boolean; lastActive: number; compactedAt?: number; tokensBefore?: number; tokensAfter?: number; isCompactedSinceActive?: boolean }
 
+/** The developer's spend limits (from their config) and the ledger of what each runner spent. */
+export type Runner = 'claude' | 'copilot'
+
+/** One runner's limits in US dollars. `switchAt`: the share of a limit at which jobs go to the other runner. */
+export type Limits = { daily?: number; monthly?: number; switchAt?: number }
+export type CopilotLimits = Limits & {
+  /** What one premium request costs (default 0.04). */
+  premiumRequestUsd?: number
+  /** A run's cost when its output names no premium requests (default: one request). */
+  perRunUsd?: number
+}
+
+/** `budgets` in ~/.claude/jobdesk/config.json: each developer's own. A runner left out is not offered as a fallback. */
+export type BudgetConfig = {
+  claude?: Limits
+  copilot?: CopilotLimits
+  /** The default share for both runners (0.8). */
+  switchAt?: number
+  /** The runner a job goes to while both are within their limits (claude). */
+  prefer?: Runner
+}
+
+/** Spend by local day, per runner, kept across sessions and projects. `seen`: the session totals already counted. */
+export type Ledger = { days: Record<string, Partial<Record<Runner, number>>>; seen: Record<string, number> }
+
+export type Budget = { cfg?: BudgetConfig; ledger: Ledger }
+
 declare module 'claude-code' {
   interface PluginState {
-    jobdesk: { jobs: Shaped<Job[]>; log: LogEntry[]; queue: RetroRecord[]; workflows: Workflows; toolbox: Toolbox; leader: Leader; creds: Creds }
+    jobdesk: { jobs: Shaped<Job[]>; log: LogEntry[]; queue: RetroRecord[]; workflows: Workflows; toolbox: Toolbox; leader: Leader; creds: Creds; budget: Budget }
   }
 }
