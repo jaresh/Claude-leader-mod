@@ -166,3 +166,39 @@ export function knowledgeOf(text: string): string | undefined {
   const body = m?.[1]?.trim()
   return body ? `${body}\n` : undefined
 }
+
+/** The heading under which accepted worker facts are kept in knowledge.md. */
+export const LEARNED = '## Learned'
+
+/**
+ * knowledge.md after a retro's accepted facts: each `add` line becomes a bullet
+ * under the Learned heading (created at the end when missing), unless the same
+ * bullet is there; each `remove` bullet is dropped from that section only.
+ */
+export function applyKnowledge(md: string, ops: { add: string[]; remove: string[] }): string {
+  const out = md.trim() ? md.replace(/\s+$/, '').split('\n') : []
+  const isBullet = (l: string) => l.startsWith('- ')
+  const sectionEnd = (at: number) => {
+    let end = at + 1
+    while (end < out.length && !out[end]!.startsWith('## ')) end++
+    return end
+  }
+  let at = out.indexOf(LEARNED)
+  if (at >= 0) {
+    const end = sectionEnd(at)
+    for (let i = end - 1; i > at; i--) if (isBullet(out[i]!) && ops.remove.includes(out[i]!.slice(2))) out.splice(i, 1)
+  }
+  const have = at >= 0 ? out.slice(at + 1, sectionEnd(at)).filter(isBullet).map(l => l.slice(2)) : []
+  const fresh = [...new Set(ops.add.map(t => t.trim()).filter(t => t && !have.includes(t)))]
+  if (fresh.length) {
+    if (at < 0) {
+      out.push('', LEARNED, '')
+      at = out.length - 2
+    }
+    let pos = sectionEnd(at)
+    while (pos > at + 1 && out[pos - 1]!.trim() === '') pos--
+    out.splice(pos, 0, ...fresh.map(t => `- ${t}`))
+  }
+  while (out.length && out.at(-1) === '') out.pop()
+  return `${out.join('\n')}\n`
+}

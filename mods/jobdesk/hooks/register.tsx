@@ -7,7 +7,7 @@ import type { Ledger, Runner } from './budget'
 import { hostOf, mayUse, redact, touchesStore } from './credentials'
 import { leadSettings } from './leader'
 import type { LeadSettings } from './leader'
-import { isProjectName, knowledgeOf, mergeWorkflows, onboardingTask, parseProject, projectJson, projectName, PROJECTS_DIR, projectSection, scanFacts, toolPrefix, withFacts } from './projects'
+import { applyKnowledge, isProjectName, knowledgeOf, mergeWorkflows, onboardingTask, parseProject, projectJson, projectName, PROJECTS_DIR, projectSection, scanFacts, toolPrefix, withFacts } from './projects'
 import { describeOutcome, firstPr, outcomeOf, WATCH_FOR } from './outcome'
 import type { BranchFacts } from './outcome'
 import { busy, parseSlots, readiness, slotsFor } from './queue'
@@ -161,6 +161,7 @@ Rules:
   <job-input type="plan-approval|review">what the owner must decide, short: the plan or the summary of what to review, then the options</job-input>
 - If you are blocked on something only the owner knows, end with <job-input type="question">your question, then the options</job-input>.
 ${OPTIONS_RULE}
+- When you learned something about this project that the next worker on it would need (where something lives, a command that works, a pitfall you hit), add a <knowledge-note> to your final message, before its closing block: up to three lines, one fact each, starting with "- ". Facts only, not how to work. Leave it out when you learned nothing new.
 - When the last phase of the job is finished, end with <job-done>a short summary of the outcome</job-done>.
 - Never push, open PRs, comment on GitHub or contact any outside service. Those need the owner.
 - In read-only phases you may read, search and run read-only commands, but not edit files.
@@ -175,6 +176,7 @@ Look for patterns across jobs, for example:
 - jobs that failed or were cancelled, and why; long waits on the owner; phases that never add anything;
 - how Copilot jobs went next to Claude jobs;
 - what became of the work (the outcome of each record): merged and how soon, CI on its PR, a revert. Merged with no follow-up is the best evidence of what works. A record whose outcome is not final may still change, and a job never merged is not failed by that alone: the owner may have taken the work another way.
+- the facts workers reported about the project (each record's "learned"): these are proposed for the project's knowledge file, see knowledge below.
 
 Rules:
 - Call ${T('job_progress')} at the start of each phase (Gather, Analyse) with a one-line note. You may read the repository, read-only.
@@ -189,6 +191,8 @@ Rules:
   {"type":"tool","layer":"project" or "personal","tool":{"name":"snake_case","description":"…","system":"github|jira|…","access":"read" or "write","params":[{"name":"pr","description":"…"}],"run":"bash using \"$1\", \"$2\" … in params order","needs":["ENV_VAR"]}}
     Or an http tool, for a service API: {"name":…,"type":"http","access":"read","category":"data","request":{"method":"GET","url":"\${SERVICE_URL}/items/{id}","auth":"bearer:\${SERVICE_TOKEN}"},"pick":"jq filter","params":[…]}
     A tool for an operation workers repeat (see "Repeated operations"), so they call it next time instead of working it out again. Check the toolbox first: do not propose what a tool already does. "project" when it helps everyone on this repo; "personal" when it depends on the owner's own setup. Never put a secret in "run": name the variable in "needs". "write" for anything that changes something outside the machine.
+  {"type":"knowledge","text":"one fact, one line"}
+    A fact for the project's knowledge.md (where something lives, a command that works, a pitfall), taken from a record's "learned" or from your own reading of the repository. Only for a project's retro. Skip any fact the knowledge file already has (it is given below), and facts that are only how to work. A few per retro at most. A fact that is wrong or stale: the same object with "remove": true, its text being the fact as the knowledge file words it.
   {"type":"auto-gate","kind":"<kind>","phase":"<the gate's phase name>"}
     jobdesk then approves that gate by itself with the worker's recommended option, without asking the owner. Only for a gate the owner approved as recommended every time it was asked, at least 3 times, and never sent back (see "Gates"). Never for a question.
   Each also has "title" (a few words), "why" (one or two sentences naming the pattern), "evidence" (job numbers) and "recommended" (true when you would apply it).
@@ -863,6 +867,8 @@ async function spawnRun($: $, next: Job, prompt: string, forkOf?: string, handof
 async function finishRun($: $, job: Job, outcome: 'completed' | 'failed' | 'stopped', text: string): Promise<string | undefined> {
   const parsed = parseReport(text)
   const now = await $.clock.now()
+  // The facts a worker reported wait on the job for the next retro of its project.
+  if (parsed.learned.length) await patch($, job.id, j => ({ ...j, learned: [...new Set([...(j.learned ?? []), ...parsed.learned])].slice(-12) }))
   const changes = job.worktree ? await changesIn($, job.worktree) : ''
   if (parsed.done !== undefined && job.kind !== 'retro') {
     await patch($, job.id, j => ({ ...j, status: 'done', result: parsed.done, phase: j.phases.length }))
@@ -1293,6 +1299,7 @@ ${JSON.stringify(kindsOf(wf), null, 1)}
 
 Guidance now in use:
 ${JSON.stringify(wf.guidance ?? {}, null, 1)}
+${project ? `\nThe project's knowledge file now (its "## Learned" facts are the ones jobdesk added; skip facts it already has):\n${(await read($, projects))[project]?.knowledge ?? '(none yet)'}\n` : ''}
 
 Gates: how the owner answered each, by kind and phase (asRecommended: approved with the recommended option, no note of their own):
 ${JSON.stringify(gateStats(records), null, 1)}
@@ -1335,6 +1342,14 @@ async function applyRetro($: $, job: Job, note: string): Promise<string> {
         for (const tool of tools) file = upsertTool(file, tool)
         await $.fs.write(path, `${JSON.stringify(file, null, 2)}\n`)
         written.push(layer === 'project' && p ? `projects/${p.name}/tools.json` : `${LOCAL}/tools.json`)
+      }
+      // Accepted facts go into the project's knowledge.md, under its Learned heading.
+      const facts = applied.filter(x => x.type === 'knowledge' && x.text)
+      if (p && p.knowledge !== undefined && facts.length) {
+        const md = applyKnowledge(p.knowledge, { add: facts.filter(f => !f.remove).map(f => f.text!), remove: facts.filter(f => f.remove).map(f => f.text!) })
+        await $.fs.write(`${await projectDir($, p.name)}/knowledge.md`, md)
+        await update($, projects, all => ({ ...all, [p.name]: { ...all[p.name]!, knowledge: md } }))
+        written.push(`projects/${p.name}/knowledge.md`)
       }
       if (p) {
         await $.fs.write(`${await projectDir($, p.name)}/workflows.json`, `${JSON.stringify(next, null, 2)}\n`)

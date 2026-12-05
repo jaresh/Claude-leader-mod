@@ -284,6 +284,7 @@ Every job that finishes (done, failed or cancelled) joins a retro queue. jobdesk
 - how many rounds each gate took;
 - every answer you gave: the option you picked, and your own words;
 - tool calls the guard blocked, the workers' notes, and fallbacks from a fork to a fresh worker.
+- what the workers learned about the project: a worker that finds a fact the next one would need (where something lives, a command that works, a pitfall) adds up to three lines in a `<knowledge-note>`. They are facts, not instructions, and the retro may propose them for the project's `knowledge.md`, under a Learned heading, where you accept or drop them.
 - what became of the job's branch: merged and how soon, the CI result on its PR, and whether a later commit reverted it. jobdesk reads git and gh for each finished code job at start and hourly, for 30 days after it ended, and never changes anything to find out. A merge with no revert is the best evidence of what works.
 
 The queue is kept per project in the mod's store, so it builds up across sessions. The pane shows `↻ retro N queued` with a **Run retro** button.
@@ -295,7 +296,8 @@ When you want a retro, press that button, type `/retro`, or ask the leader (`ret
   - **workflow**: a kind's new phase list, or a new kind;
   - **worker guidance**: a rule for all workers or for one kind;
   - **leader guidance**: a rule for how the leader splits, words or routes jobs;
-  - **tool**: a new toolbox tool for an operation the workers repeat (see below).
+  - **tool**: a new toolbox tool for an operation the workers repeat (see below);
+  - **knowledge**: a fact for a project's `knowledge.md`, or a stale one to drop (project retros only).
 - At the Proposals gate you accept or reject each proposal. The recommended ones start accepted. You can also type a comment to have the agent rework them.
 - **Apply** is done by the mod, not by the agent. It writes the accepted changes into the leader's folder: the project's `projects/<name>/workflows.json` (and `tools.json`), and lessons for the leader to `local/workflows.json`. They're yours to read and edit; none of it is committed.
   - Workflow changes apply to new jobs.

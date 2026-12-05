@@ -4,7 +4,7 @@
 
 import { expect, test } from 'claude-code/testing'
 
-import { applyProposals, autoGateFor, chain, choices, parseAsk, parseProposals, pickOf, proposalLine, recordOf } from './hooks/decide'
+import { applyProposals, autoGateFor, chain, choices, parseAsk, parseLearned, parseProposals, parseReport, pickOf, proposalLine, recordOf } from './hooks/decide'
 
 const opt = (attrs: string, text: string) => `<option${attrs}>${text}</option>`
 
@@ -211,4 +211,26 @@ test('a retro can drop a rule that no longer helps, as readily as it adds one', 
   const job = { id: 1, kind: 'retro', title: '', task: '', phases: [], phase: 0, status: 'needs-input' as const, startedAt: 0, updatedAt: 0, proposals, picks: {} }
   const { next } = applyProposals(wf, {}, job, 1)
   expect(next.guidance).toEqual({ worker: { implementation: ['name the module'], all: [] }, leader: ['keep tasks short'] })
+})
+
+test("a worker's knowledge notes: up to three facts, a dash optional, no repeats, each cut to size; they travel with the report", () => {
+  const got = parseReport('Done.\n<knowledge-note>\n- Prices are in billing/prices.go\nTests run with make test\n- Prices are in billing/prices.go\n</knowledge-note>\n<knowledge-note>\n- a\n- b\n</knowledge-note>\n<job-done>ok</job-done>')
+  expect([got.learned, got.done]).toEqual([['Prices are in billing/prices.go', 'Tests run with make test', 'a'], 'ok'])
+  expect(parseReport('<job-done>ok</job-done>').learned).toEqual([])
+  expect(parseLearned(`<knowledge-note>${'x'.repeat(300)}</knowledge-note>`)[0]!.length).toBe(200)
+})
+
+test("a retro's knowledge proposals: one fact per line, or a removal; they never change the workflows", () => {
+  const proposals = parseProposals(
+    block([
+      { type: 'knowledge', text: 'Prices are\nin billing/prices.go', title: 'prices', why: 'w', evidence: [1], recommended: true },
+      { type: 'knowledge', text: '   ', title: 'empty', why: 'w', evidence: [1], recommended: true },
+      { type: 'knowledge', text: 'Old path: lib/prices.go', remove: true, title: 'stale', why: 'w', evidence: [2], recommended: true },
+    ]),
+  )!
+  expect(proposals.map(proposalLine)).toEqual(['knowledge: Prices are in billing/prices.go', 'drop from knowledge: Old path: lib/prices.go'])
+  const job = { id: 9, kind: 'retro', title: '', task: '', phases: [], phase: 0, status: 'needs-input' as const, startedAt: 0, updatedAt: 0, proposals, picks: {}, retroOf: [1, 2] }
+  const { next, applied } = applyProposals({}, {}, job, 5)
+  expect([applied.length, next.kinds, next.guidance]).toEqual([2, undefined, undefined])
+  expect(next.retros!.at(-1)!.applied.map(a => a.type)).toEqual(['knowledge', 'knowledge'])
 })

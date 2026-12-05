@@ -96,7 +96,7 @@ export type OpCount = { n: number; example: string }
 /** A change a retro proposes; the owner accepts or rejects each one. */
 export type Proposal = {
   id: string
-  type: 'workflow' | 'worker-guidance' | 'leader-guidance' | 'tool' | 'auto-gate'
+  type: 'workflow' | 'worker-guidance' | 'leader-guidance' | 'tool' | 'auto-gate' | 'knowledge'
   title: string
   why: string
   /** The job numbers that show the pattern. */
@@ -162,6 +162,8 @@ export type Job = {
   note?: string
   /** The latest few notes, for the retro. */
   notes?: string[]
+  /** Facts a worker reported about the project (<knowledge-note>), for the retro to propose into knowledge.md. */
+  learned?: string[]
   result?: string
   startedAt: number
   updatedAt: number
@@ -237,6 +239,8 @@ export type RetroRecord = {
   answers: Answer[]
   blocked: string[]
   notes: string[]
+  /** Facts the workers reported about the project, for the retro. */
+  learned?: string[]
   fallbacks: number
   ops?: Record<string, OpCount>
   toolsUsed?: Record<string, number>

@@ -1064,6 +1064,20 @@ test("a retro on a project's jobs writes what it learns into that project", asyn
   expect(spawns.at(-1)!.prompt).toContain('- run make test before saying done')
 })
 
+test("what a worker learned about its project goes to that project's retro, and an accepted fact lands in its knowledge file", async ($, on) => {
+  const { spawns, writes } = world(on, appProject())
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'investigation', title: 'Prices', task: 'where are prices?', project: 'app', runner: 'claude' })
+  await $.agent.report(report('a1', 'Found them.\n<knowledge-note>\n- Prices are in billing/prices.go\n</knowledge-note>\n<job-done>prices are in billing/prices.go</job-done>'))
+  await $.tool.call({ tool: 'mcp__jobdesk__retro_run', project: 'app' })
+  expect(spawns.at(-1)!.prompt).toContain('Prices are in billing/prices.go')
+  expect(spawns.at(-1)!.prompt).toContain('Invoices live in billing/.')
+  const proposals = [{ type: 'knowledge', text: 'Prices are in billing/prices.go', recommended: true, title: 'prices', why: 'a worker found them', evidence: [1] }]
+  await $.agent.report(report(`a${spawns.length}`, `<retro-proposals>${JSON.stringify(proposals)}</retro-proposals>\n<job-input type="review">one fact</job-input>`))
+  await $.tool.call({ tool: 'mcp__jobdesk__job_answer', job: 2, decision: 'approve' })
+  expect(writes.find(w => w.path === '/repo/projects/app/knowledge.md')!.text).toBe('# app\nInvoices live in billing/.\n\n## Learned\n- Prices are in billing/prices.go\n')
+})
+
 test('outside its repo the leader is off: no tools, no pane, no model change; only the credential guard stays', async ($, on) => {
   const { tools } = world(on, {}, { cwd: '/work/other' })
   const sent: string[] = []

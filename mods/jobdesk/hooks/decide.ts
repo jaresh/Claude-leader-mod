@@ -99,6 +99,7 @@ export function recordOf(job: Job): RetroRecord {
     answers: job.answers ?? [],
     blocked: job.blocked ?? [],
     notes: job.notes ?? [],
+    ...(job.learned?.length ? { learned: job.learned } : {}),
     fallbacks: job.fallbacks ?? 0,
     ops: job.ops,
     toolsUsed: job.toolsUsed,
@@ -143,7 +144,7 @@ export function parseProposals(text: string): Proposal[] | undefined {
   raw.slice(0, 8).forEach((r, i) => {
     const p = r as Record<string, unknown>
     const type = p?.type
-    if (type !== 'workflow' && type !== 'worker-guidance' && type !== 'leader-guidance' && type !== 'tool' && type !== 'auto-gate') return
+    if (type !== 'workflow' && type !== 'worker-guidance' && type !== 'leader-guidance' && type !== 'tool' && type !== 'auto-gate' && type !== 'knowledge') return
     const base: Proposal = {
       id: `p${i + 1}`,
       type,
@@ -167,7 +168,8 @@ export function parseProposals(text: string): Proposal[] | undefined {
       if (!phases || !KIND_NAME.test(kind) || kind === 'retro') return
       out.push({ ...base, kind, phases, ...(typeof p.about === 'string' ? { about: p.about.slice(0, 120) } : {}) })
     } else {
-      const text = String(p.text ?? '').trim().slice(0, 400)
+      // A knowledge fact is one line: a worker's note as the retro words it.
+      const text = String(p.text ?? '').replace(/\s+/g, ' ').trim().slice(0, type === 'knowledge' ? 200 : 400)
       if (!text) return
       out.push({ ...base, text, ...(type === 'worker-guidance' ? { scope: String(p.scope ?? 'all') } : {}), ...(p.remove === true ? { remove: true } : {}) })
     }
@@ -231,6 +233,7 @@ export function applyProposals(
   const rejected = all.filter(p => !applied.includes(p))
   for (const p of applied) {
     if (p.type === 'tool') continue // a tool goes to its layer's tools.json: see register.tsx
+    if (p.type === 'knowledge') continue // a fact goes into the project's knowledge.md: see register.tsx
     // parseProposals checked each proposal's fields, so they are there.
     if (p.type === 'auto-gate') {
       const rule: AutoGate = { kind: p.kind!, phase: p.phase!, why: p.why, retro: job.id, at }
@@ -271,6 +274,7 @@ export function proposalLine(p: Proposal): string {
   }
   if (p.type === 'workflow') return `${p.kind}: ${p.phases!.map(ph => ph.name + (ph.gate ? '⏸' : '') + (ph.readOnly ? '(ro)' : '') + (ph.model ? `[${ph.model}]` : '')).join(' → ')}`
   if (p.type === 'auto-gate') return `auto-approve ${p.kind} at ${p.phase} with the worker's recommended option`
+  if (p.type === 'knowledge') return `${p.remove ? 'drop from knowledge' : 'knowledge'}: ${p.text}`
   if (p.type === 'worker-guidance') return `${p.remove ? 'drop for ' : ''}workers (${p.scope}): ${p.text}`
   return `${p.remove ? 'drop for the ' : ''}leader: ${p.text}`
 }
@@ -290,14 +294,30 @@ export function chain(job: Job): string {
     .join(' → ')
 }
 
-/** What a worker's final text asks or says: a <job-input> gate or question, or <job-done>. */
-export function parseReport(text: string): { ask?: { type: AskType; text: string; options: Option[] }; done?: string } {
+/**
+ * The facts a worker reports about its project in `<knowledge-note>` blocks:
+ * one per line, a leading "- " optional. At most three, each cut to size, no repeats.
+ */
+export function parseLearned(text: string): string[] {
+  const out: string[] = []
+  for (const m of text.matchAll(/<knowledge-note>([\s\S]*?)<\/knowledge-note>/g)) {
+    for (const line of (m[1] ?? '').split('\n')) {
+      const fact = line.replace(/^\s*-\s*/, '').replace(/\s+/g, ' ').trim().slice(0, 200)
+      if (fact && !out.includes(fact)) out.push(fact)
+    }
+  }
+  return out.slice(0, 3)
+}
+
+/** What a worker's final text asks or says: a <job-input> gate or question, or <job-done>, and any facts it learned. */
+export function parseReport(text: string): { ask?: { type: AskType; text: string; options: Option[] }; done?: string; learned: string[] } {
+  const learned = parseLearned(text)
   const input = /<job-input(?:\s+type="([a-z-]+)")?\s*>([\s\S]*?)<\/job-input>/.exec(text)
   if (input) {
     const type = (['plan-approval', 'review', 'question'] as const).find(t => t === input[1]) ?? 'question'
-    return { ask: { type, ...parseAsk(input[2] ?? '') } }
+    return { ask: { type, ...parseAsk(input[2] ?? '') }, learned }
   }
   const done = /<job-done>([\s\S]*?)<\/job-done>/.exec(text)
-  if (done) return { done: (done[1] ?? '').trim() }
-  return {}
+  if (done) return { done: (done[1] ?? '').trim(), learned }
+  return { learned }
 }

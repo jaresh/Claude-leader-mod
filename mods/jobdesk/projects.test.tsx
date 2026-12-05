@@ -3,7 +3,7 @@
 
 import { expect, test } from 'claude-code/testing'
 
-import { aboutOf, isProjectName, knowledgeOf, mergeWorkflows, onboardingTask, parseProject, projectJson, projectName, projectSection, scanFacts, toolPrefix, withFacts } from './hooks/projects'
+import { applyKnowledge, aboutOf, isProjectName, knowledgeOf, mergeWorkflows, onboardingTask, parseProject, projectJson, projectName, projectSection, scanFacts, toolPrefix, withFacts } from './hooks/projects'
 
 const scan = (files: Record<string, string>) => scanFacts(Object.keys(files), n => files[n])
 
@@ -86,4 +86,18 @@ test('what a worker on a project reads first, and the knowledge an onboarding jo
   expect(knowledgeOf('draft:\n<project-knowledge>\n# app\nIt sends invoices.\n</project-knowledge>\n<job-input type="review">ok</job-input>')).toBe('# app\nIt sends invoices.\n')
   expect(knowledgeOf('<project-knowledge>   </project-knowledge>')).toBeUndefined()
   expect(knowledgeOf('no block')).toBeUndefined()
+})
+
+test('accepted facts go under a Learned heading in knowledge.md: made when missing, never repeated, and a dropped one leaves the rest of the file', () => {
+  const base = '# app\nInvoices live in billing/.\n'
+  const one = applyKnowledge(base, { add: ['Prices are in billing/prices.go', 'Prices are in billing/prices.go'], remove: [] })
+  expect(one).toBe('# app\nInvoices live in billing/.\n\n## Learned\n- Prices are in billing/prices.go\n')
+  const two = applyKnowledge(one, { add: ['Tests run with make test', 'Prices are in billing/prices.go'], remove: [] })
+  expect(two).toBe('# app\nInvoices live in billing/.\n\n## Learned\n- Prices are in billing/prices.go\n- Tests run with make test\n')
+  // Only a bullet under Learned is dropped: the same words elsewhere stay.
+  const three = applyKnowledge(two, { add: [], remove: ['Prices are in billing/prices.go', 'Invoices live in billing/.'] })
+  expect(three).toBe('# app\nInvoices live in billing/.\n\n## Learned\n- Tests run with make test\n')
+  // A section after Learned is kept as it is, and a new fact goes in before it.
+  const more = applyKnowledge('# app\n\n## Learned\n- old fact\n\n## Commands\n- make test\n', { add: ['new fact'], remove: ['old fact'] })
+  expect(more).toBe('# app\n\n## Learned\n- new fact\n\n## Commands\n- make test\n')
 })

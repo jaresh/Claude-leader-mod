@@ -46,8 +46,8 @@ test("a worker's final text: a gate with its options, a question, or done", () =
   ])
   expect(parseReport('<job-input>What next?</job-input>').ask?.type).toBe('question')
   expect(parseReport('<job-input type="bogus">x</job-input>').ask?.type).toBe('question')
-  expect(parseReport('<job-done>  all good </job-done>')).toEqual({ done: 'all good' })
-  expect(parseReport('no markers')).toEqual({})
+  expect(parseReport('<job-done>  all good </job-done>')).toEqual({ done: 'all good', learned: [] })
+  expect(parseReport('no markers')).toEqual({ learned: [] })
   const phases = [{ name: 'Plan', gate: 'plan-approval' as const }, { name: 'Build' }, { name: 'Review', gate: 'review' as const }]
   const job = { id: 1, kind: 'implementation', title: '', task: '', phases, phase: 1, status: 'running' as const, startedAt: 0, updatedAt: 0 }
   expect(chain(job)).toBe('Plan ✓ → Build ◐ → Review ◐')
