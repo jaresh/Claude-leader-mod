@@ -53,6 +53,8 @@ const IDLE = { minutes: 5, minTokens: 40_000 }
 // The leader's own model and its context ceiling: it only dispatches and relays, so a small, cheap model does,
 // and a context kept under the ceiling (compacted early) keeps every request cheap.
 const LEAD = { model: 'claude-haiku-5-5', maxTokens: 100_000 }
+// A worker past this many tokens of context is not forked for its next run: a fresh one starts with a short handoff.
+const FORK = { maxTokens: 80_000 }
 
 async function addLog($: EngineInterface, kind: LogEntry['kind'], text: string, job?: number): Promise<void> {
   const at = await $.clock.now()
@@ -214,12 +216,14 @@ function toolList(tb: Toolbox, named: (tool: string) => string = T): string {
 }
 
 function firstPrompt(job: Job, wf: Workflows, tb?: Toolbox, named?: (tool: string) => string): string {
-  return `Job #${job.id} (${job.kind}): ${job.title}
+  // The parts every job of a kind shares come first and the job's own last, so the prompt cache serves the start.
+  const shared = `${tb ? toolList(tb, named) : ''}${lessons(job, wf)}`.trim()
+  return `${shared ? `${shared}\n\n` : ''}Job #${job.id} (${job.kind}): ${job.title}
 
 Task:
 ${job.task}
 
-${describeRun(job)}${lessons(job, wf)}${tb ? toolList(tb, named) : ''}`
+${describeRun(job)}`
 }
 
 type $ = EngineInterface
@@ -1128,10 +1132,15 @@ export async function answerJob($: $, id: number, decision: Decision, text = '',
   const handoff = `\n- ${job.ask.type} asked of the owner: ${job.ask.text}\n- The owner's decision: ${decision}${said ? `: ${said.replace(/\n/g, ' ')}` : ''}`
   await addLog($, 'answer', `${auto ? '⏩ auto-gate' : 'owner'}: ${picked ? `“${picked.label}”` : decision}${text.trim() ? ` · ${text.trim().slice(0, 60)}` : ''}`, id)
   // A job from an earlier session has no worker left to fork: a fresh one starts with the handoff.
-  const forkOf = job.restored ? undefined : job.agentId
+  // So does one whose worker's context grew large: re-sending it all would cost more than a short handoff.
+  const size = job.agentId ? ((await $.agent.list().catch(() => [])).find(a => a.id === job.agentId)?.tokenCount ?? 0) : 0
+  const tooBig = FORK.maxTokens > 0 && size > FORK.maxTokens
+  if (tooBig) await addLog($, 'note', `fresh worker: the last one held ${k(size)} tokens`, id)
+  const forkOf = job.restored || tooBig ? undefined : job.agentId
   const resumed = job.restored ? { ...next, restored: undefined, session: undefined } : next
   if (job.restored) await update($, jobs, list => list.map(j => (j.id === id ? { ...j, restored: undefined } : j)))
-  const started = await spawnRun($, resumed, job.restored ? `${handoff}\n\n${prompt}` : prompt, forkOf, handoff)
+  // Without a fork, the fresh worker's first prompt carries the handoff under its heading.
+  const started = await spawnRun($, resumed, job.restored ? `${handoff}\n\n${prompt}` : prompt, forkOf, forkOf ? handoff : `\n\nEarlier runs of this job, in short:${handoff}`)
   return `${decision === 'approve' ? 'Approved' : 'Sent'} for job #${id}. ${started}`
 }
 
@@ -1325,6 +1334,7 @@ export const register: Register = (on, options) => {
   if (typeof options?.idleCompactMinTokens === 'number') IDLE.minTokens = options.idleCompactMinTokens
   if (typeof options?.leaderModel === 'string') LEAD.model = options.leaderModel.trim()
   if (typeof options?.leaderMaxTokens === 'number') LEAD.maxTokens = options.leaderMaxTokens
+  if (typeof options?.forkMaxTokens === 'number') FORK.maxTokens = options.forkMaxTokens
   if (typeof options?.copilotCommand === 'string' && options.copilotCommand.trim()) COPILOT.command = options.copilotCommand
   if (typeof options?.copilotModel === 'string' && options.copilotModel.trim()) COPILOT.model = options.copilotModel
   on('session.start', async ($, e, next) => {

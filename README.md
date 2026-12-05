@@ -219,6 +219,12 @@ The built-in kinds are data (`KINDS` in `mods/jobdesk/hooks/register.tsx`). A re
   - `/jobs clean` removes the worktrees of ended jobs and keeps their branches. A worktree with uncommitted work is kept.
   - `"worktrees": false` in your config runs jobs in the repo itself.
 
+### Fewer tokens
+
+- **Haiku leader, short status.** See [A stateless leader](#a-stateless-leader).
+- **Prompt cache.** A worker's first prompt starts with what every job of its kind shares (the toolbox list, lessons from retros) and ends with the job's own text, so the cached prefix is reused across jobs.
+- **Fork or start fresh.** After a gate, a worker continues as a fork, which keeps its conversation. A worker holding more than `forkMaxTokens` (80k by default) is replaced by a fresh one with a short handoff, which costs less than re-sending its whole context.
+
 ### Retro queue
 
 Every job that finishes (done, failed or cancelled) joins a retro queue. jobdesk writes the record itself from what it tracked, so workers report nothing extra:

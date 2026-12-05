@@ -161,7 +161,7 @@ test('workers may not push, and the leader can relay a cancel', async ($, on) =>
 })
 
 /** The engine beneath the mod, shared by the tests below: spawns and file writes are recorded. */
-function world(on: Parameters<Parameters<typeof test>[1]>[1], seed: Record<string, string> = {}, opts: { store?: Record<string, unknown>; ownClock?: boolean; creds?: Record<string, string>; stdout?: string; spend?: { usd: number }; context?: { tokens: number } } = {}) {
+function world(on: Parameters<Parameters<typeof test>[1]>[1], seed: Record<string, string> = {}, opts: { store?: Record<string, unknown>; ownClock?: boolean; creds?: Record<string, string>; stdout?: string; spend?: { usd: number }; context?: { tokens: number }; agentTokens?: number } = {}) {
   const spawns: { prompt: string; subagent_type?: string; parentAgentId?: string; description?: string }[] = []
   const writes: { path: string; text: string }[] = []
   const tools: string[] = []
@@ -192,7 +192,7 @@ function world(on: Parameters<Parameters<typeof test>[1]>[1], seed: Record<strin
     spawns.push({ ...e })
     return { model: 'test' }
   })
-  on('agent.list', () => ({ value: spawns.map((s, i) => ({ id: `a${i + 1}`, description: String(s.description) })) }))
+  on('agent.list', () => ({ value: spawns.map((s, i) => ({ id: `a${i + 1}`, description: String(s.description), tokenCount: opts.agentTokens ?? 1_000 })) }))
   on('tool.run', (_, e) =>
     e.tool === 'Agent'
       ? { result: { status: 'async_launched', agentId: `a${spawns.length}`, description: '', prompt: '', outputFile: '' } }
@@ -779,4 +779,17 @@ test('a job that changes code runs in a worktree and branch of its own; a read-o
   expect(String((spawns[0] as { cwd?: string }).cwd)).toMatch(/^\/home\/me\/\.claude\/jobdesk\/worktrees\/repo-job-1-/)
   expect((spawns[1] as { cwd?: string }).cwd).toBeUndefined()
   expect(runs.filter(r => r.argv.includes('worktree'))).toHaveLength(1)
+})
+
+test('a worker with a large context is not forked after a gate: a fresh one gets a short handoff', async ($, on) => {
+  const { spawns } = world(on, {}, { agentTokens: 120_000 })
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'investigation', title: 'Why', task: 'Find the cause', runner: 'claude' })
+  await $.agent.report(report('a1', '<job-input type="plan-approval">Plan: read logs\n<option recommended approve>Go</option></job-input>'))
+  await $.tool.call({ tool: 'mcp__jobdesk__job_answer', job: 1, option: 1 })
+  expect(spawns[1]!.subagent_type).toBe('jobdesk:worker')
+  expect(spawns[1]!.parentAgentId).toBeUndefined()
+  expect(spawns[1]!.prompt).toContain('Earlier runs of this job, in short:')
+  // Shared parts first: the toolbox and lessons would come before the job's own text.
+  expect(spawns[0]!.prompt.startsWith('Job #1')).toBe(true)
 })

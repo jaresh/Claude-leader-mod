@@ -39,6 +39,12 @@
       "title": "Leader context ceiling (tokens)",
       "description": "jobdesk compacts the leader at 80% of this, and a request over it goes to the session's model. 0 turns it off.",
       "default": 100000
+    },
+    "forkMaxTokens": {
+      "type": "number",
+      "title": "Worker fork limit (tokens)",
+      "description": "After a gate, a worker holding more context than this is not forked: a fresh worker continues with a short handoff. 0 always forks.",
+      "default": 80000
     }
   },
   "license": "MIT"
