@@ -1,0 +1,24 @@
+# The helper programs' tests: jobdesk-cred and jobdesk-bridge, standard library only.
+# The mods' own tests need Claude Code: run `claude plugin test mods/jobdesk` locally (see the README).
+name: test
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  helpers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: jobdesk-cred and jobdesk-bridge
+        run: python -W error::ResourceWarning -m unittest discover -s mods/jobdesk/tests -v
+      - name: fake-copilot parses
+        run: bash -n tools/fake-copilot
