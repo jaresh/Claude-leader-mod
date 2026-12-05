@@ -152,7 +152,7 @@ Each developer sets their own limits, and the leader delegates by them: when one
 {
   "budgets": {
     "claude":  { "daily": 25, "monthly": 400 },
-    "copilot": { "monthly": 300, "premiumRequestUsd": 0.04 },
+    "copilot": { "monthly": 300, "creditUsd": 0.01 },   // Copilot counts AI credits: 30,000 AIC = $300
     "switchAt": 0.7          // share of a limit at which jobs move to the other runner; per runner too
   }
 }
@@ -167,14 +167,23 @@ Each developer sets their own limits, and the leader delegates by them: when one
 - **Tracking.**
   - **Ledger:** spend is kept per day and per runner in jobdesk's store, shared by every session and project. Months sum their days.
   - **Claude:** every few seconds, jobdesk adds what the session's Claude Code cost estimate grew by. That covers the leader and its Claude workers.
-  - **Copilot:** each run adds its premium requests, read from the usage summary Copilot prints, times `premiumRequestUsd`. A run with no summary counts as one request, or as `perRunUsd`.
+  - **Copilot:** Copilot counts usage in AI credits (AIC), and jobdesk converts them to dollars at `creditUsd`, $0.01 by default, so 40,000 AIC is $400. Limits are in dollars.
+    - Each run adds the credits named in the usage summary Copilot prints.
+    - If the summary counts premium requests instead, they're priced at `premiumRequestUsd`, $0.04 by default.
+    - A run with no summary counts as one request, or as `perRunUsd`.
+    - Copilot's figures are shown in both units: `copilot $85 of $400 this month (8,500 of 40,000 AIC)`.
   - **Per job:** each job also records what its runs cost, and retros see it.
 - **These figures are estimates, not the bill.**
   - Claude Code prices its requests locally.
   - Claude usage outside jobdesk sessions isn't counted.
   - The wording of Copilot's usage summary wasn't checked against a real Copilot CLI.
-  - `/budget spent claude today 12.40` (or `copilot month 85`) sets a figure from the real dashboard. `/budget` shows where each runner stands; `/budget reload` re-reads the config.
-- **Where you see it.** The pane shows `$ budget claude $18.20/25 day $140/400 mo · copilot $85/300 mo · next job → copilot`. `job_status` gives the leader the same, and the leader is told to keep its own turns short when Claude is near its limit.
+  - `/budget spent claude today 12.40` sets a figure from the real dashboard. For Copilot, give the dashboard's credits: `/budget spent copilot month 8500 aic`. `/budget` shows where each runner stands; `/budget reload` re-reads the config.
+- **Where you see it.**
+  - **Status line:** both runners against their limits, `claude $18.20/25 day $140/400 mo ⚠ · copilot $85.00/300 mo`. ⚠ means past `switchAt`, ✖ means at the limit.
+  - **Pane:** the same, with which runner the next job goes to.
+  - **`job_status`:** both runners in full, AI credits included.
+  - The leader is told to keep its own turns short when Claude is near its limit.
+  - The config is re-read every minute, so a changed limit needs no restart.
 
 ### Job kinds
 

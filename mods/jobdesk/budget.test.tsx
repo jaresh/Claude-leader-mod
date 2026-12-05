@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { addSpend, copilotCost, dayKey, emptyLedger, newSpend, parseBudgets, route, setSpent, spent, standing } from './hooks/budget'
+import { addSpend, copilotCost, dayKey, describe, emptyLedger, newSpend, parseBudgets, route, setSpent, spent, standing, toUsd } from './hooks/budget'
 
 const NOW = new Date(2026, 4, 20, 15, 0).getTime()
 const DAY = 86_400_000
@@ -50,6 +50,17 @@ test('a runner near a limit hands jobs to the other; at its limit it takes none;
   expect(route('auto', false, claudeOnly, at(26), NOW).refused).toBeDefined()
   // No limits set at all: jobs go where asked.
   expect(route('copilot', false, undefined, at(1000), NOW)).toEqual({ runner: 'copilot' })
+})
+
+test('Copilot counts AI credits: 40,000 AIC is $400', () => {
+  const own = parseBudgets({ copilot: { monthly: 400 } })!
+  expect(copilotCost('Total usage est: 1,250 AI credits', own.copilot)).toEqual({ usd: 12.5, credits: 1250 })
+  expect(copilotCost('used 300 AIC', own.copilot)).toEqual({ usd: 3, credits: 300 })
+  expect(toUsd(40_000, 'aic', own.copilot)).toBe(400)
+  expect(toUsd(40, undefined, own.copilot)).toBe(40)
+  expect(toUsd(100, 'credits', { creditUsd: 0.02 })).toBe(2)
+  const l = addSpend(emptyLedger(), 'copilot', 85, NOW)
+  expect(describe(standing(own, l, 'copilot', NOW))).toBe('copilot $85 of $400 this month (8,500 of 40,000 AIC)')
 })
 
 test('a Copilot run costs its premium requests', () => {

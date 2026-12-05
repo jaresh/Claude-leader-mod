@@ -2,7 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
 import type { Answer, Ask, AskType, Budget, CredPolicy, Creds, Job, Kind, KindName, Layer, Leader, LogEntry, Option, RetroRecord, Toolbox, ToolDef, ToolFile, Workflows } from '../types'
-import { addSpend, copilotCost, describe, emptyLedger, newSpend, parseBudgets, route, RUNNERS, setSpent, standing } from './budget'
+import { addSpend, brief, copilotCost, describe, emptyLedger, newSpend, parseBudgets, route, RUNNERS, setSpent, standing, toUsd } from './budget'
 import type { Ledger, Runner } from './budget'
 import { bridgeConfig, COPILOT_PROTOCOL, copilotArgv, copilotEnv, phaseLine, sessionOf } from './copilot'
 import { afterGate, applyProposals, choices, parseAsk, parseProposals, pickOf, proposalLine, recordOf, segment } from './decide'
@@ -528,6 +528,7 @@ async function loadBudget($: $): Promise<void> {
   }
   const ledger = ((await $.store.get(SPEND_KEY).catch(() => undefined)) as Ledger | undefined) ?? emptyLedger()
   await update($, budget, b => ({ ...b, cfg, ledger }))
+  await refreshStatus($)
 }
 
 /** Changes the ledger in the store (re-read first: other sessions write it too) and here. */
@@ -536,6 +537,7 @@ async function changeLedger($: $, fn: (l: Ledger) => Ledger): Promise<Ledger> {
   const ledger = fn({ days: stored.days ?? {}, seen: stored.seen ?? {} })
   await $.store.set(SPEND_KEY, ledger)
   await update($, budget, b => ({ ...b, ledger }))
+  await refreshStatus($)
   return ledger
 }
 
@@ -559,8 +561,10 @@ async function countClaudeSpend($: $): Promise<void> {
 /** Where each runner stands, one line each, for the leader. */
 async function budgetText($: $): Promise<string> {
   const b = await read($, budget)
-  if (!b.cfg) return 'Spend limits: none set (budgets in ~/.claude/jobdesk/config.json); jobs go where asked.'
   const now = await $.clock.now()
+  if (!b.cfg) {
+    return `Spend limits: none set (budgets in ~/.claude/jobdesk/config.json); jobs go where asked.\n${RUNNERS.map(r => `  ${describe(standing({}, b.ledger, r, now))}`).join('\n')}`
+  }
   const next = route('auto', false, b.cfg, b.ledger, now)
   return `Spend limits (estimates):\n${RUNNERS.map(r => `  ${describe(standing(b.cfg!, b.ledger, r, now))}`).join('\n')}\n  → a job with runner auto goes to ${next.runner ?? 'none: no runner has budget left'}`
 }
@@ -572,7 +576,11 @@ async function refreshStatus($: $): Promise<void> {
   const queued = (await read($, queue)).length
   const parts = [`${count('running')} running`, `${waiting} need${waiting === 1 ? 's' : ''} you`, `${count('done')} done`]
   if (queued) parts.push(`↻ ${queued} for retro`)
-  $.ui.status(list.length === 0 && !queued ? undefined : `jobs: ${parts.join(' · ')}`)
+  const b = await read($, budget)
+  const now = await $.clock.now()
+  const money = b.cfg ? RUNNERS.map(r => brief(standing(b.cfg!, b.ledger, r, now))).join(' · ') : ''
+  const jobsText = list.length === 0 && !queued ? '' : `jobs: ${parts.join(' · ')}`
+  $.ui.status([jobsText, money].filter(Boolean).join('  │  ') || undefined)
   $.ui.invalidate('ui.render')
 }
 
@@ -1126,6 +1134,8 @@ export const register: Register = (on, options) => {
     await loadToolbox($)
     await loadCreds($)
     await loadBudget($)
+    // The config is re-read every minute: a changed limit applies without a reload.
+    $.clock.every(60_000, () => void loadBudget($).catch(() => undefined))
     await $.agent.register({
       name: 'worker',
       description: 'A jobdesk worker. Started by the jobdesk tools, not directly.',
@@ -1231,21 +1241,22 @@ export const register: Register = (on, options) => {
   })
 
   on('command.run', { command: 'budget' }, async ($, e) => {
-    const [sub, who, period, amount] = String(e.args ?? '').trim().split(/\s+/)
+    const [sub, who, period, amount, unit] = String(e.args ?? '').trim().split(/\s+/)
     if (sub === 'reload') await loadBudget($)
     if (sub === 'spent') {
       const value = Number(amount)
       if ((who !== 'claude' && who !== 'copilot') || (period !== 'today' && period !== 'month') || !Number.isFinite(value) || value < 0) {
-        return { text: 'Usage: /budget spent claude|copilot today|month USD  (the figure from the real dashboard)' }
+        return { text: 'Usage: /budget spent claude|copilot today|month AMOUNT [aic]  (the figure from the real dashboard: dollars, or Copilot AI credits with aic)' }
       }
       const now = await $.clock.now()
-      await changeLedger($, l => setSpent(l, who, period, value, now))
-      await addLog($, 'leader', `$ owner set ${who} spend ${period} to $${value}`)
+      const dollars = toUsd(value, unit, (await read($, budget)).cfg?.copilot)
+      await changeLedger($, l => setSpent(l, who, period, dollars, now))
+      await addLog($, 'leader', `$ owner set ${who} spend ${period} to $${dollars}${dollars !== value ? ` (${value} ${unit})` : ''}`)
     }
     const b = await read($, budget)
     const help = b.cfg
-      ? '\n\n/budget spent claude|copilot today|month USD sets a figure from the real dashboard. Limits: budgets in ~/.claude/jobdesk/config.json; /budget reload re-reads it.'
-      : '\n\nSet your own limits in ~/.claude/jobdesk/config.json, e.g.\n  "budgets": { "claude": { "daily": 25, "monthly": 400 }, "copilot": { "monthly": 300 }, "switchAt": 0.7 }\nthen /budget reload.'
+      ? '\n\n/budget spent claude|copilot today|month AMOUNT [aic] sets a figure from the real dashboard (Copilot shows AI credits: add aic, e.g. /budget spent copilot month 8500 aic). Limits: budgets in ~/.claude/jobdesk/config.json; /budget reload re-reads it.'
+      : '\n\nSet your own limits in ~/.claude/jobdesk/config.json, in dollars, e.g.\n  "budgets": { "claude": { "daily": 25, "monthly": 400 }, "copilot": { "monthly": 300 }, "switchAt": 0.7 }\nCopilot counts AI credits at $0.01 each (creditUsd), so 30,000 AIC is "monthly": 300. Then /budget reload.'
     return { text: `${await budgetText($)}\n\nClaude spend is what Claude Code estimates for the sessions jobdesk runs in, not the bill; Copilot's is counted from the premium requests its runs report.${help}` }
   })
 

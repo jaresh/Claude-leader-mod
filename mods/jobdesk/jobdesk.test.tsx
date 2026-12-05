@@ -200,7 +200,11 @@ function world(on: Parameters<Parameters<typeof test>[1]>[1], seed: Record<strin
   )
   if (!opts.ownClock) on('clock.now', () => ({ value: 1_000 }))
   if (!opts.ownClock) on('clock.every', () => ({ value: {} }))
-  on('ui.status', () => ({ value: undefined }))
+  const statuses: (string | undefined)[] = []
+  on('ui.status', (_, e) => {
+    statuses.push(e.text)
+    return { value: undefined }
+  })
   on('ui.toast', () => ({ value: undefined }))
   on('ui.invalidate', () => ({ value: undefined }))
   on('session.model', () => ({ value: 'opus' }))
@@ -222,7 +226,7 @@ function world(on: Parameters<Parameters<typeof test>[1]>[1], seed: Record<strin
     runs.push({ argv: e.argv, env: e.init?.env })
     return { value: { exitCode: 0, stdout: opts.stdout ?? `ran ${e.argv[3]}`, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
-  return { spawns, writes, tools, files, runs, helper }
+  return { spawns, writes, tools, files, runs, helper, statuses }
 }
 
 const report = (agentId: string, text: string) => ({
@@ -575,7 +579,7 @@ test('spend limits: the leader tracks Claude and Copilot spend and delegates by 
   })()
   // An earlier session today already spent $10 on Claude: the ledger in the store.
   const store: Record<string, unknown> = { spend: { days: { [day]: { claude: 10 } }, seen: {} } }
-  const { spawns } = world(on, { '/home/me/.claude/jobdesk/config.json': JSON.stringify(config) }, { ownClock: true, spend, store })
+  const { spawns, statuses } = world(on, { '/home/me/.claude/jobdesk/config.json': JSON.stringify(config) }, { ownClock: true, spend, store })
   const clock = mock.clock(on, { now: 1_000 })
   const said: string[] = []
   on('prompt.submit', (_, e) => {
@@ -600,6 +604,10 @@ test('spend limits: the leader tracks Claude and Copilot spend and delegates by 
   const status = String((await $.tool.call({ tool: 'mcp__jobdesk__job_status' })).result)
   expect(status).toContain('claude $18 of $25 today, $18 of $400 this month · near its limit')
   expect(status).toContain('→ a job with runner auto goes to copilot')
+  // Copilot's figures in dollars and in the AI credits its usage page shows.
+  expect(status).toContain('copilot $0 of $300 this month (0 of 30,000 AIC)')
+  // The status line shows both runners against their limits.
+  expect(statuses.at(-1)).toContain('claude $18.00/25 day $18.00/400 mo ⚠ · copilot $0.00/300 mo')
   const second = String((await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'investigation', title: 'B', task: 'b', runner: 'claude' })).result)
   expect(second).toContain('started on Copilot')
   expect(second).toContain('Budget: claude $18 of $25 today')
@@ -615,7 +623,10 @@ test('spend limits: the leader tracks Claude and Copilot spend and delegates by 
 
   // The owner corrects today's figure from the dashboard: Claude has room again.
   await $.command.run({ command: 'budget', args: 'spent claude today 5' })
+  // Copilot's dashboard shows credits: 8,500 AIC is $85.
+  await $.command.run({ command: 'budget', args: 'spent copilot month 8500 aic' })
   const shown = String((await $.command.run({ command: 'budget', args: '' })).text)
   expect(shown).toContain('claude $5 of $25 today')
   expect(shown).toContain('goes to claude')
+  expect(shown).toContain('copilot $85 of $300 this month (8,500 of 30,000 AIC)')
 })

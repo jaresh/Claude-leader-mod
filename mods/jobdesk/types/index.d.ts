@@ -200,9 +200,11 @@ export type Runner = 'claude' | 'copilot'
 /** One runner's limits in US dollars. `switchAt`: the share of a limit at which jobs go to the other runner. */
 export type Limits = { daily?: number; monthly?: number; switchAt?: number }
 export type CopilotLimits = Limits & {
-  /** What one premium request costs (default 0.04). */
+  /** What one AI credit (AIC) costs, as Copilot's usage page counts them (default 0.01: $400 is 40,000 AIC). */
+  creditUsd?: number
+  /** What one premium request costs (default 0.04), for output that counts requests instead of credits. */
   premiumRequestUsd?: number
-  /** A run's cost when its output names no premium requests (default: one request). */
+  /** A run's cost when its output names no credits or premium requests (default: one request). */
   perRunUsd?: number
 }
 

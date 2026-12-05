@@ -22,6 +22,8 @@ export type Standing = {
   share: number
   /** Which limit that is. */
   period?: 'today' | 'this month'
+  /** Copilot: dollars per AI credit, to show its figures in credits too. */
+  creditUsd?: number
 }
 
 const pad = (n: number) => String(n).padStart(2, '0')
@@ -39,7 +41,7 @@ export function parseBudgets(raw: unknown): BudgetConfig | undefined {
   const limits = (v: unknown): CopilotLimits | undefined => {
     if (!v || typeof v !== 'object') return undefined
     const o = v as Record<string, unknown>
-    return { daily: num(o.daily), monthly: num(o.monthly), switchAt: num(o.switchAt), premiumRequestUsd: num(o.premiumRequestUsd), perRunUsd: num(o.perRunUsd) }
+    return { daily: num(o.daily), monthly: num(o.monthly), switchAt: num(o.switchAt), premiumRequestUsd: num(o.premiumRequestUsd), perRunUsd: num(o.perRunUsd), creditUsd: num(o.creditUsd) }
   }
   return {
     claude: limits(r.claude),
@@ -78,22 +80,38 @@ export function spent(ledger: Ledger, runner: Runner, now: number): { today: num
 export function standing(cfg: BudgetConfig, ledger: Ledger, runner: Runner, now: number): Standing {
   const limits = cfg[runner]
   const { today, month } = spent(ledger, runner, now)
-  if (!limits) return { runner, state: 'off', today, month, share: 0 }
+  const creditUsd = runner === 'copilot' ? creditPrice(cfg.copilot) : undefined
+  if (!limits) return { runner, state: 'off', today, month, share: 0, creditUsd }
   const at = limits.switchAt ?? cfg.switchAt ?? 0.8
   const shares: { share: number; period: 'today' | 'this month' }[] = []
   if (limits.daily) shares.push({ share: today / limits.daily, period: 'today' })
   if (limits.monthly) shares.push({ share: month / limits.monthly, period: 'this month' })
   const worst = shares.sort((a, b) => b.share - a.share)[0]
   const share = worst?.share ?? 0
-  return { runner, state: share >= 1 ? 'out' : share >= at ? 'low' : 'ok', today, month, daily: limits.daily, monthly: limits.monthly, share, period: worst?.period }
+  return { runner, state: share >= 1 ? 'out' : share >= at ? 'low' : 'ok', today, month, daily: limits.daily, monthly: limits.monthly, share, period: worst?.period, creditUsd }
 }
+
+/** Dollars per Copilot AI credit. */
+export const creditPrice = (cfg?: CopilotLimits) => cfg?.creditUsd ?? 0.01
+
+/** A figure the owner typed: dollars, or Copilot AI credits with an `aic` or `credits` unit. */
+export function toUsd(amount: number, unit: string | undefined, cfg?: CopilotLimits): number {
+  return unit && /^(aic|credits?)$/i.test(unit) ? round(amount * creditPrice(cfg)) : amount
+}
+
+const credits = (n: number, price: number) => Math.round(n / price).toLocaleString('en-US')
 
 const usd = (n: number) => (Number.isInteger(n) ? `$${n}` : `$${n.toFixed(2)}`)
 
-/** `claude $20.10 of $30 today (67%)`. */
+/** `claude $20.10 of $30 today`; Copilot's with its AI credits: `$85 of $400 this month (8,500 of 40,000 AIC)`. */
 export function describe(s: Standing): string {
-  if (s.state === 'off') return `${s.runner}: no limits set`
-  const parts = [s.daily ? `${usd(s.today)} of ${usd(s.daily)} today` : '', s.monthly ? `${usd(s.month)} of ${usd(s.monthly)} this month` : ''].filter(Boolean)
+  const aic = (spentUsd: number, limit?: number) =>
+    s.creditUsd ? ` (${credits(spentUsd, s.creditUsd)}${limit ? ` of ${credits(limit, s.creditUsd)}` : ''} AIC)` : ''
+  if (s.state === 'off') return `${s.runner}: no limits set · spent ${usd(s.today)} today, ${usd(s.month)} this month${aic(s.month)}`
+  const parts = [
+    s.daily ? `${usd(s.today)} of ${usd(s.daily)} today${aic(s.today, s.daily)}` : '',
+    s.monthly ? `${usd(s.month)} of ${usd(s.monthly)} this month${aic(s.month, s.monthly)}` : '',
+  ].filter(Boolean)
   return `${s.runner} ${parts.join(', ') || `${usd(s.month)} this month`}${s.state === 'ok' ? '' : s.state === 'low' ? ' · near its limit' : ' · limit reached'}`
 }
 
@@ -122,12 +140,27 @@ export function route(requested: Runner | 'auto', force: boolean, cfg: BudgetCon
   }
 }
 
+/** `claude $20.10/30 day · $140/500 mo`: one runner, short, for the status line. */
+export function brief(s: Standing): string {
+  const money = (n: number) => `$${n < 100 ? n.toFixed(2) : Math.round(n)}`
+  if (s.state === 'off') return `${s.runner} ${money(s.month)} mo, no limit`
+  const parts = [s.daily ? `${money(s.today)}/${s.daily} day` : '', s.monthly ? `${money(s.month)}/${s.monthly} mo` : ''].filter(Boolean)
+  return `${s.runner} ${parts.join(' ')}${s.state === 'low' ? ' ⚠' : s.state === 'out' ? ' ✖' : ''}`
+}
+
 /**
- * What a Copilot run cost, from the usage summary it prints at the end
- * (`Total usage est: 3 Premium requests`); one request's worth when it names none.
- * NOTE: the summary's wording is from Copilot CLI's documentation, not checked against a real run.
+ * What a Copilot run cost, from the usage summary it prints at the end: AI
+ * credits (`Total usage est: 120 AI credits`), converted at `creditUsd`, or
+ * premium requests (`3 Premium requests`) at `premiumRequestUsd`; one
+ * request's worth when it names neither.
+ * NOTE: the summary's wording is from Copilot's documentation, not checked against a real run.
  */
-export function copilotCost(output: string, cfg?: CopilotLimits): { usd: number; requests?: number } {
+export function copilotCost(output: string, cfg?: CopilotLimits): { usd: number; requests?: number; credits?: number } {
+  const c = /([\d][\d,]*(?:\.\d+)?)\s*(?:AI\s*credits?|AICs?)\b/i.exec(output)
+  if (c) {
+    const used = Number(c[1]!.replace(/,/g, ''))
+    if (Number.isFinite(used)) return { usd: round(used * creditPrice(cfg)), credits: used }
+  }
   const price = cfg?.premiumRequestUsd ?? 0.04
   const m = /([\d.]+)\s+premium\s+requests?/i.exec(output)
   if (m) {
