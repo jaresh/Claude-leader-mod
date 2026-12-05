@@ -49,7 +49,10 @@ test('a runner near a limit hands jobs to the other; at its limit it takes none;
   // Without Copilot limits the developer has no Copilot to fall back on.
   const claudeOnly = parseBudgets({ claude: { daily: 25 } })!
   expect(route('auto', false, claudeOnly, at(18), NOW).runner).toBe('claude')
-  expect(route('auto', false, claudeOnly, at(26), NOW).refused).toBeDefined()
+  expect(route('auto', false, claudeOnly, at(26), NOW)).toEqual({
+    refused:
+      'No runner has budget left: claude $26 of $25 today · limit reached (104% today); copilot: no limits set · spent $0 today, $0 this month (0 AIC). Ask the owner whether to run it anyway (job_start with force: true) or wait.',
+  })
   // No limits set at all: jobs go where asked.
   expect(route('copilot', false, undefined, at(1000), NOW)).toEqual({ runner: 'copilot' })
 })
