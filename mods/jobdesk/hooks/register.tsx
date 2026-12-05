@@ -49,6 +49,9 @@ const CRED_FILES = /\.claude\/jobdesk\/(vault\.json|vault\.key|credentials\.json
 const CRED_READS = /jobdesk-cred\S*\s+get\b|find-generic-password|secret-tool\s+lookup|vault\.key|vault\.json/
 /** Idle compaction settings, from the plugin's options. */
 const IDLE = { minutes: 5, minTokens: 40_000 }
+// The leader's own model and its context ceiling: it only dispatches and relays, so a small, cheap model does,
+// and a context kept under the ceiling (compacted early) keeps every request cheap.
+const LEAD = { model: 'claude-haiku-5-5', maxTokens: 100_000 }
 
 async function addLog($: EngineInterface, kind: LogEntry['kind'], text: string, job?: number): Promise<void> {
   const at = await $.clock.now()
@@ -1083,6 +1086,19 @@ async function idleCompact($: $): Promise<void> {
   if (lead.isBusy || lead.isCompactedSinceActive || lead.lastActive === 0 || now - lead.lastActive < IDLE.minutes * 60_000) return
   const tokens = (await $.session.usage().catch(() => undefined))?.context?.tokens ?? 0
   if (tokens < IDLE.minTokens) return
+  await compactLeader($, tokens, `after ${IDLE.minutes}m idle`)
+}
+
+/** Compacts the leader once its context nears the ceiling (80% of it), right after a turn: it stays under the ceiling. */
+async function ceilingCompact($: $): Promise<void> {
+  if (!LEAD.maxTokens) return
+  const tokens = (await $.session.usage().catch(() => undefined))?.context?.tokens ?? 0
+  if (tokens < LEAD.maxTokens * 0.8) return
+  await compactLeader($, tokens, `near the ${k(LEAD.maxTokens)} ceiling`)
+}
+
+async function compactLeader($: $, tokens: number, why: string): Promise<void> {
+  const now = await $.clock.now()
   await update($, leader, l => ({ ...l, isCompactedSinceActive: true }))
   const result = await $.session
     .compact({
@@ -1092,12 +1108,12 @@ async function idleCompact($: $): Promise<void> {
     .catch((error: unknown) => ({ skip: String(error) }))
   // Tried once per idle stretch: a refusal (a hook's veto, a turn that started) waits for the next one.
   if ('skip' in result && result.skip) {
-    await addLog($, 'leader', `idle compaction skipped: ${String(result.skip).slice(0, 70)}`)
+    await addLog($, 'leader', `compaction ${why} skipped: ${String(result.skip).slice(0, 70)}`)
     return
   }
   const after = (await $.session.usage().catch(() => undefined))?.context?.tokens
   await update($, leader, l => ({ ...l, compactedAt: now, tokensBefore: tokens, tokensAfter: after }))
-  await addLog($, 'leader', `compacted after ${IDLE.minutes}m idle: ${k(tokens)}${after !== undefined ? ` → ${k(after)}` : ''} tokens`)
+  await addLog($, 'leader', `compacted ${why}: ${k(tokens)}${after !== undefined ? ` → ${k(after)}` : ''} tokens`)
 }
 
 /** The store in words: for /cred and cred_status alike. */
@@ -1127,6 +1143,8 @@ async function credReport($: $): Promise<string> {
 export const register: Register = (on, options) => {
   if (typeof options?.idleCompactMinutes === 'number') IDLE.minutes = options.idleCompactMinutes
   if (typeof options?.idleCompactMinTokens === 'number') IDLE.minTokens = options.idleCompactMinTokens
+  if (typeof options?.leaderModel === 'string') LEAD.model = options.leaderModel.trim()
+  if (typeof options?.leaderMaxTokens === 'number') LEAD.maxTokens = options.leaderMaxTokens
   if (typeof options?.copilotCommand === 'string' && options.copilotCommand.trim()) COPILOT.command = options.copilotCommand
   if (typeof options?.copilotModel === 'string' && options.copilotModel.trim()) COPILOT.model = options.copilotModel
   on('session.start', async ($, e, next) => {
@@ -1214,6 +1232,16 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
+  // The leader's requests go to the leader model (Haiku by default) while its context is under the ceiling;
+  // a request over it, which compaction should have prevented, goes to the session's own model. Workers keep theirs.
+  on('turn.step', async function* ($, e, next) {
+    if (e.agentId !== undefined || !LEAD.model) return yield* next(e)
+    const tokens = (await $.session.usage().catch(() => undefined))?.context?.tokens ?? 0
+    const over = LEAD.maxTokens > 0 && tokens > LEAD.maxTokens
+    await update($, leader, l => ({ ...l, model: over ? e.model : LEAD.model, steps: (l.steps ?? 0) + 1, overSteps: (l.overSteps ?? 0) + (over ? 1 : 0) }))
+    return yield* next(over ? e : { ...e, model: LEAD.model })
+  })
+
   // The leader's loop: busy while a main turn runs, active as of its end. Subagents' turns don't count.
   on('turn.start', async ($, e, next) => {
     const started = await next(e)
@@ -1225,6 +1253,7 @@ export const register: Register = (on, options) => {
     if (e.agentId === undefined) {
       const now = await $.clock.now()
       await update($, leader, l => ({ ...l, isBusy: false, lastActive: now, isCompactedSinceActive: false }))
+      void ceilingCompact($).catch(() => undefined)
     }
     return done
   })
@@ -1637,6 +1666,9 @@ export const register: Register = (on, options) => {
             ) : (
               <Text color={C.text}>idle {ago(now - lead.lastActive)}</Text>
             )}
+            {LEAD.model && <Text color={C.dim}> · </Text>}
+            {LEAD.model && <Text color={lead.model && lead.model !== LEAD.model ? C.amber : C.cyan}>{(lead.model ?? LEAD.model).replace(/^claude-/, '')}</Text>}
+            {LEAD.maxTokens > 0 && <Text color={(usage?.context?.tokens ?? 0) > LEAD.maxTokens * 0.8 ? C.amber : C.dim}> · {k(usage?.context?.tokens ?? 0)}/{k(LEAD.maxTokens)} ctx</Text>}
             <Text color={C.dim}> · stateless · compacts after {IDLE.minutes}m idle</Text>
           </Text>
         )}

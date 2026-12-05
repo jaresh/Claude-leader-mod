@@ -134,6 +134,10 @@ The leader holds no job state of its own; jobdesk does.
   - the toolbox by category;
   - where Claude and Copilot stand against their spend limits.
   The leader is told to call it instead of relying on memory.
+- **A small leader model.** The leader dispatches and relays; the work happens in workers. So jobdesk sends the leader's own requests to `leaderModel`, which defaults to Haiku 5.5, much cheaper per token. Workers keep their models.
+  - **Context ceiling:** `leaderMaxTokens`, 100k by default. Right after a turn that leaves the context above 80% of it, jobdesk compacts the leader, so it stays under the ceiling and every request stays cheap.
+  - A request that still goes over the ceiling, for example after one huge tool result, goes to the session's own model for that request, and the pane shows that in amber.
+  - The pane shows the leader's model and context: `haiku-5-5 · 42k/100k ctx`. An empty `leaderModel` turns this off.
 - **Jobs outlive the session.** jobdesk saves the jobs per project.
   - A restart brings them back.
   - A job that was running when the session ended returns as a question: **Resume** (a fresh worker continues from its phase, with a summary of the earlier runs) or cancel.

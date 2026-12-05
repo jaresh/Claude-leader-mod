@@ -27,6 +27,18 @@
       "title": "Idle compaction threshold (tokens)",
       "description": "Only compact when the leader's context holds at least this many tokens",
       "default": 40000
+    },
+    "leaderModel": {
+      "type": "string",
+      "title": "Leader model",
+      "description": "The model the lead session's own requests go to; workers keep theirs. Empty uses the session's model.",
+      "default": "claude-haiku-5-5"
+    },
+    "leaderMaxTokens": {
+      "type": "number",
+      "title": "Leader context ceiling (tokens)",
+      "description": "jobdesk compacts the leader at 80% of this, and a request over it goes to the session's model. 0 turns it off.",
+      "default": 100000
     }
   },
   "license": "MIT"

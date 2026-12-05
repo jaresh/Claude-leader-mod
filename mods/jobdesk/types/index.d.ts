@@ -192,7 +192,18 @@ export type CredPolicy = { allow?: string[]; hosts?: string[] }
 export type Creds = { backend: string; names: string[]; policy: Record<string, CredPolicy>; uses: Record<string, number>; error?: string }
 
 /** The leader's loop as jobdesk sees it, for idle compaction. */
-export type Leader = { isBusy: boolean; lastActive: number; compactedAt?: number; tokensBefore?: number; tokensAfter?: number; isCompactedSinceActive?: boolean }
+export type Leader = {
+  isBusy: boolean
+  lastActive: number
+  compactedAt?: number
+  tokensBefore?: number
+  tokensAfter?: number
+  isCompactedSinceActive?: boolean
+  /** The model the leader's last request went to, and how many went over the context ceiling to the session's model. */
+  model?: string
+  steps?: number
+  overSteps?: number
+}
 
 /** The developer's spend limits (from their config) and the ledger of what each runner spent. */
 export type Runner = 'claude' | 'copilot'

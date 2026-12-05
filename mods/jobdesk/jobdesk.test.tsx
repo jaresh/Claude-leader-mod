@@ -161,7 +161,7 @@ test('workers may not push, and the leader can relay a cancel', async ($, on) =>
 })
 
 /** The engine beneath the mod, shared by the tests below: spawns and file writes are recorded. */
-function world(on: Parameters<Parameters<typeof test>[1]>[1], seed: Record<string, string> = {}, opts: { store?: Record<string, unknown>; ownClock?: boolean; creds?: Record<string, string>; stdout?: string; spend?: { usd: number } } = {}) {
+function world(on: Parameters<Parameters<typeof test>[1]>[1], seed: Record<string, string> = {}, opts: { store?: Record<string, unknown>; ownClock?: boolean; creds?: Record<string, string>; stdout?: string; spend?: { usd: number }; context?: { tokens: number } } = {}) {
   const spawns: { prompt: string; subagent_type?: string; parentAgentId?: string; description?: string }[] = []
   const writes: { path: string; text: string }[] = []
   const tools: string[] = []
@@ -208,7 +208,7 @@ function world(on: Parameters<Parameters<typeof test>[1]>[1], seed: Record<strin
   on('ui.toast', () => ({ value: undefined }))
   on('ui.invalidate', () => ({ value: undefined }))
   on('session.model', () => ({ value: 'opus' }))
-  on('session.usage', () => ({ value: { startedAt: 0, context: { tokens: 50_000, window: 200_000 }, rateLimits: [], ...(opts.spend ? { cost: { usd: opts.spend.usd } } : {}) } }))
+  on('session.usage', () => ({ value: { startedAt: 0, context: { tokens: opts.context?.tokens ?? 50_000, window: 200_000 }, rateLimits: [], ...(opts.spend ? { cost: { usd: opts.spend.usd } } : {}) } }))
   const runs: { argv: readonly string[]; env?: Record<string, string> }[] = []
   const helper: string[][] = []
   on('process.run', (_, e) => {
@@ -629,4 +629,25 @@ test('spend limits: the leader tracks Claude and Copilot spend and delegates by 
   expect(shown).toContain('claude $5 of $25 today')
   expect(shown).toContain('goes to claude')
   expect(shown).toContain('copilot $85 of $300 this month (8,500 of 30,000 AIC)')
+})
+
+test('the leader runs on a small model under a context ceiling', async ($, on) => {
+  // The session's context, as the leader's last request saw it.
+  const context = { tokens: 30_000 }
+  world(on, {}, { context })
+  const sent: { model: string; agentId?: string }[] = []
+  on('turn.step', async function* (_, e) {
+    sent.push({ model: e.model, agentId: e.agentId })
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'end_turn', usage: null } as never
+  })
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+
+  // The leader's requests go to Haiku; a worker's keep their model.
+  for await (const _ of $.turn.step({ turnId: 't1', index: 0, model: 'claude-opus-5-5', messageCount: 3 } as never));
+  for await (const _ of $.turn.step({ turnId: 't2', index: 0, model: 'claude-opus-5-5', messageCount: 3, agentId: 'w1' } as never));
+  expect(sent).toEqual([{ model: 'claude-haiku-5-5', agentId: undefined }, { model: 'claude-opus-5-5', agentId: 'w1' }])
+  // Over the ceiling, a request goes to the session's model.
+  context.tokens = 120_000
+  for await (const _ of $.turn.step({ turnId: 't3', index: 0, model: 'claude-opus-5-5', messageCount: 9 } as never));
+  expect(sent.at(-1)!.model).toBe('claude-opus-5-5')
 })
