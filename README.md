@@ -288,8 +288,11 @@ Then:
 
 ```sh
 claude plugin validate mods/jobdesk
-claude plugin test mods/jobdesk
+claude plugin test mods/jobdesk                       # the mod: flows, gates, queue, limits, credentials
+python3 -m unittest discover -s mods/jobdesk/tests    # jobdesk-cred and jobdesk-bridge
 ```
+
+The Python tests use only the standard library. They run the credential helper against a throwaway HOME with the vault backend, and the bridge as Copilot would start it.
 
 ### Screenshots (a real CLI session)
 
