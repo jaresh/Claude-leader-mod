@@ -186,9 +186,9 @@ export function countOp(ops: Record<string, OpCount> | undefined, command: strin
   const next = { ...ops }
   const was = next[key]
   next[key] = { n: (was?.n ?? 0) + 1, example: was?.example ?? command.slice(0, 200) }
-  // Keep the most used few.
-  const kept = Object.entries(next).sort((a, b) => b[1].n - a[1].n).slice(0, 30)
-  return Object.fromEntries(kept)
+  // Keep the most used few, and always the one just counted: a new shape would otherwise tie last and never build a count.
+  const others = Object.entries(next).filter(([k]) => k !== key).sort((a, b) => b[1].n - a[1].n).slice(0, 29)
+  return Object.fromEntries([...others, [key, next[key]!]])
 }
 
 /** Operations seen in two or more queued jobs, or three or more times in all: candidates for a tool. */
@@ -226,6 +226,6 @@ export function upsertTool(file: ToolFile | undefined, tool: ToolDef): ToolFile 
 
 /** One line on what a tool does, for listings and proposals. */
 export function toolSummary(tool: ToolDef): string {
-  if (tool.type === 'http' && tool.request) return `${tool.request.method} ${tool.request.url}${tool.pick ? ` | ${tool.pick}` : ''}`
+  if (tool.request) return `${tool.request.method} ${tool.request.url}${tool.pick ? ` | ${tool.pick}` : ''}`
   return (tool.run ?? '').replace(/\s+/g, ' ')
 }
