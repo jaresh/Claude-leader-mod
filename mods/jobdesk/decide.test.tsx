@@ -197,3 +197,18 @@ test('each proposal in one line', () => {
   expect(proposalLine(gate!)).toBe("auto-approve investigation at Plan with the worker's recommended option")
   expect(proposalLine(tool!)).toBe(`shell tool my_tool(pr, repo) · personal · read: ${'x'.repeat(140)}`)
 })
+
+test('a retro can drop a rule that no longer helps, as readily as it adds one', () => {
+  const proposals = parseProposals(
+    block([
+      { type: 'worker-guidance', scope: 'implementation', text: 'always run the full suite', remove: true, recommended: true },
+      { type: 'leader-guidance', text: 'split every job in two', remove: true, recommended: true },
+      { type: 'worker-guidance', text: 'a rule nobody has', remove: true, recommended: true },
+    ]),
+  )!
+  expect(proposals.map(proposalLine)).toEqual(['drop for workers (implementation): always run the full suite', 'drop for the leader: split every job in two', 'drop for workers (all): a rule nobody has'])
+  const wf = { guidance: { worker: { implementation: ['always run the full suite', 'name the module'] }, leader: ['split every job in two', 'keep tasks short'] } }
+  const job = { id: 1, kind: 'retro', title: '', task: '', phases: [], phase: 0, status: 'needs-input' as const, startedAt: 0, updatedAt: 0, proposals, picks: {} }
+  const { next } = applyProposals(wf, {}, job, 1)
+  expect(next.guidance).toEqual({ worker: { implementation: ['name the module'], all: [] }, leader: ['keep tasks short'] })
+})

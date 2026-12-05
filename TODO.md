@@ -1,0 +1,42 @@
+# TODO: a leader that keeps learning
+
+Today the system learns when you run a retro. It reviews finished jobs and proposes workflow changes, rules for workers and the leader, new tools and auto-gates, and you accept each one. Each project also has a knowledge file written at onboarding. The items below would let it keep improving with less of your time.
+
+## The rule over all of them: don't put the models in a box
+
+Self-improvement must not turn into a growing pile of orders. A worker boxed in by rules stops thinking openly: it follows the letter of a lesson where the task needs something else, and stops trying approaches nobody wrote down. So:
+
+- **Knowledge over instructions.** Prefer facts about a project (what is where, which command works, what broke last time) to rules about how to work. Facts widen what a model can do; rules narrow it.
+- **Advice, not orders.** Lessons reach workers and the leader as experience, with their judgement first. A worker that finds a lesson doesn't fit says so and does what the task needs. *(Done: the prompts say this, and the retro is told to keep rules few.)*
+- **Every rule earns its place, and can lose it.** Each needs a repeated, costly mistake in the records behind it. Dropping a rule that no longer helps is as good a proposal as adding one. *(Done: retros can propose removing a rule.)*
+- **No rule forbids an approach outright,** and none restates good practice the model already knows.
+- **Keep a budget.** A few lessons per kind and project, at most. More should push out the weakest, not pile up.
+- **Leave room to explore.** Some jobs should run without the lessons, or with a different model, so the system keeps finding out whether they still help (see 4 and 5).
+- **The owner decides.** Nothing learned applies until you accept it. Scheduled retros (8) only prepare proposals.
+
+## Learn more from every job
+
+1. **Knowledge that grows.** Each worker ends with a short note on what it learned about the project: a pitfall, where something lives, a command that works. These pile up as proposed edits to `knowledge.md`, which you accept in the next retro.
+2. **Knowledge that notices it is stale.** Remember the commit the knowledge was written against. When the project has moved on a lot since (many commits, or its core files changed), propose a short refresh job.
+3. **Real outcome signals.** Besides gates, rounds and cancellations, a retro should see:
+   - whether you merged the job's branch, and how soon;
+   - whether CI passed on its PR;
+   - whether it was reverted or reworked soon after.
+
+   "Merged with no follow-up" is the best evidence of what works.
+
+## Tune itself from data
+
+4. **Models and runners chosen by results.** Track cost, rounds and outcome per project, job kind, phase, model and runner, so a retro can propose, for example, "Haiku is enough for Reproduce on billing: same acceptance at a fifth of the cost". Optionally run small trials, such as one job in five on the cheaper model, so the evidence keeps coming.
+5. **Rules that earn their place.** Record when each lesson was added and compare jobs before and after it. Propose dropping lessons that made no difference, and occasionally run a job without them to check.
+6. **Lessons promoted across projects.** When the same lesson shows up in two or three projects, propose it at the leader level, for every project.
+7. **Your own words become rules, sparingly.** Notes you add at gates repeat ("also update docs", "add tests"). When one keeps coming back, propose it as a standing lesson for that project, under the budget above.
+
+## Run it without being asked
+
+8. **Retros on a schedule.** Run one when a project has N finished jobs in the queue, or at digest time, so the proposals wait for you in the morning. Nothing applies without your accept.
+9. **Toolbox upkeep.** Flag tools that fail often for a fix, and tools nobody uses for removal, next to the new-tool proposals retros already make.
+
+## Proposed next
+
+3, 1, 2 and 8: real outcome signals, knowledge that grows and stays fresh, and retros that run themselves. Together they close the loop without more of your time. Then 4 and 5, to get cheaper over time and keep the rules honest.

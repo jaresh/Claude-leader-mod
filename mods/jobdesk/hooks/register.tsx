@@ -175,6 +175,7 @@ Look for patterns across jobs, for example:
 
 Rules:
 - Call ${T('job_progress')} at the start of each phase (Gather, Analyse) with a one-line note. You may read the repository, read-only.
+- Keep workers free to think: prefer facts about a project (what is where, what works) over instructions, and a rule only where the records show a repeated, costly mistake. Never a rule that forbids an approach outright, or one that only restates good practice. Proposing to drop a rule that no longer helps (worker-guidance or leader-guidance with "remove": true and the rule's exact text) is as good a proposal as adding one.
 - Propose at most 6 changes, each backed by the job numbers that show it. A few strong proposals beat many weak ones; propose nothing when nothing stands out.
 - Proposal types, as JSON:
   {"type":"workflow","kind":"<kind>","about":"…","phases":[{"name":"Plan","gate":"plan-approval","readOnly":true},{"name":"Implement"},…]}
@@ -211,7 +212,9 @@ ${ending}`
 function lessons(job: Job, wf: Workflows): string {
   if (job.kind === 'retro') return ''
   const rules = [...(wf.guidance?.worker?.all ?? []), ...(wf.guidance?.worker?.[job.kind] ?? [])]
-  return rules.length ? `\n\nLessons from earlier retros, follow them:\n${rules.map(r => `- ${r}`).join('\n')}` : ''
+  return rules.length
+    ? `\n\nWhat earlier jobs taught (advice, not rules: use your judgement; where one does not fit this task, say so in your report and do what the task needs):\n${rules.map(r => `- ${r}`).join('\n')}`
+    : ''
 }
 
 /** The toolbox tools a worker may call, listed in its first prompt: the shared ones and its project's own. */
@@ -1417,7 +1420,7 @@ async function registerStartTool($: $): Promise<void> {
   await $.tool.register({
     name: 'job_start',
     isDeferred: false,
-    description: `Start a delegated job run by a worker in the background. Kinds: ${names.map(k => `${k} (${kinds[k]!.about}; ${kinds[k]!.phases.map(p => p.name + (p.gate ? '⏸' : '')).join(' → ')})`).join('; ')}. ⏸ phases wait for the owner, who answers in the Jobs pane. The runner follows the owner's spend limits for Claude and Copilot (job_status shows them). Returns the job number.${learned.length ? ` Lessons from the owner's retros, follow them when you delegate: ${learned.map(r => `(${r})`).join(' ')}` : ''}`,
+    description: `Start a delegated job run by a worker in the background. Kinds: ${names.map(k => `${k} (${kinds[k]!.about}; ${kinds[k]!.phases.map(p => p.name + (p.gate ? '⏸' : '')).join(' → ')})`).join('; ')}. ⏸ phases wait for the owner, who answers in the Jobs pane. The runner follows the owner's spend limits for Claude and Copilot (job_status shows them). Returns the job number.${learned.length ? ` What the owner's retros taught about delegating (advice; your judgement comes first): ${learned.map(r => `(${r})`).join(' ')}` : ''}`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -1479,7 +1482,7 @@ function leaderSection(wf: Workflows): string {
 - Plan several jobs in one ${T('jobs_start')} call, with afterItems for the order; jobdesk queues them and starts each when it can, so you need not wait or poll.
 - You lead work on the owner's projects on disk; ${T('job_status')} lists them. Give every job its project: its worker runs in that project's folder (or a worktree of it) and starts with the project's facts and knowledge. To add a project the owner names, call ${T('project_add')}: an onboarding job then studies it. When the owner asks for a new project, call it with create: true, a name and what it is for.
 - Finished jobs go to a retro queue. When the owner asks for a retro, call ${T('retro_run')} with the project; its proposals wait for the owner in the Jobs pane.
-- The jobdesk toolbox (${T(TOOL_PREFIX)}* tools: GitHub, Jira and the project's and owner's own) does common operations in one call: use them before working out commands, and name the useful ones in a job's task. A "write" tool acts outside this machine: ask the owner first.${learned.length ? `\n\nLessons from earlier retros, follow them:\n${learned.map(r => `- ${r}`).join('\n')}` : ''}`
+- The jobdesk toolbox (${T(TOOL_PREFIX)}* tools: GitHub, Jira and the project's and owner's own) does common operations in one call: use them before working out commands, and name the useful ones in a job's task. A "write" tool acts outside this machine: ask the owner first.${learned.length ? `\n\nWhat earlier retros taught (advice, not rules: where one does not fit, say so and do what the owner needs):\n${learned.map(r => `- ${r}`).join('\n')}` : ''}`
 }
 
 function ago(ms: number): string {

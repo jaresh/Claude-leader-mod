@@ -111,8 +111,9 @@ export type Proposal = {
   phase?: string
   /** worker-guidance: `all` or a kind. */
   scope?: string
-  /** worker-guidance and leader-guidance: the rule to add. */
+  /** worker-guidance and leader-guidance: the rule to add, or with `remove` the rule to drop. */
   text?: string
+  remove?: boolean
   /** tool: the new tool and where it goes. */
   tool?: ToolDef
   layer?: 'project' | 'personal'

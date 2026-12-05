@@ -168,7 +168,7 @@ export function parseProposals(text: string): Proposal[] | undefined {
     } else {
       const text = String(p.text ?? '').trim().slice(0, 400)
       if (!text) return
-      out.push({ ...base, text, ...(type === 'worker-guidance' ? { scope: String(p.scope ?? 'all') } : {}) })
+      out.push({ ...base, text, ...(type === 'worker-guidance' ? { scope: String(p.scope ?? 'all') } : {}), ...(p.remove === true ? { remove: true } : {}) })
     }
   })
   return out
@@ -239,11 +239,14 @@ export function applyProposals(
     if (p.type === 'workflow') {
       next.kinds = { ...next.kinds, [p.kind!]: { about: p.about ?? kinds[p.kind!]?.about ?? p.title, phases: p.phases! } }
     } else if (p.type === 'worker-guidance') {
+      // A rule is added, or dropped when it no longer helps.
       const worker = { ...next.guidance?.worker }
-      worker[p.scope!] = [...(worker[p.scope!] ?? []), p.text!]
+      const rules = worker[p.scope!] ?? []
+      worker[p.scope!] = p.remove ? rules.filter(r => r !== p.text) : [...rules, p.text!]
       next.guidance = { ...next.guidance, worker }
     } else {
-      next.guidance = { ...next.guidance, leader: [...(next.guidance?.leader ?? []), p.text!] }
+      const rules = next.guidance?.leader ?? []
+      next.guidance = { ...next.guidance, leader: p.remove ? rules.filter(r => r !== p.text) : [...rules, p.text!] }
     }
   }
   next.retros = [
@@ -267,8 +270,8 @@ export function proposalLine(p: Proposal): string {
   }
   if (p.type === 'workflow') return `${p.kind}: ${p.phases!.map(ph => ph.name + (ph.gate ? '⏸' : '') + (ph.readOnly ? '(ro)' : '') + (ph.model ? `[${ph.model}]` : '')).join(' → ')}`
   if (p.type === 'auto-gate') return `auto-approve ${p.kind} at ${p.phase} with the worker's recommended option`
-  if (p.type === 'worker-guidance') return `workers (${p.scope}): ${p.text}`
-  return `leader: ${p.text}`
+  if (p.type === 'worker-guidance') return `${p.remove ? 'drop for ' : ''}workers (${p.scope}): ${p.text}`
+  return `${p.remove ? 'drop for the ' : ''}leader: ${p.text}`
 }
 
 /** A job's phases in one line: ✓ done, ◐ running, ⏸ waiting, ○ to come. */
