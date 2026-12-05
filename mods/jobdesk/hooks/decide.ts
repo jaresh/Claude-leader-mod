@@ -2,7 +2,7 @@
 // the record a finished job leaves in the retro queue, a retro's proposals
 // and how accepted ones change the workflows file.
 
-import type { Ask, AskType, AutoGate, GateStat, Job, Kind, Option, Phase, Proposal, RetroRecord, Workflows } from '../types'
+import type { Ask, AskType, AutoGate, GateStat, Job, Kind, Option, Phase, Proposal, RetroRecord, RetroSchedule, Workflows } from '../types'
 import { toolOf, toolSummary } from './toolbox'
 
 /** The phases one run covers: from `from` up to and including the first gate. */
@@ -197,6 +197,31 @@ export function gateStats(records: readonly RetroRecord[]): GateStat[] {
     }
   }
   return [...by.values()].sort((a, b) => b.asked - a.asked)
+}
+
+/** A `retro` schedule from local/config.json, checked: whole numbers from 1 to 50, else unset. */
+export function parseSchedule(raw: unknown): RetroSchedule | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const r = raw as Record<string, unknown>
+  const n = (v: unknown) => (typeof v === 'number' && Number.isInteger(v) && v >= 1 && v <= 50 ? v : undefined)
+  const s: RetroSchedule = { ...(n(r.after) ? { after: n(r.after) } : {}), ...(n(r.atDigest) ? { atDigest: n(r.atDigest) } : {}) }
+  return s.after || s.atDigest ? s : undefined
+}
+
+/**
+ * The retros a schedule calls for now, the project with the most waiting
+ * first: per project (or the leader's own jobs), the queued records no retro
+ * covered yet, against `after`, or at digest time against `atDigest`.
+ */
+export function retrosDue(records: readonly RetroRecord[], covered: readonly number[], rule: RetroSchedule | undefined, atDigest: boolean): { project?: string; count: number }[] {
+  const min = atDigest ? rule?.atDigest : rule?.after
+  if (!min) return []
+  const by = new Map<string, number>()
+  for (const r of records) if (!covered.includes(r.job)) by.set(r.project ?? '', (by.get(r.project ?? '') ?? 0) + 1)
+  return [...by]
+    .filter(([, count]) => count >= min)
+    .sort((a, b) => b[1] - a[1])
+    .map(([project, count]) => ({ ...(project ? { project } : {}), count }))
 }
 
 /** The phase a job's worker is in now: the one it last reported, else the first of its run. */

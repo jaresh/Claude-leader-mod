@@ -16,14 +16,14 @@ Self-improvement must not turn into a growing pile of orders. A worker boxed in 
 
 ## Learn more from every job
 
-1. **Knowledge that grows.** Each worker ends with a short note on what it learned about the project: a pitfall, where something lives, a command that works. These pile up as proposed edits to `knowledge.md`, which you accept in the next retro.
-2. **Knowledge that notices it is stale.** Remember the commit the knowledge was written against. When the project has moved on a lot since (many commits, or its core files changed), propose a short refresh job.
+1. **Knowledge that grows.** Each worker ends with a short note on what it learned about the project: a pitfall, where something lives, a command that works. These pile up as proposed edits to `knowledge.md`, which you accept in the next retro. *(Done: workers add a `<knowledge-note>`; retros propose facts for a Learned section of at most 15, which survives the prompt cut.)*
+2. **Knowledge that notices it is stale.** Remember the commit the knowledge was written against. When the project has moved on a lot since (many commits, or its core files changed), propose a short refresh job. *(Done: a file or folder it names changed, or 50 commits; `/project refresh <name>`.)*
 3. **Real outcome signals.** Besides gates, rounds and cancellations, a retro should see:
    - whether you merged the job's branch, and how soon;
    - whether CI passed on its PR;
    - whether it was reverted or reworked soon after.
 
-   "Merged with no follow-up" is the best evidence of what works.
+   "Merged with no follow-up" is the best evidence of what works. *(Done: read from git and gh for 30 days after a job ends.)*
 
 ## Tune itself from data
 
@@ -44,7 +44,7 @@ Self-improvement must not turn into a growing pile of orders. A worker boxed in 
 
 ## Run it without being asked
 
-8. **Retros on a schedule.** Run one when a project has N finished jobs in the queue, or at digest time, so the proposals wait for you in the morning. Nothing applies without your accept.
+8. **Retros on a schedule.** Run one when a project has N finished jobs in the queue, or at digest time, so the proposals wait for you in the morning. Nothing applies without your accept. *(Done: `retro: { after, atDigest }` in the config; off when absent.)*
 9. **Toolbox upkeep.** Flag tools that fail often for a fix, and tools nobody uses for removal, next to the new-tool proposals retros already make.
 
 ## Proposed next

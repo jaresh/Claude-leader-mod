@@ -12,7 +12,7 @@ import { describeOutcome, firstPr, outcomeOf, WATCH_FOR } from './outcome'
 import type { BranchFacts } from './outcome'
 import { busy, parseSlots, readiness, slotsFor } from './queue'
 import { bridgeConfig, COPILOT_PROTOCOL, copilotArgv, copilotEnv, phaseLine, sessionUuid } from './copilot'
-import { afterGate, applyProposals, autoGateFor, chain, choices, gateStats, parseProposals, parseReport, phaseNow, pickOf, proposalLine, recordOf, segment, tierDown } from './decide'
+import { afterGate, applyProposals, autoGateFor, chain, choices, gateStats, parseProposals, parseReport, parseSchedule, phaseNow, pickOf, proposalLine, recordOf, retrosDue, segment, tierDown } from './decide'
 import { countOp, mergeLayers, missingEnv, parseToolFile, repeatedOps, schemaOf, TOOL_PREFIX, toolArgv, upsertTool } from './toolbox'
 
 // jobdesk: the leader session hands typed jobs to worker subagents. Each kind
@@ -767,12 +767,14 @@ async function loadSettings($: $): Promise<void> {
   let slots: DevSettings['slots']
   let worktrees = true
   let digest: string | undefined
+  let retro: DevSettings['retro']
   let leaderRaw: unknown
   try {
     const path = `${await dataDir($)}/config.json`
     if (await $.fs.exists(path)) {
-      const raw = JSON.parse(String(await $.fs.read(path))) as { budgets?: unknown; parallel?: unknown; worktrees?: unknown; digest?: unknown; leader?: unknown }
+      const raw = JSON.parse(String(await $.fs.read(path))) as { budgets?: unknown; parallel?: unknown; worktrees?: unknown; digest?: unknown; leader?: unknown; retro?: unknown }
       leaderRaw = raw.leader
+      retro = parseSchedule(raw.retro)
       digest = typeof raw.digest === 'string' && /^\d{1,2}:\d{2}$/.test(raw.digest) ? raw.digest : undefined
       cfg = parseBudgets(raw.budgets)
       slots = parseSlots(raw.parallel)
@@ -782,7 +784,7 @@ async function loadSettings($: $): Promise<void> {
     // A broken config sets no limits; /tools shows the file was skipped.
   }
   const ledger = ((await $.store.get(SPEND_KEY).catch(() => undefined)) as Ledger | undefined) ?? emptyLedger()
-  await update($, settings, b => ({ ...b, cfg, ledger, slots, worktrees, digest }))
+  await update($, settings, b => ({ ...b, cfg, ledger, slots, worktrees, digest, retro }))
   Object.assign(LEAD, leadSettings(LEAD_DEFAULTS, leaderRaw))
   await refreshStatus($)
 }
@@ -1726,11 +1728,46 @@ async function maybeDigest($: $): Promise<void> {
   const key = `digest:${await $.session.cwd()}:${dayKey(now)}`
   if (await $.store.get(key).catch(() => undefined)) return
   await $.store.set(key, true)
+  // At digest time a retro may start, so its proposals wait for the owner in the morning.
+  await autoRetro($, true).catch(() => undefined)
   const list = await read($, jobs)
   if (!list.some(j => dayKey(j.updatedAt) === dayKey(now))) return
   const text = await digestText($)
   await addLog($, 'leader', text.split('\n')[0]!)
   void $.ui.notify(text.slice(0, 900), { title: 'jobdesk: the day' })
+}
+
+let autoRetroBusy = false
+
+/**
+ * Starts a retro by itself when the owner's `retro` schedule calls for one:
+ * enough finished jobs on a project that no retro covered yet, or digest
+ * time. Like any retro it ends at its Proposals gate: nothing applies until
+ * the owner accepts. The jobs it covers are remembered, so a retro the owner
+ * cancels is not started again until new jobs finish.
+ */
+async function autoRetro($: $, atDigest: boolean): Promise<void> {
+  const rule = (await read($, settings)).retro
+  const min = atDigest ? rule?.atDigest : rule?.after
+  if (!min || autoRetroBusy) return
+  const records = await read($, queue)
+  if (records.length < min) return
+  if ((await read($, jobs)).some(j => j.kind === 'retro' && !isEnded(j.status))) return
+  autoRetroBusy = true
+  try {
+    const key = `retro-auto:${await $.session.cwd()}`
+    const covered = ((await $.store.get(key).catch(() => undefined)) as number[] | undefined) ?? []
+    const due = retrosDue(records, covered, rule, atDigest)[0]
+    if (!due) return
+    const before = (await read($, jobs)).length
+    await startRetro($, due.project)
+    if ((await read($, jobs)).length === before) return
+    const ids = records.filter(r => (r.project ?? '') === (due.project ?? '')).map(r => r.job)
+    await $.store.set(key, [...covered.filter(id => !ids.includes(id)), ...ids].slice(-200))
+    await addLog($, 'retro', `↻ retro started by itself${atDigest ? ' at digest time' : ''}: ${due.count} finished job${due.count === 1 ? '' : 's'}${due.project ? ` on ${due.project}` : ''}; its proposals will wait for you`)
+  } finally {
+    autoRetroBusy = false
+  }
 }
 
 // ---- /jobdesk doctor and init
@@ -1818,6 +1855,7 @@ async function initConfig($: $): Promise<string> {
     leader: { model: LEAD_DEFAULTS.model, effort: LEAD_DEFAULTS.effort ?? 'medium', compactAt: LEAD_DEFAULTS.compactAt, idleMinutes: LEAD_DEFAULTS.idleMinutes },
     worktrees: true,
     digest: '18:00',
+    retro: { after: 8, atDigest: 3 },
     env: {},
   }
   await $.process.run(['mkdir', '-p', '-m', '700', path.replace(/\/config\.json$/, '')], { timeoutMs: 10_000 }).catch(() => undefined)
@@ -1830,6 +1868,7 @@ async function initConfig($: $): Promise<string> {
     '- parallel: how many jobs each runner runs at once.',
     '- leader: the leader\'s model ("" for the session\'s), effort (low … max), compactAt (tokens; 0 never) and idleMinutes.',
     '- digest: when the day\'s summary is sent as a notification (local time; remove it for none).',
+    '- retro: a retro starts by itself once a project has `after` finished jobs no retro covered, and at digest time with `atDigest` or more. Each is a model run; its proposals wait for you. Remove it to run retros only when you ask.',
     '- env: plain settings tools read (JIRA_URL, TEST_CMD…). Never secrets: /cred stores those.',
     'jobdesk re-reads it every minute. Then run /jobdesk doctor.',
   ].join('\n')
@@ -1984,6 +2023,7 @@ export const register: Register = (on, options) => {
       void countClaudeSpend($).catch(() => undefined)
       void pump($).catch(() => undefined)
       void maybeDigest($).catch(() => undefined)
+      void autoRetro($, false).catch(() => undefined)
     })
     // Animate while anything runs or waits: spinners, the pulsing gate card, the growing lanes.
     $.clock.every(250, () => {

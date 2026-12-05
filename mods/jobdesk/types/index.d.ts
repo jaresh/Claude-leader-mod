@@ -332,7 +332,15 @@ export type Slots = { claude: number; copilot: number }
  * The developer's settings from ~/.claude/jobdesk/config.json (spend limits,
  * parallel slots, worktrees, the digest time) and the spend ledger.
  */
-export type DevSettings = { cfg?: BudgetConfig; ledger: Ledger; slots?: Partial<Slots>; worktrees?: boolean; digest?: string }
+export type DevSettings = { cfg?: BudgetConfig; ledger: Ledger; slots?: Partial<Slots>; worktrees?: boolean; digest?: string; retro?: RetroSchedule }
+
+/**
+ * When a retro starts by itself (local/config.json `retro`): once a project has
+ * `after` finished jobs no retro covered yet, and at digest time when it has at
+ * least `atDigest`. Absent, retros start only when asked. Either way the
+ * proposals wait for the owner.
+ */
+export type RetroSchedule = { after?: number; atDigest?: number }
 
 declare module 'claude-code' {
   interface PluginState {

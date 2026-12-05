@@ -937,6 +937,49 @@ test('the daily digest: once, at the time the owner set, with what finished, wha
   expect(sent[0]).toContain('Spend: claude $0.00/30 day')
 })
 
+test("a retro starts by itself once enough jobs finished; one the owner cancels waits for new jobs; its proposals wait for the owner", async ($, on) => {
+  const { spawns } = world(on, { '/repo/local/config.json': JSON.stringify({ retro: { after: 2 } }) }, { ownClock: true, store: {} })
+  const clock = mock.clock(on, { now: new Date(2026, 4, 20, 10, 0).getTime() })
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  const finish = async (title: string) => {
+    await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'investigation', title, task: 'x', runner: 'claude' })
+    await $.agent.report(report(`a${spawns.length}`, `<job-done>${title} done</job-done>`))
+  }
+  const retros = () => spawns.filter(s => s.subagent_type === 'jobdesk:retro').length
+  await finish('One')
+  await clock.advance(3_000)
+  expect(retros()).toBe(0)
+  await finish('Two')
+  await clock.advance(3_000)
+  expect(retros()).toBe(1)
+  expect(String((await $.tool.call({ tool: 'mcp__jobdesk__job_status' })).result)).toContain('#3 retro')
+  // The owner cancels it: the same jobs do not start another, nor does one new job.
+  await $.tool.call({ tool: 'mcp__jobdesk__job_answer', job: 3, decision: 'cancel' })
+  await clock.advance(3_000)
+  await finish('Four')
+  await clock.advance(3_000)
+  expect(retros()).toBe(1)
+  // A second new one does; it covers everything queued, and stops at its gate like any retro.
+  await finish('Five')
+  await clock.advance(3_000)
+  expect(retros()).toBe(2)
+  expect(spawns.at(-1)!.prompt).toContain('Finished jobs in the retro queue (4)')
+})
+
+test('at digest time a retro starts for what finished, so its proposals wait in the morning', async ($, on) => {
+  const evening = new Date(2026, 4, 20, 18, 0).getTime()
+  const config = { digest: '18:00', retro: { after: 10, atDigest: 1 } }
+  const { spawns } = world(on, { '/repo/local/config.json': JSON.stringify(config) }, { ownClock: true, store: {} })
+  const clock = mock.clock(on, { now: evening - 10_000 })
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'investigation', title: 'Why slow', task: 'x', runner: 'claude' })
+  await $.agent.report(report('a1', '<job-done>cache misses</job-done>'))
+  await clock.advance(3_000)
+  expect(spawns.filter(s => s.subagent_type === 'jobdesk:retro')).toHaveLength(0)
+  await clock.advance(10_000)
+  expect(spawns.filter(s => s.subagent_type === 'jobdesk:retro')).toHaveLength(1)
+})
+
 test('a plan links its items by position: same titles are fine, and an item whose dependency was not made is not queued', async ($, on) => {
   world(on, { '/repo/local/config.json': JSON.stringify({ parallel: { claude: 1 } }) })
   await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })

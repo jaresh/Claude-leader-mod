@@ -4,7 +4,7 @@
 
 import { expect, test } from 'claude-code/testing'
 
-import { applyProposals, autoGateFor, chain, choices, parseAsk, parseLearned, parseProposals, parseReport, pickOf, proposalLine, recordOf } from './hooks/decide'
+import { applyProposals, autoGateFor, chain, choices, parseAsk, parseLearned, parseProposals, parseReport, parseSchedule, pickOf, proposalLine, recordOf, retrosDue } from './hooks/decide'
 
 const opt = (attrs: string, text: string) => `<option${attrs}>${text}</option>`
 
@@ -233,4 +233,26 @@ test("a retro's knowledge proposals: one fact per line, or a removal; they never
   const { next, applied } = applyProposals({}, {}, job, 5)
   expect([applied.length, next.kinds, next.guidance]).toEqual([2, undefined, undefined])
   expect(next.retros!.at(-1)!.applied.map(a => a.type)).toEqual(['knowledge', 'knowledge'])
+})
+
+test('a retro schedule from the config: whole numbers from 1 to 50, anything else unset', () => {
+  expect(parseSchedule({ after: 8, atDigest: 3 })).toEqual({ after: 8, atDigest: 3 })
+  expect(parseSchedule({ after: 5 })).toEqual({ after: 5 })
+  expect(parseSchedule({ after: 0, atDigest: 51 })).toBeUndefined()
+  expect(parseSchedule({ after: 2.5, atDigest: '3' })).toBeUndefined()
+  expect(parseSchedule('often')).toBeUndefined()
+  expect(parseSchedule(undefined)).toBeUndefined()
+})
+
+test('which retros a schedule calls for: per project, only jobs no retro covered, the fullest first', () => {
+  const rec = (job: number, project?: string) => ({ job, ...(project ? { project } : {}) }) as never
+  const records = [rec(1, 'app'), rec(2, 'app'), rec(3, 'app'), rec(4, 'shop'), rec(5, 'shop'), rec(6)]
+  expect(retrosDue(records, [], { after: 2 }, false)).toEqual([{ project: 'app', count: 3 }, { project: 'shop', count: 2 }])
+  expect(retrosDue(records, [], { after: 3 }, false)).toEqual([{ project: 'app', count: 3 }])
+  // Jobs an earlier retro covered (one the owner cancelled, say) do not count again.
+  expect(retrosDue(records, [1, 2], { after: 2 }, false)).toEqual([{ project: 'shop', count: 2 }])
+  // The leader's own jobs, at digest time, against atDigest.
+  expect(retrosDue(records, [], { after: 9, atDigest: 1 }, true)).toEqual([{ project: 'app', count: 3 }, { project: 'shop', count: 2 }, { count: 1 }])
+  expect(retrosDue(records, [], { atDigest: 1 }, false)).toEqual([])
+  expect(retrosDue(records, [], undefined, true)).toEqual([])
 })

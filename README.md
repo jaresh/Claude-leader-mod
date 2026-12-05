@@ -291,6 +291,15 @@ The queue is kept per project in the mod's store, so it builds up across session
 
 When you want a retro, press that button, type `/retro`, or ask the leader (`retro_run`). It runs as a job of its own: **Gather → Analyse → Proposals ⏸ → Apply**.
 
+A retro can also start on its own if you set `"retro": { "after": 8, "atDigest": 3 }` in your config:
+- one starts once a project has 8 finished jobs that no retro has covered yet;
+- at digest time, one starts for any project with 3 or more, so its proposals are waiting for you in the morning;
+- it stops at the Proposals gate like any other retro, so nothing applies until you accept;
+- if you cancel it, the same jobs don't start another one;
+- each one is a model run, so leave the setting out if you only want retros when you ask.
+
+`/jobdesk init` writes these values for you.
+
 - A read-only `jobdesk:retro` agent looks for patterns across the queued jobs. Examples: a gate you keep sending back, changes you keep asking for, blocked tools, or cancelled jobs.
 - It proposes at most 6 changes, each with the jobs that show the pattern:
   - **workflow**: a kind's new phase list, or a new kind;
