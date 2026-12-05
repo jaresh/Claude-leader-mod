@@ -199,11 +199,11 @@ export const register: Register = on => {
     return next(e)
   })
 
-  on('agent.offer', { agent: REVIEWER }, () => ({ isOffered: false }))
+  on('agent.offer', { agent: REVIEWER }, () => ({ isOffered: false })).catch(() => ({ isOffered: false }))
 
   on('tool.run', { tool: 'mcp__reviewdesk__review_start' as unknown as RegExp }, async ($, e) => ({
     result: await startReview($, String((e as unknown as Record<string, unknown>).base ?? 'HEAD')),
-  }))
+  })).catch((_$, _e, next) => ({ result: `reviewdesk: review_start failed: ${String(next.error ?? 'unknown error').slice(0, 300)}` }))
 
   on('command.run', { command: 'reviewdesk' }, async ($, e) => {
     const arg = String(e.args ?? '').trim()
@@ -243,7 +243,7 @@ export const register: Register = on => {
     refresh($)
     $.ui.toast(`Review ready: ${found.length} finding${found.length === 1 ? '' : 's'}`)
     return { consumed: `review against ${r.base}: ${found.length} findings shown in the Review pane` }
-  })
+  }).catch(($, e, next) => next(e))
 
   // Desktop app: right-click code in the transcript to comment on it.
   on('ui.render', { component: 'ContextMenu' }, async ($, e, next) => {
