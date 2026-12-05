@@ -8,6 +8,8 @@ import { hostOf, mayUse, redact, touchesStore } from './credentials'
 import { leadSettings } from './leader'
 import type { LeadSettings } from './leader'
 import { isProjectName, knowledgeOf, mergeWorkflows, onboardingTask, parseProject, projectJson, projectName, PROJECTS_DIR, projectSection, scanFacts, toolPrefix, withFacts } from './projects'
+import { describeOutcome, firstPr, outcomeOf, WATCH_FOR } from './outcome'
+import type { BranchFacts } from './outcome'
 import { busy, parseSlots, readiness, slotsFor } from './queue'
 import { bridgeConfig, COPILOT_PROTOCOL, copilotArgv, copilotEnv, phaseLine, sessionUuid } from './copilot'
 import { afterGate, applyProposals, autoGateFor, chain, choices, gateStats, parseProposals, parseReport, phaseNow, pickOf, proposalLine, recordOf, segment, tierDown } from './decide'
@@ -171,7 +173,8 @@ Look for patterns across jobs, for example:
 - options the owner keeps picking, or their own answers that repeat the same request;
 - tool calls the guard blocked: a phase that should allow something, or workers trying what they must not;
 - jobs that failed or were cancelled, and why; long waits on the owner; phases that never add anything;
-- how Copilot jobs went next to Claude jobs.
+- how Copilot jobs went next to Claude jobs;
+- what became of the work (the outcome of each record): merged and how soon, CI on its PR, a revert. Merged with no follow-up is the best evidence of what works. A record whose outcome is not final may still change, and a job never merged is not failed by that alone: the owner may have taken the work another way.
 
 Rules:
 - Call ${T('job_progress')} at the start of each phase (Gather, Analyse) with a one-line note. You may read the repository, read-only.
@@ -1000,6 +1003,69 @@ async function ensureWorktree($: $, job: Job): Promise<Job['worktree']> {
   return tree
 }
 
+/** What git and gh know of a finished job's branch now. Reads only: nothing is fetched or changed. */
+async function branchFacts($: $, job: Job): Promise<BranchFacts | undefined> {
+  const tree = job.worktree!
+  const p = job.project ? (await read($, projects))[job.project] : undefined
+  const root = p?.path ?? (await $.session.cwd())
+  const git = async (args: string[]): Promise<string | undefined> => {
+    const r = await $.process.run(['git', '-C', root, ...args], { timeoutMs: 60_000 }).catch(() => undefined)
+    return r?.exitCode === 0 ? r.stdout : undefined
+  }
+  // The tip is remembered: the branch may be deleted once its PR is merged.
+  const tip = (await git(['rev-parse', '--verify', '--quiet', `refs/heads/${tree.branch}`]))?.trim() || job.outcome?.tip || undefined
+  let commits: string[] = []
+  if (tip) {
+    const log = await git(['rev-list', `${tree.base}..${tip}`])
+    if (log === undefined) return undefined
+    commits = log.split('\n').filter(Boolean)
+  }
+  const def = p?.branch ?? 'main'
+  let landedOn: string | undefined
+  for (const ref of [def, `origin/${def}`]) {
+    if (!landedOn && tip && (await git(['merge-base', '--is-ancestor', tip, ref])) !== undefined) landedOn = ref
+  }
+  const landed = landedOn && tip ? await git(['log', '--ancestry-path', '--format=%ct', `${tip}..${landedOn}`]) : undefined
+  const oldest = landed?.split('\n').filter(Boolean).at(-1)
+  const later = await git(['log', '--format=%B%x00', '-n', '500', `${tree.base}..${def}`])
+  const listed = await $.process.run(['gh', 'pr', 'list', '--head', tree.branch, '--state', 'all', '--json', 'number,state,mergedAt,url,statusCheckRollup', '--limit', '1'], { cwd: root, timeoutMs: 60_000 }).catch(() => undefined)
+  return {
+    tip,
+    commits,
+    inDefault: landedOn !== undefined,
+    landedAt: oldest ? Number(oldest) * 1000 : undefined,
+    pr: firstPr(listed?.exitCode === 0 ? listed.stdout : undefined),
+    laterMessages: later?.split('\0') ?? [],
+  }
+}
+
+let checkingOutcomes = false
+/**
+ * What became of each finished code job's branch: merged and how soon, CI on its PR, reverted since. A job is
+ * watched for WATCH_FOR after it ended, and a settled outcome is not checked again. Only the outcome changes:
+ * the job keeps the time it ended.
+ */
+async function checkOutcomes($: $): Promise<void> {
+  if (checkingOutcomes) return
+  checkingOutcomes = true
+  try {
+    const now = await $.clock.now()
+    const watched = (await read($, jobs)).filter(j => isEnded(j.status) && j.worktree && now - j.updatedAt < WATCH_FOR && !j.outcome?.final)
+    for (const job of watched) {
+      const facts = await branchFacts($, job)
+      if (!facts) continue
+      const outcome = outcomeOf(facts, job.updatedAt, now)
+      if (JSON.stringify({ ...outcome, checkedAt: 0 }) === JSON.stringify({ ...job.outcome, checkedAt: 0 })) continue
+      if (outcome.merged && !job.outcome?.merged) await addLog($, 'note', `⎇ merged: ${describeOutcome(outcome, job.updatedAt)}`, job.id)
+      await update($, jobs, list => list.map(j => (j.id === job.id ? { ...j, outcome } : j)))
+      await update($, queue, list => list.map(r => (r.job === job.id ? { ...r, outcome } : r)))
+      await saveQueue($)
+    }
+  } finally {
+    checkingOutcomes = false
+  }
+}
+
 /** What a job changed in its worktree since its base: commits and files, short. */
 async function changesIn($: $, tree: NonNullable<Job['worktree']>): Promise<string> {
   const git = (argv: string[]) => $.process.run(['git', '-C', tree.path, ...argv], { timeoutMs: 30_000 }).catch(() => undefined)
@@ -1511,6 +1577,7 @@ function statusText(list: Job[]): string {
           : []),
         j.note ? `  last note: ${j.note}` : '',
         j.result ? `  result: ${j.result}` : '',
+        j.outcome ? `  outcome: ${describeOutcome(j.outcome, j.updatedAt)}` : '',
       ]
         .filter(Boolean)
         .join('\n')
@@ -1577,6 +1644,7 @@ async function digestText($: $): Promise<string> {
   return [
     `jobdesk today: ${done.length} done, ${stopped.length} stopped, ${waiting.length} wait for you, ${queued.length} queued`,
     ...done.map(j => `✓ #${j.id} ${j.title}${j.cost ? ` ($${j.cost.toFixed(2)})` : ''}`),
+    ...done.filter(j => j.outcome).map(j => `  ↳ #${j.id} ${describeOutcome(j.outcome!, j.updatedAt)}`),
     ...stopped.map(j => `✗ #${j.id} ${j.title}: ${j.status}`),
     ...waiting.map(j => `⏸ #${j.id} ${j.title}: ${j.ask?.type ?? 'input'}`),
     branches.length ? `Branches to merge: ${branches.join(', ')}` : '',
@@ -1757,6 +1825,9 @@ export const register: Register = (on, options) => {
     await loadSettings($)
     // The config is re-read every minute: a changed limit applies without a reload.
     $.clock.every(60_000, () => void loadSettings($).catch(() => undefined))
+    // What became of finished jobs' branches: checked now, then hourly while a job is still watched.
+    await checkOutcomes($).catch(() => undefined)
+    $.clock.every(3_600_000, () => void checkOutcomes($).catch(() => undefined))
     await $.agent.register({
       name: 'worker',
       description: 'A jobdesk worker. Started by the jobdesk tools, not directly.',

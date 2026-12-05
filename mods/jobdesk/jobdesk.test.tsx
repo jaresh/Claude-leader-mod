@@ -161,7 +161,7 @@ test('workers may not push, and the leader can relay a cancel', async ($, on) =>
 })
 
 /** The engine beneath the mod, shared by the tests below: spawns and file writes are recorded. */
-function world(on: Parameters<Parameters<typeof test>[1]>[1], seed: Record<string, string> = {}, opts: { store?: Record<string, unknown>; ownClock?: boolean; creds?: Record<string, string>; stdout?: string; spend?: { usd: number }; context?: { tokens: number }; agentTokens?: number; cwd?: string } = {}) {
+function world(on: Parameters<Parameters<typeof test>[1]>[1], seed: Record<string, string> = {}, opts: { store?: Record<string, unknown>; ownClock?: boolean; creds?: Record<string, string>; stdout?: string; spend?: { usd: number }; context?: { tokens: number }; agentTokens?: number; cwd?: string; run?: (argv: readonly string[]) => { exitCode: number; stdout: string } | undefined } = {}) {
   const spawns: { prompt: string; subagent_type?: string; parentAgentId?: string; description?: string }[] = []
   const writes: { path: string; text: string }[] = []
   const tools: string[] = []
@@ -242,6 +242,9 @@ function world(on: Parameters<Parameters<typeof test>[1]>[1], seed: Record<strin
       return out('', 2, 'not in the test')
     }
     runs.push({ argv: e.argv, env: e.init?.env, cwd: e.init?.cwd })
+    // A test can answer a command itself: git and gh about a job's branch.
+    const scripted = opts.run?.(e.argv)
+    if (scripted) return { value: { ...scripted, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
     return { value: { exitCode: 0, stdout: opts.stdout ?? `ran ${e.argv[3]}`, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
   return { spawns, writes, tools, files, runs, helper, statuses, notes }
@@ -1094,4 +1097,27 @@ test('a new project on request: a git repository in repos/, registered at once, 
   expect(String((await $.command.run({ command: 'project', args: 'new billing again' })).text)).toBe('There is a project billing already.')
   expect(String((await $.command.run({ command: 'project', args: 'new Bad_Name' })).text)).toContain('is not a project name')
   expect(String((await $.tool.call({ tool: 'mcp__jobdesk__project_add', name: 'x' })).result)).toContain('or create: true with a name')
+})
+
+test("a finished job's branch is checked: merged and how soon, its PR's CI; the job keeps its end time", async ($, on) => {
+  const job = {
+    id: 1, kind: 'implementation', title: 'Add flag', task: 'x', phases: [{ name: 'Implement' }], phase: 1, status: 'done',
+    startedAt: 0, updatedAt: 0, runner: 'claude', worktree: { path: '/repo/local/worktrees/repo-job-1', branch: 'jobdesk/job-1-a', base: 'aaa1111' },
+  }
+  const pr = [{ number: 7, state: 'MERGED', mergedAt: '1970-01-01T00:10:00Z', url: 'https://example.test/pull/7', statusCheckRollup: [{ conclusion: 'SUCCESS' }] }]
+  const { runs } = world(on, {}, {
+    store: { 'jobs:/repo': [job] },
+    run: argv => {
+      if (argv[0] === 'gh') return { exitCode: 0, stdout: JSON.stringify(pr) }
+      if (argv.includes('rev-parse')) return { exitCode: 0, stdout: 'bbb2222\n' }
+      if (argv.includes('rev-list')) return { exitCode: 0, stdout: 'bbb2222\n' }
+      // Squash-merged: the branch's tip is not in the default branch; the PR says it merged.
+      if (argv.includes('merge-base')) return { exitCode: 1, stdout: '' }
+      return { exitCode: 0, stdout: '' }
+    },
+  })
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  const status = String((await $.tool.call({ tool: 'mcp__jobdesk__job_status' })).result)
+  expect(status).toContain('outcome: merged 10m after it ended · CI passed · PR #7')
+  expect(runs.some(r => r.argv[0] === 'gh' && r.argv.includes('jobdesk/job-1-a'))).toBe(true)
 })

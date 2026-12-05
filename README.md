@@ -284,6 +284,7 @@ Every job that finishes (done, failed or cancelled) joins a retro queue. jobdesk
 - how many rounds each gate took;
 - every answer you gave: the option you picked, and your own words;
 - tool calls the guard blocked, the workers' notes, and fallbacks from a fork to a fresh worker.
+- what became of the job's branch: merged and how soon, the CI result on its PR, and whether a later commit reverted it. jobdesk reads git and gh for each finished code job at start and hourly, for 30 days after it ended, and never changes anything to find out. A merge with no revert is the best evidence of what works.
 
 The queue is kept per project in the mod's store, so it builds up across sessions. The pane shows `↻ retro N queued` with a **Run retro** button.
 

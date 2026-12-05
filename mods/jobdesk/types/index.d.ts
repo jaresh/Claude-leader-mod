@@ -189,6 +189,8 @@ export type Job = {
   modelNow?: string
   /** The git worktree a job that changes code runs in: its own folder and branch, from `base`. */
   worktree?: { path: string; branch: string; base: string }
+  /** What became of the branch after the job ended: merged, CI, reverted. */
+  outcome?: Outcome
   /** Jobs that must be done before this one starts. */
   after?: number[]
   /** What the leader asked for: the runner is chosen by the spend limits when the job starts. */
@@ -199,6 +201,21 @@ export type Job = {
   retroOf?: number[]
   proposals?: Proposal[]
   picks?: Record<string, boolean>
+}
+
+/** What became of a finished job's branch, from git and its PR. Checked for a while after the job ends; final once nothing more is expected to change. */
+export type Outcome = {
+  checkedAt: number
+  final: boolean
+  /** The branch's tip, kept so the check still finds the work once the branch is deleted. */
+  tip?: string
+  merged?: boolean
+  mergedAt?: number
+  reverted?: boolean
+  ci?: 'passed' | 'failed' | 'pending' | 'none'
+  pr?: { number: number; url: string; state: 'open' | 'merged' | 'closed' }
+  /** Why the check stopped, when it did not stop on a merge. */
+  note?: string
 }
 
 /** What the retro learns from one finished job, built by the mod from what it tracked. */
@@ -226,6 +243,8 @@ export type RetroRecord = {
   /** What the job's runs cost, estimated, in US dollars. */
   cost?: number
   project?: string
+  /** What became of the branch: the check keeps it current while the record waits for a retro. */
+  outcome?: Outcome
   endedAt: number
 }
 
