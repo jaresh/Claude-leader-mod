@@ -767,3 +767,16 @@ test('a phase names its model; near the Claude limit workers run a tier down', a
   // The run after the plan starts at Reproduce (haiku) before the worker reports it.
   expect(sent).toEqual(['opus', 'haiku', 'haiku', 'sonnet', 'haiku'])
 })
+
+test('a job that changes code runs in a worktree and branch of its own; a read-only one in the repo', async ($, on) => {
+  const { spawns, runs } = world(on)
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'implementation', title: 'Add flag', task: 'x', runner: 'claude' })
+  await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'investigation', title: 'Why', task: 'y', runner: 'claude' })
+  const add = runs.find(r => r.argv.includes('worktree'))!.argv
+  expect(add.slice(0, 6)).toEqual(['git', '-C', '/repo', 'worktree', 'add', '-b'])
+  expect(add[6]).toMatch(/^jobdesk\/job-1-/)
+  expect(String((spawns[0] as { cwd?: string }).cwd)).toMatch(/^\/home\/me\/\.claude\/jobdesk\/worktrees\/repo-job-1-/)
+  expect((spawns[1] as { cwd?: string }).cwd).toBeUndefined()
+  expect(runs.filter(r => r.argv.includes('worktree'))).toHaveLength(1)
+})

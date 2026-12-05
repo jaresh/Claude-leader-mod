@@ -528,18 +528,20 @@ async function runTool($: $, tool: ToolDef, input: Record<string, unknown>): Pro
 async function loadBudget($: $): Promise<void> {
   let cfg: Budget['cfg']
   let slots: Budget['slots']
+  let worktrees = true
   try {
     const path = `${await home($)}/.claude/jobdesk/config.json`
     if (await $.fs.exists(path)) {
-      const raw = JSON.parse(String(await $.fs.read(path))) as { budgets?: unknown; parallel?: unknown }
+      const raw = JSON.parse(String(await $.fs.read(path))) as { budgets?: unknown; parallel?: unknown; worktrees?: unknown }
       cfg = parseBudgets(raw.budgets)
       slots = parseSlots(raw.parallel)
+      worktrees = raw.worktrees !== false
     }
   } catch {
     // A broken config sets no limits; /tools shows the file was skipped.
   }
   const ledger = ((await $.store.get(SPEND_KEY).catch(() => undefined)) as Ledger | undefined) ?? emptyLedger()
-  await update($, budget, b => ({ ...b, cfg, ledger, slots }))
+  await update($, budget, b => ({ ...b, cfg, ledger, slots, worktrees }))
   await refreshStatus($)
 }
 
@@ -611,17 +613,22 @@ const live = new Map<number, () => void>()
 async function spawnRun($: $, next: Job, prompt: string, forkOf?: string, handoff = ''): Promise<string> {
   const wf = await read($, workflows)
   const tb = await read($, toolbox)
+  // A job that changes code works in a git worktree of its own, so parallel jobs never touch each other's files.
+  const tree = await ensureWorktree($, next)
+  if (tree) next = { ...next, worktree: tree }
   if (next.runner === 'copilot') return runCopilot($, next, prompt, handoff, wf)
   const type = next.kind === 'retro' ? RETRO : WORKER
+  const cwd = next.worktree?.path
   // A description unique to this run, so the worker can also be found in the agent list.
   const description = `job #${next.id} ${next.kind} run ${++runs}`
   let spawned = forkOf
     ? await $.agent.spawn({ prompt, description, subagentType: 'fork', parentAgentId: forkOf })
-    : await $.agent.spawn({ prompt: firstPrompt(next, wf, tb) + handoff, description, subagentType: type })
+    : await $.agent.spawn({ prompt: firstPrompt(next, wf, tb) + handoff, description, subagentType: type, ...(cwd ? { cwd } : {}) })
   let fellBack = false
   if (forkOf && spawned.deny !== undefined) {
     fellBack = true
     spawned = await $.agent.spawn({
+      ...(cwd ? { cwd } : {}),
       prompt: `${firstPrompt(next, wf, tb)}\n\nEarlier runs of this job, in short:${handoff}\n\n${prompt}`,
       description,
       subagentType: type,
@@ -651,17 +658,20 @@ async function spawnRun($: $, next: Job, prompt: string, forkOf?: string, handof
 async function finishRun($: $, job: Job, outcome: 'completed' | 'failed' | 'stopped', text: string): Promise<string | undefined> {
   const parsed = parseReport(text)
   const now = await $.clock.now()
+  const changes = job.worktree ? await changesIn($, job.worktree) : ''
   if (parsed.done !== undefined && job.kind !== 'retro') {
     await patch($, job.id, j => ({ ...j, status: 'done', result: parsed.done, phase: j.phases.length }))
     $.ui.toast(`✓ job #${job.id} done: ${job.title}`)
-    return `jobdesk: job #${job.id} (${job.kind}${job.runner === 'copilot' ? ', Copilot' : ''}) "${job.title}" is done.\n${parsed.done}`
+    return `jobdesk: job #${job.id} (${job.kind}${job.runner === 'copilot' ? ', Copilot' : ''}) "${job.title}" is done.\n${parsed.done}${changes ? `\n${changes}\nThe owner merges the branch; jobdesk doesn't.` : ''}`
   }
   if (outcome !== 'completed' && !parsed.ask) {
     await patch($, job.id, j => ({ ...j, status: 'failed', result: `worker ${outcome}: ${text.trim().slice(-200)}` }))
     return `jobdesk: job #${job.id} (${job.kind}) ${outcome}.\n${text.trim().slice(-1500)}`
   }
   // A gate, a question, or a report with no marker: the owner decides.
-  const ask: Ask = parsed.ask ? { ...parsed.ask, at: now } : { type: job.kind === 'retro' ? 'review' : 'question', text: text.trim().slice(-1500), at: now }
+  const asked: Ask = parsed.ask ? { ...parsed.ask, at: now } : { type: job.kind === 'retro' ? 'review' : 'question', text: text.trim().slice(-1500), at: now }
+  // A review shows what the job changed, from its worktree, not only what the worker says it did.
+  const ask: Ask = asked.type === 'review' && changes ? { ...asked, text: `${asked.text}\n\n${changes}` } : asked
   const proposals = job.kind === 'retro' ? (parseProposals(text) ?? []) : undefined
   const waiting = await patch($, job.id, j => ({ ...j, status: 'needs-input', ask, ...(proposals ? { proposals, picks: {} } : {}) }))
   // A gate the owner accepted an auto-gate for: approved with the worker's recommendation, without asking.
@@ -701,7 +711,7 @@ async function runCopilot($: $, next: Job, prompt: string, handoff: string, wf: 
   })
   await patch($, next.id, j => ({ ...j, phase: next.phase, status: 'running', model, agentId: undefined, ask: undefined, note: `starting ${argv[0]}…` }))
   // Stored credentials and the vault passphrase are blanked in Copilot's environment: it reaches them only through the bridge.
-  const stream = $.process.spawn({ argv, cwd: await $.session.cwd(), env: copilotEnv((await read($, creds)).names) })
+  const stream = $.process.spawn({ argv, cwd: next.worktree?.path ?? (await $.session.cwd()), env: copilotEnv((await read($, creds)).names) })
   let isStopped = false
   live.set(next.id, () => {
     isStopped = true
@@ -753,6 +763,56 @@ async function runCopilot($: $, next: Job, prompt: string, handoff: string, wf: 
     if (said) await $.prompt.submit({ text: said })
   })()
   return `Job #${next.id} (${next.kind}) started on Copilot (${model}): ${chain({ ...next, status: 'running' })}`
+}
+
+// ---- worktrees
+
+/**
+ * The worktree a job that changes code runs in: made at its first run (a new
+ * branch jobdesk/job-<id>-<stamp> from HEAD, in ~/.claude/jobdesk/worktrees),
+ * reused after. None for read-only kinds, retros, outside git, or when the
+ * owner set "worktrees": false.
+ */
+async function ensureWorktree($: $, job: Job): Promise<Job['worktree']> {
+  if (job.worktree && (await $.fs.exists(job.worktree.path))) return job.worktree
+  if (job.kind === 'retro' || job.phases.every(p => p.readOnly) || (await read($, budget)).worktrees === false) return undefined
+  const root = await $.session.cwd()
+  const git = (argv: string[]) => $.process.run(['git', '-C', root, ...argv], { timeoutMs: 60_000 })
+  const head = await git(['rev-parse', 'HEAD']).catch(() => undefined)
+  if (!head || head.exitCode !== 0) return undefined
+  const base = head.stdout.trim()
+  const stamp = (await $.clock.now()).toString(36)
+  const branch = `jobdesk/job-${job.id}-${stamp}`
+  const path = `${await home($)}/.claude/jobdesk/worktrees/${root.split('/').pop() ?? 'repo'}-job-${job.id}-${stamp}`
+  const made = await git(['worktree', 'add', '-b', branch, path, base])
+  if (made.exitCode !== 0) {
+    await addLog($, 'note', `no worktree: ${made.stderr.trim().slice(0, 70)}; the job runs in the repo`, job.id)
+    return undefined
+  }
+  const tree = { path, branch, base }
+  await patch($, job.id, j => ({ ...j, worktree: tree }))
+  await addLog($, 'note', `⎇ worktree ${branch}`, job.id)
+  return tree
+}
+
+/** What a job changed in its worktree since its base: commits and files, short. */
+async function changesIn($: $, tree: NonNullable<Job['worktree']>): Promise<string> {
+  const git = (argv: string[]) => $.process.run(['git', '-C', tree.path, ...argv], { timeoutMs: 30_000 }).catch(() => undefined)
+  const log = await git(['log', '--oneline', `${tree.base}..HEAD`])
+  const stat = await git(['diff', '--stat', tree.base])
+  const loose = await git(['status', '--short'])
+  const commits = log?.stdout.trim().split('\n').filter(Boolean) ?? []
+  const files = stat?.stdout.trim().split('\n').filter(Boolean) ?? []
+  const untracked = (loose?.stdout.trim().split('\n') ?? []).filter(l => l.startsWith('??'))
+  if (!commits.length && !files.length && !untracked.length) return `Branch ${tree.branch}: no changes.`
+  return [
+    `Branch ${tree.branch} (worktree ${tree.path.replace(/^.*\/\.claude\//, '~/.claude/')}):`,
+    commits.length ? `${commits.length} commit${commits.length === 1 ? '' : 's'}: ${commits.slice(0, 5).join(' · ')}` : '',
+    ...files.slice(-12),
+    untracked.length ? `untracked: ${untracked.map(l => l.slice(3)).slice(0, 8).join(', ')}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n')
 }
 
 // ---- the toolbox bridge for Copilot workers
@@ -1155,6 +1215,7 @@ function leaderSection(wf: Workflows): string {
 - When the owner asks about a job that waits, show its options from ${T('job_status')} (★ marks the worker's recommendation) the same way, and pass the pick to ${T('job_answer')} as \`option\`, with any words of their own as \`text\`.
 - Never ask the owner to paste a secret into the chat, and never read one out. Toolbox tools get credentials from the jobdesk credential store by themselves; ${T('cred_status')} lists what is stored and what is missing. To add one, the owner runs, in a terminal of their own: python3 <jobdesk>/bin/jobdesk-cred set NAME (the exact command is in /cred).
 - The owner has spend limits for Claude and for Copilot. Start jobs with runner auto (the default) and jobdesk picks the runner by them: when one is near its limit, jobs go to the other. Pass runner and force: true only when the owner asks for a runner in spite of its limit. When job_start says no runner has budget left, ask the owner. ${T('job_status')} shows where each stands; keep your own turns short when Claude is near its limit.
+- Jobs that change code run in a git worktree and branch of their own (jobdesk/job-N-…); their results name the branch. Merging is the owner's call: tell them the branch, never merge it yourself.
 - Plan several jobs in one ${T('jobs_start')} call, with afterItems for the order; jobdesk queues them and starts each when it can, so you need not wait or poll.
 - Finished jobs go to a retro queue. When the owner asks for a retro, call ${T('retro_run')}; its proposals wait for the owner in the Jobs pane.
 - The jobdesk toolbox (${T(TOOL_PREFIX)}* tools: GitHub, Jira and the project's and owner's own) does common operations in one call: use them before working out commands, and name the useful ones in a job's task. A "write" tool acts outside this machine: ask the owner first.${learned.length ? `\n\nLessons from earlier retros, follow them:\n${learned.map(r => `- ${r}`).join('\n')}` : ''}`
@@ -1322,7 +1383,7 @@ export const register: Register = (on, options) => {
       isDeferred: false,
       description: 'Run a retro over the finished jobs in the retro queue. A retro agent proposes changes to job workflows and to worker and leader guidance; the owner accepts or rejects each in the Jobs pane, and the accepted ones are written to .claude/jobdesk/workflows.json.',
     })
-    await $.command.register({ name: 'jobs', description: 'Open the Jobs pane' })
+    await $.command.register({ name: 'jobs', description: 'Open the Jobs pane; /jobs clean removes the worktrees of ended jobs (their branches stay)' })
     await $.command.register({ name: 'gates', description: 'Auto-gates: gates jobdesk approves by itself. /gates lists them, /gates off N removes one' })
     await $.command.register({ name: 'budget', description: 'Spend limits for Claude and Copilot: /budget, /budget spent claude|copilot today|month USD, /budget reload' })
     await $.command.register({
@@ -1520,7 +1581,21 @@ export const register: Register = (on, options) => {
     return { result: await runTool($, tool, args(e)) }
   })
 
-  on('command.run', { command: 'jobs' }, async $ => {
+  on('command.run', { command: 'jobs' }, async ($, e) => {
+    if (String(e.args ?? '').trim() === 'clean') {
+      // Ended jobs' worktrees go; their branches stay for the owner to merge or delete. One with uncommitted work is kept.
+      const root = await $.session.cwd()
+      const out: string[] = []
+      for (const job of (await read($, jobs)).filter(j => isEnded(j.status) && j.worktree)) {
+        const tree = job.worktree!
+        const gone = await $.process.run(['git', '-C', root, 'worktree', 'remove', tree.path], { timeoutMs: 60_000 }).catch(() => undefined)
+        if (gone?.exitCode === 0) {
+          await patch($, job.id, j => ({ ...j, worktree: undefined }))
+          out.push(`#${job.id}: removed; branch ${tree.branch} kept`)
+        } else out.push(`#${job.id}: kept (${(gone?.stderr ?? 'git failed').trim().split('\n')[0]?.slice(0, 80)})`)
+      }
+      return { text: out.length ? out.join('\n') : 'No ended job has a worktree.' }
+    }
     await $.ui.open({ id: PANE, title: 'Jobs' })
     return { text: 'Jobs pane opened.' }
   })

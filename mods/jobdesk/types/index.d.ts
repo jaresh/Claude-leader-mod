@@ -154,6 +154,8 @@ export type Job = {
   /** The phase the worker last reported, and the model its last request went to. */
   phaseNow?: string
   modelNow?: string
+  /** The git worktree a job that changes code runs in: its own folder and branch, from `base`. */
+  worktree?: { path: string; branch: string; base: string }
   /** Jobs that must be done before this one starts. */
   after?: number[]
   /** What the leader asked for: the runner is chosen by the spend limits when the job starts. */
@@ -268,7 +270,7 @@ export type Ledger = { days: Record<string, Partial<Record<Runner, number>>>; se
 /** How many jobs each runner runs at once. */
 export type Slots = { claude: number; copilot: number }
 
-export type Budget = { cfg?: BudgetConfig; ledger: Ledger; slots?: Partial<Slots> }
+export type Budget = { cfg?: BudgetConfig; ledger: Ledger; slots?: Partial<Slots>; worktrees?: boolean }
 
 declare module 'claude-code' {
   interface PluginState {

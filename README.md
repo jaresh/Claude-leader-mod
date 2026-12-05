@@ -213,6 +213,11 @@ The built-in kinds are data (`KINDS` in `mods/jobdesk/hooks/register.tsx`). A re
   - Use a cheap model where the work is simple, and a strong one where gates get sent back. A retro can propose this from each job's cost and how many rounds each gate took.
   - jobdesk sets the model on each request, from the phase the worker last reported.
   - While Claude is past its spend `switchAt` share, workers run one tier down (opus → sonnet → haiku); `"downgrade": false` under `budgets` turns that off.
+- **A worktree per job that changes code.** Jobs whose phases aren't all read-only run in a git worktree and branch of their own, `jobdesk/job-<n>-<stamp>`, under `~/.claude/jobdesk/worktrees`. Parallel jobs never touch each other's files, or yours.
+  - The review gate and the result show what the job changed on its branch: commits, files and untracked files.
+  - Merging is your call; the leader is told to name the branch and never merge it.
+  - `/jobs clean` removes the worktrees of ended jobs and keeps their branches. A worktree with uncommitted work is kept.
+  - `"worktrees": false` in your config runs jobs in the repo itself.
 
 ### Retro queue
 
