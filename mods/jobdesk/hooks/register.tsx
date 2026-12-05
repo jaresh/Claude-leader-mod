@@ -2072,7 +2072,8 @@ export const register: Register = (on, options) => {
         <Text>
           <Text bold color={C.accent}>JOBDESK</Text>
           <Text color={C.dim}> · </Text>
-          <Text color={C.text}>{model}</Text>
+          {/* The model the leader's own requests go to: the leader model when set, else the session's. */}
+          <Text color={C.text}>{lead.model ?? (LEAD.model || model)}</Text>
           <Text color={C.dim}> leads · </Text>
           <Text color={waiting.length > 0 ? pulse(frame) : C.green} bold>
             {waiting.length > 0 ? `${waiting.length} NEED${waiting.length === 1 ? 'S' : ''} YOU` : running.length > 0 ? 'WORKING' : 'IDLE'}
