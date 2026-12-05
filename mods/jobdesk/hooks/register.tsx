@@ -11,7 +11,7 @@ import { applyKnowledge, COMMIT, LEARNED_MAX, isProjectName, knowledgeOf, mergeW
 import { describeOutcome, firstPr, outcomeOf, WATCH_FOR } from './outcome'
 import type { BranchFacts } from './outcome'
 import { busy, parseSlots, readiness, slotsFor } from './queue'
-import { bridgeConfig, COPILOT_PROTOCOL, copilotArgv, copilotEnv, phaseLine, sessionUuid } from './copilot'
+import { bridgeConfig, COPILOT_PROTOCOL, copilotArgv, copilotEnv, phaseLine, sessionUuid, shellFailedReport, shellFailures } from './copilot'
 import { counted, endVerdict, outcomeVerdict, playbookLine, playbookSection, proven, statsKey } from './playbooks'
 import { afterGate, applyProposals, autoGateFor, chain, choices, gateStats, parseProposals, parseReport, parseSchedule, phaseNow, pickOf, proposalLine, recordOf, retrosDue, segment, tierDown } from './decide'
 import { countOp, mergeLayers, missingEnv, parseToolFile, repeatedOps, schemaOf, TOOL_PREFIX, toolArgv, upsertTool } from './toolbox'
@@ -1026,7 +1026,10 @@ async function runCopilot($: $, next: Job, prompt: string, handoff: string, wf: 
     const job = (await read($, jobs)).find(j => j.id === next.id)
     if (!job || job.status === 'cancelled') return
     // Whatever Copilot printed, a value jobdesk handed out this session is cut from it before the owner or the leader reads it.
-    const said = await finishRun($, job, code === 0 ? 'completed' : 'failed', redact(code === 0 ? out : `${out}\n${err}`.trim() || `exit ${code}`, secrets))
+    // A run whose shell never started reports nothing it ran: it fails, saying so, whatever it claims.
+    const broken = shellFailures(`${out}\n${err}`)
+    const text = redact(code === 0 ? out : `${out}\n${err}`.trim() || `exit ${code}`, secrets)
+    const said = await finishRun($, job, code === 0 && !broken ? 'completed' : 'failed', broken ? shellFailedReport(broken, text) : text)
     await pump($)
     if (said) await $.prompt.submit({ text: said })
   })()
@@ -1894,6 +1897,9 @@ async function doctor($: $): Promise<string> {
     if (missing.length === 0) ok(`Copilot CLI: every flag jobdesk passes is in its help (${COPILOT_FLAGS.join(' ')})`)
     else bad(`Copilot CLI lacks ${missing.join(', ')} in its help: Copilot jobs may fail or run without jobdesk's limits. Check hooks/copilot.ts against copilot --help.`)
     if (/premium request|AI credit|AIC/i.test(text)) ok('Copilot help mentions its usage units')
+    // Copilot CLI runs every shell command through /bin/bash, whatever $SHELL or PATH say.
+    if (await $.fs.exists('/bin/bash')) ok('/bin/bash: Copilot workers can run commands')
+    else bad('/bin/bash is missing: Copilot CLI runs its shell there, so every command a Copilot worker runs fails, and its jobs fail with it. On NixOS: services.envfs.enable = true, or link /bin/bash to a bash. Until then, run jobs on Claude.')
   }
 
   // Credentials and the tools that need them.

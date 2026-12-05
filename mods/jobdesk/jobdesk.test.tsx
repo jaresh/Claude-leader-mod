@@ -597,6 +597,38 @@ test('a Copilot worker reaches the toolbox through the bridge, under a Claude wo
   expect(status).not.toContain('s3cr3t-value')
 })
 
+test("a Copilot run whose shell never started fails, whatever it claims", async ($, on) => {
+  world(on, {}, {})
+  const said: string[] = []
+  on('prompt.submit', (_, e) => {
+    said.push(String(e.text))
+    return { drop: 'the test has no leader turn' }
+  })
+  on('http.fetch', () => ({ value: { status: 204, ok: true, headers: {}, text: '' } }))
+  on('clock.sleep', () => ({ value: undefined }))
+  // Copilot CLI where /bin/bash is missing: its shell calls fail, and the model writes the plan anyway, with output it never saw.
+  on('process.spawn', async function* () {
+    yield { stream: 'stdout' as const, text: 'JOB-PHASE: Plan · running the tests\n' }
+    yield { stream: 'stdout' as const, text: '✗ Run the unit tests (shell)\n  └ <shellId: 0 exited with error: Failed to start bash process>\n' }
+    yield { stream: 'stdout' as const, text: '<job-input type="plan-approval">4 tests pass; plan: fix the matrix\n<option recommended approve>Go</option></job-input>\n' }
+    return { value: { code: 0, signal: null } }
+  })
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'investigation', title: 'Smoke', task: 'Run the tests', runner: 'copilot' })
+  let status = ''
+  for (let i = 0; i < 50 && !status.includes('failed'); i++) {
+    await new Promise(r => setTimeout(r, 10))
+    status = String(JSON.stringify((await $.tool.call({ tool: 'mcp__jobdesk__job_status', full: true })).result))
+  }
+  // Not a plan waiting for approval: a failed job that says no command ran.
+  expect(status).toContain('failed')
+  expect(status).not.toContain('needs you')
+  expect(status).toContain("Copilot's shell could not start")
+  // The leader is told the same, so it does not pass the claimed results on.
+  for (let i = 0; i < 50 && !said.length; i++) await new Promise(r => setTimeout(r, 10))
+  expect(said.join('\n')).toContain("Copilot's shell could not start")
+})
+
 test('spend limits: the leader tracks Claude and Copilot spend and delegates by it', async ($, on) => {
   const config = { budgets: { claude: { daily: 25, monthly: 400 }, copilot: { monthly: 300 }, switchAt: 0.7 } }
   const spend = { usd: 0 }
@@ -912,6 +944,10 @@ test('/jobdesk init writes a config to fill in; /jobdesk doctor checks the setup
   expect(report).toContain('✓ Copilot CLI: every flag jobdesk passes is in its help')
   expect(report).toContain('✓ git repository')
   expect(report).toContain('parallel jobs: claude 3, copilot 2')
+  // Copilot's shell is /bin/bash, whatever PATH says: where it is missing, every Copilot command fails.
+  expect(report).toContain('✗ /bin/bash is missing')
+  files['/bin/bash'] = ''
+  expect(String((await $.command.run({ command: 'jobdesk', args: 'doctor' })).text)).toContain('✓ /bin/bash: Copilot workers can run commands')
 })
 
 test('the daily digest: once, at the time the owner set, with what finished, what waits and the spend', async ($, on) => {

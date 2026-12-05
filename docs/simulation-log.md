@@ -1,0 +1,73 @@
+# Simulation log
+
+A record of running the leader on a simulated project, as a developer would day to day: what worked,
+what didn't, and what was fixed. Each fix lands on the simulation branch and goes into one PR.
+
+**The project:** a small build system for Linux driver modules. Two toy drivers are built against a
+matrix of six kernel versions, with a nightly job that runs the unit tests and the matrix and writes
+a report. It is a plain git repository with no remote, so nothing in it reaches GitHub.
+
+**Budget:** Claude on a subscription with unknown daily and 5-hour limits. Copilot on a free plan,
+capped at 2,000 AIC a month (`"copilot": { "monthly": 20, "creditUsd": 0.01 }`). Only small jobs.
+
+## Day 1
+
+### Setup
+
+| Check | Result |
+|---|---|
+| Test suites (`claude plugin test`, the Python tests for the helpers and for setup) | ✓ all pass before any change |
+| `./leader` from the repo, the project registered in `projects/driverbuild/project.json` | ✓ the leader starts jobs on it |
+| A Copilot cap in AIC, shown by `/budget` (`9 of 2,000 AIC`) | ✓ |
+| A dev session's copy of the mods under `~/.claude/dev-mods` | ✗ it was an older build than the repo, so its tools tested old code. Fixed by working only through `./leader`, which loads the repo's mods. |
+
+### Smoke test: one read-only investigation on Copilot
+
+The job: run the unit tests and the build matrix and report the result. Read only.
+
+| Step | Result |
+|---|---|
+| A model Copilot doesn't offer (`claude-haiku-4.5`) | ✓ the job failed at once, and the leader asked which model to retry on, with options |
+| A retry on `auto` | ✓ started, with the plan gate and the findings gate in order |
+| Gates and options in the leader, `job_answer` | ✓ |
+| The Copilot worker running commands | ✗ every shell call failed: see finding 1 |
+| The job's result | ✗ the job reached its gates and then "done" with results that no command produced: see finding 2 |
+
+## Findings
+
+1. **Copilot CLI's shell is hardcoded to `/bin/bash`.** *Environment, now detected.*
+   - Copilot CLI 1.0.61 starts its shell as `/bin/bash`, whatever `PATH` or `$SHELL` say. NixOS has
+     no `/bin/bash`, so each command fails with `Failed to start bash process`.
+   - Ruled out on the way: the PTY module loads and forks bash when called directly, and `bash`,
+     `bubblewrap` and `/dev/ptmx` all work.
+   - *Fixed:* `/jobdesk doctor` reports a missing `/bin/bash` when Copilot is installed, with the NixOS
+     remedy (`services.envfs.enable = true;` or a `/bin/bash` link).
+2. **A Copilot run whose shell never started was taken at its word.** *Bug, fixed.*
+   - With no shell, the model still wrote the output it expected (asked to `echo hello-sim`, it
+     answered `hello-sim`), and jobdesk turned its plan and result into gates and "done".
+   - *Fixed:* jobdesk counts the run's `Failed to start bash process` lines. Such a run fails, its
+     `<job-input>` and `<job-done>` markers are made inert, and the owner and the leader are told,
+     last in the report so the 200 characters kept on the job include it, that nothing was run.
+   - *Tests:* the helper, built from Copilot's real output, and a run through the test world that
+     claims a plan and exits 0.
+3. **The leader chose a gate option the owner didn't name.** *Open.*
+   - The owner said "J2 goes". The leader answered with option 2 ("Approve after rerun"), not the
+     recommended one, and explained why afterwards.
+   - `job_answer` says to use only a decision the owner stated. Its choice was sensible, but the owner
+     never picked an option.
+   - A candidate fix: the leader's guidance to ask which option when the owner's words don't pick one.
+4. **A run with no usage summary is charged one premium request ($0.04).** *Open, minor.*
+   - Job #1 failed before Copilot started work and printed no summary, and the ledger added $0.04
+     (4 AIC). A real run printed `AI Credits 0.17`, which is $0.0017 at $0.01 an AIC.
+   - The fallback overstates small and failed runs, and it is unclear which unit the free plan's
+     2,000 a month counts.
+5. **The model a Copilot plan offers isn't checked.** *Open.*
+   - `claude-haiku-4.5` was refused by this plan. jobdesk's default, `claude-sonnet-4.5`, is untested
+     on it.
+   - `/jobdesk doctor` could list the models Copilot accepts, or the leader could fall back to `auto`.
+
+## Simulated project work, done by hand while the Copilot worker was blocked
+
+- The nightly failed: `gpudemo` was built on kernels 5.4 and 5.9, below its minimum of 5.10.
+- *Fix in the project:* a kernel below a driver's minimum is reported as `SKIP`, and only a real
+  build error fails the nightly. With a test, the matrix exits 0 and the nightly is green.

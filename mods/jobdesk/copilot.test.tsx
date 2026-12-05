@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { bridgeConfig, copilotArgv, copilotEnv, phaseLine, sessionUuid } from './hooks/copilot'
+import { bridgeConfig, copilotArgv, copilotEnv, phaseLine, sessionUuid, shellFailedReport, shellFailures } from './hooks/copilot'
 
 const SID = '0f3a9c21-77aa-4b2c-8d3e-1234567890ab'
 
@@ -44,3 +44,32 @@ test('a Copilot run gets the toolbox bridge, and no credential or passphrase in 
 
 // The full Copilot flow (spawn, stream, gate, resume) is exercised live with tools/fake-copilot:
 // the test kit's stand-in for a streaming child process is not used here.
+
+test("a run whose shell never started is told apart from one that ran its commands", () => {
+  // Copilot CLI 1.0.61's own output where /bin/bash is missing: two failed calls, then the answer the model expected.
+  const real = [
+    '✗ Print the requested greeting (shell)',
+    '  │ echo hello-sim',
+    '  └ <shellId: 0 exited with error: Failed to start bash process>',
+    '',
+    '✗ Print the requested greeting (shell)',
+    '  │ echo hello-sim',
+    '  └ <shellId: 1 exited with error: Failed to start bash process>',
+    '',
+    'hello-sim',
+  ].join('\n')
+  expect(shellFailures(real)).toBe(2)
+  expect(shellFailures('✓ Run tests (shell)\n  └ OK\n<job-done>all good</job-done>')).toBe(0)
+  expect(shellFailures('')).toBe(0)
+  const said = shellFailedReport(2, real)
+  expect(said).toContain('hello-sim')
+  // The reason comes last, short enough to survive the 200 characters kept on the job.
+  expect(said.slice(-200)).toContain("Copilot's shell could not start: 2 commands failed")
+  expect(said.slice(-200)).toContain('/bin/bash')
+  expect(shellFailedReport(1, 'x')).toContain('1 command failed')
+  // A gate or a result built on commands that never ran is no longer one.
+  const claimed = shellFailedReport(1, '<job-input type="plan-approval">4 tests pass</job-input>\n<job-done>ok</job-done>')
+  expect(claimed).not.toContain('<job-input')
+  expect(claimed).not.toContain('<job-done')
+  expect(claimed).not.toContain('</job-')
+})
