@@ -191,8 +191,8 @@ def mutants(src, py=False):
                 continue
             line = src.count('\n', 0, m.start())
             text = src[src.rfind('\n', 0, m.start()) + 1:src.find('\n', m.start())]
-            if not py and re.match(r'\s*(import|export type|type |interface |\w+\??:\s)', text):
-                continue  # types and imports: a change there is a compile matter, not behaviour
+            if not py and re.match(r'\s*(import|export type|type |interface |\w+\??:\s|\|\s)', text):
+                continue  # types and imports (a union's `| …` lines too): erased before anything runs
             if repl is None:
                 if not py and re.search(r'\.slice\(|\.padStart\(|\.padEnd\(|\[\d\]|timeoutMs|_000\b', text) and False:
                     continue
@@ -271,6 +271,31 @@ def run_tests(kind, workdir, timeout):
         return 'survived', ''
     failed = re.findall(r'\(fail\) (.*?) \[', out) or re.findall(r'(?m)^(?:FAIL|ERROR): (\S+)', out)
     return 'killed', failed[0][:70] if failed else 'failed'
+
+
+ACCEPTED = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'mutants-accepted.txt')
+
+
+def split_accepted(survivors, sources):
+    """Survivors listed in mutants-accepted.txt (file | text of the line | mutation | why) and the rest.
+    A line is named by its text, not its number, so an entry outlives edits elsewhere in the file."""
+    rules = []
+    if os.path.exists(ACCEPTED):
+        for line in open(ACCEPTED):
+            if line.strip() and not line.startswith('#'):
+                f, text, mutation, _why = [x.strip() for x in line.split(' | ', 3)]
+                rules.append((f, text, mutation))
+    accepted, rest = [], []
+    for sv in survivors:
+        f, desc = sv.split(':', 1)
+        n, mutation = desc.split(': ', 1)
+        lines = sources[f].split('\n')
+        text = lines[int(n) - 1].strip() if int(n) <= len(lines) else ''
+        if any(f == rf and text.startswith(rt) and mutation == rm for rf, rt, rm in rules):
+            accepted.append(sv)
+        else:
+            rest.append(sv)
+    return accepted, rest
 
 
 def main():
@@ -355,9 +380,15 @@ def main():
             if i % 25 == 0:
                 print(f'  {i}/{len(work)} · {results} · {int(time.time() - t0)}s', flush=True)
     shutil.rmtree(base, ignore_errors=True)
+    accepted, open_ = split_accepted(survivors, {f: open(os.path.join(mod, f)).read() for f in files})
     valid = results['killed'] + results['survived']
     score = 100 * results['killed'] / valid if valid else 100
-    report = [f'mutation score {score:.1f}%: {results["killed"]} killed, {results["survived"]} survived, {results["invalid"]} invalid', *sorted(survivors)]
+    report = [
+        f'mutation score {score:.1f}%: {results["killed"]} killed, {results["survived"]} survived '
+        f'({len(accepted)} of them accepted as equivalent, see tools/mutants-accepted.txt), {results["invalid"]} invalid',
+        *sorted(open_),
+        *([''] + ['accepted: ' + a for a in sorted(accepted)] if accepted else []),
+    ]
     print('\n'.join(report))
     if a.out:
         open(a.out, 'w').write('\n'.join(report) + '\n')

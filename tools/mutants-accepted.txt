@@ -1,0 +1,9 @@
+# Mutants that survive because they cannot change what the code does: equivalent mutants.
+# Each is named by file | the start of the line's text | the mutation | why it changes nothing.
+# A survivor listed here is reported as accepted, not as a gap in the tests. Keep this list short:
+# when code can be written so no equivalent mutant arises, prefer that.
+hooks/budget.ts | const month = today.slice(0, 7) | '7' -> '8' | "2026-05" and "2026-05-" prefix exactly the same day keys
+hooks/budget.ts | if (!limits) return { runner, state: 'off' | '0' -> '1' | the share of a runner with no limits is never read: 'off' runners are judged by state alone
+bin/jobdesk-bridge | POLL = [10.0] | '10' -> '11' | the empty-poll wait is tuning: the mod polls again at once either way
+bin/jobdesk-bridge | p.add_argument('--timeout', type=int, default=300) | '300' -> '301' | the default wait for the mod's answer is tuning, set per run
+bin/jobdesk-bridge | n = 0 | '0' -> '1' | call ids are opaque: c1 or c2 for the first call makes no difference
