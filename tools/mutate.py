@@ -265,8 +265,8 @@ def run_tests(kind, workdir, timeout):
     except subprocess.TimeoutExpired:
         return 'killed', 'timeout'
     out = r.stdout + r.stderr
-    if 'does not parse' in out or 'SyntaxError' in out or 'did not load' in out and 'parse' in out:
-        return 'invalid', ''
+    if 'does not parse' in out or 'SyntaxError' in out or ('did not load' in out and 'parse' in out) or 'no hooks module' in out:
+        return 'invalid', out.strip().splitlines()[-1][:120] if out.strip() else ''
     if r.returncode == 0:
         return 'survived', ''
     failed = re.findall(r'\(fail\) (.*?) \[', out) or re.findall(r'(?m)^(?:FAIL|ERROR): (\S+)', out)
@@ -307,17 +307,20 @@ def main():
         d = os.path.join(base, f'w{k}')
         shutil.copytree(mod, d, ignore=shutil.ignore_patterns('__pycache__', 'node_modules'))
         if not py:
-            # The same mod with only the fast test files: hooks are linked, so a mutant written in d is seen there too.
+            # The same mod with only the fast test files. Its hooks are a copy (Claude Code does not load
+            # a hooks folder reached through a link), so each mutant is written to both.
             f = d + '-fast'
-            shutil.copytree(mod, f, ignore=shutil.ignore_patterns('__pycache__', 'node_modules', 'hooks', '*.test.tsx', '*.test.ts'))
-            os.symlink(os.path.join(d, 'hooks'), os.path.join(f, 'hooks'))
+            shutil.copytree(mod, f, ignore=shutil.ignore_patterns('__pycache__', 'node_modules', '*.test.tsx', '*.test.ts'))
             for t in FAST:
                 if os.path.exists(os.path.join(mod, t)):
                     shutil.copy(os.path.join(mod, t), f)
         slots.append(d)
-    status, _ = run_tests(a.target, slots[0], a.timeout)
-    if status != 'survived':
-        print('the tests fail without any mutant: fix them first'); sys.exit(1)
+    # Every copy must pass as it is: a copy that always fails would count every mutant as killed.
+    for d in [slots[0]] + ([slots[0] + '-fast'] if not py else []):
+        status, why = run_tests(a.target, d, a.timeout)
+        if status != 'survived':
+            print(f'the tests fail without any mutant in {d} ({status}: {why}): fix that first')
+            sys.exit(1)
 
     import queue as q
     free = q.Queue()
@@ -327,15 +330,17 @@ def main():
     def one(item):
         f, src, pos, length, new, desc = item
         d = free.get()
+        paths = [os.path.join(x, f) for x in (d, d + '-fast') if os.path.isdir(x)]
         try:
-            path = os.path.join(d, f)
-            with open(path, 'w') as fh:
-                fh.write(src[:pos] + new + src[pos + length:])
+            for path in paths:
+                with open(path, 'w') as fh:
+                    fh.write(src[:pos] + new + src[pos + length:])
             try:
                 return item, run_staged(a.target, d, a.timeout)
             finally:
-                with open(path, 'w') as fh:
-                    fh.write(src)
+                for path in paths:
+                    with open(path, 'w') as fh:
+                        fh.write(src)
         finally:
             free.put(d)
 
