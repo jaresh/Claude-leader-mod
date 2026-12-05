@@ -32,6 +32,16 @@ Self-improvement must not turn into a growing pile of orders. A worker boxed in 
 6. **Lessons promoted across projects.** When the same lesson shows up in two or three projects, propose it at the leader level, for every project.
 7. **Your own words become rules, sparingly.** Notes you add at gates repeat ("also update docs", "add tests"). When one keeps coming back, propose it as a standing lesson for that project, under the budget above.
 
+## Turn what works into tools and playbooks
+
+10. **Procedures that settle become tools or playbooks, run on a cheaper model.** Retros already turn single repeated commands into tools. Jobs also settle into repeated sequences: "bump the version, update the changelog, run the tests, open a draft PR", or "reproduce a flaky test: run it 20 times, collect the failures, bisect". These become:
+    - **a tool,** when the steps are mechanical: one shell or http tool that does them all, with the job's inputs as parameters;
+    - **a playbook,** when they still need judgement: a short recipe (the steps, the commands, what to check after each) saved with the project and offered to workers on jobs it fits. It can also be its own job kind, its phases following the steps.
+
+    Once a playbook has worked a few times (merged, no rework, see 3), its phases can run one model tier down. The thinking was done once, and the steps are known. If it fails or gets sent back, the job goes back up a tier, and the playbook goes to the next retro to be fixed or dropped.
+
+    By the rule above, a playbook is offered, not imposed. A worker may follow it, adapt it, or say why this task needs something else. It sits next to the model's own judgement, never in place of it.
+
 ## Run it without being asked
 
 8. **Retros on a schedule.** Run one when a project has N finished jobs in the queue, or at digest time, so the proposals wait for you in the morning. Nothing applies without your accept.
@@ -39,4 +49,4 @@ Self-improvement must not turn into a growing pile of orders. A worker boxed in 
 
 ## Proposed next
 
-3, 1, 2 and 8: real outcome signals, knowledge that grows and stays fresh, and retros that run themselves. Together they close the loop without more of your time. Then 4 and 5, to get cheaper over time and keep the rules honest.
+3, 1, 2 and 8: real outcome signals, knowledge that grows and stays fresh, and retros that run themselves. Together they close the loop without more of your time. Then 10, 4 and 5: proven procedures on cheaper models, choices made from results, and rules kept honest. Item 10 needs the outcome signals of 3 to know what "worked" means.
