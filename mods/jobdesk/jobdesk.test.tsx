@@ -817,3 +817,22 @@ test('a read tool called again with the same arguments answers from a short cach
   await $.tool.call({ tool: 'mcp__jobdesk__tb_gh_pr_view', pr: '12' })
   expect(bash()).toBe(5)
 })
+
+test('/jobdesk init writes a config to fill in; /jobdesk doctor checks the setup, Copilot flags included', async ($, on) => {
+  // Every command answers with Copilot's help text: the flags jobdesk passes are all there.
+  const help = 'Usage: copilot [options]\n  -p, --prompt <text>\n  --model <model>\n  --resume [id]\n  --allow-all-tools\n  --deny-tool <tool>\n  --additional-mcp-config <json>'
+  const { files } = world(on, {}, { stdout: help })
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  const init = String((await $.command.run({ command: 'jobdesk', args: 'init' })).text)
+  expect(init).toContain('Wrote ~/.claude/jobdesk/config.json')
+  const written = JSON.parse(files['/home/me/.claude/jobdesk/config.json']!)
+  expect(written.budgets.copilot).toEqual({ monthly: 0, creditUsd: 0.01 })
+  expect(written.parallel).toEqual({ claude: 3, copilot: 2 })
+  // A second init leaves the file alone.
+  expect(String((await $.command.run({ command: 'jobdesk', args: 'init' })).text)).toContain('leaves it as it is')
+  const report = String((await $.command.run({ command: 'jobdesk', args: 'doctor' })).text)
+  expect(report).toMatch(/^jobdesk doctor: \d+ ok/)
+  expect(report).toContain('✓ Copilot CLI: every flag jobdesk passes is in its help')
+  expect(report).toContain('✓ git repository')
+  expect(report).toContain('parallel jobs: claude 3, copilot 2')
+})

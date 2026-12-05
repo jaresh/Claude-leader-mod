@@ -1333,6 +1333,99 @@ async function compactLeader($: $, tokens: number, why: string): Promise<void> {
   await addLog($, 'leader', `compacted ${why}: ${k(tokens)}${after !== undefined ? ` → ${k(after)}` : ''} tokens`)
 }
 
+// ---- /jobdesk doctor and init
+
+/** The Copilot CLI flags jobdesk passes: doctor checks each against the installed `copilot --help`. */
+const COPILOT_FLAGS = ['-p', '--model', '--resume', '--allow-all-tools', '--deny-tool', '--additional-mcp-config']
+
+/**
+ * Checks this developer's setup, one line each: ✓ works, ! works partly or
+ * is not set up, ✗ broken. Runs only local, read-only commands (version and
+ * help output, exit codes); prints no secret and no account name.
+ */
+async function doctor($: $): Promise<string> {
+  const lines: string[] = []
+  const ok = (text: string) => lines.push(`✓ ${text}`)
+  const warn = (text: string) => lines.push(`! ${text}`)
+  const bad = (text: string) => lines.push(`✗ ${text}`)
+  const run = (argv: string[], timeoutMs = 20_000) => $.process.run(argv, { timeoutMs }).catch(() => undefined)
+  const has = async (bin: string) => (await run(['sh', '-c', `command -v ${bin}`]))?.exitCode === 0
+
+  const root = await $.session.cwd()
+  const git = await run(['git', '-C', root, 'rev-parse', '--show-toplevel'])
+  if (git?.exitCode === 0) ok('git repository: worktrees for jobs that change code')
+  else warn('not a git repository: jobs that change code run in the folder itself')
+
+  for (const [bin, why] of [['gh', 'GitHub tools'], ['jq', 'trimming http tool answers (pick)'], ['curl', 'http tools'], ['rg', 'code search (git grep otherwise)'], ['python3', 'the credential store and the Copilot bridge']] as const) {
+    if (await has(bin)) ok(`${bin}: for ${why}`)
+    else (bin === 'python3' || bin === 'curl' ? bad : warn)(`${bin} not found: needed for ${why}`)
+  }
+  if (await has('gh')) {
+    const auth = await run(['gh', 'auth', 'status'])
+    if (auth?.exitCode === 0) ok('gh is logged in')
+    else warn('gh is not logged in: run gh auth login')
+  }
+
+  // Copilot: the command, and each flag jobdesk passes, against its own help.
+  const cmd = COPILOT.command.trim().split(/\s+/)
+  const help = await run([...cmd, '--help'])
+  if (!help || help.exitCode !== 0) {
+    warn(`Copilot CLI (${COPILOT.command}) not found: jobs go to Claude only. Leave copilot out of "budgets" so it is not a fallback.`)
+  } else {
+    const text = `${help.stdout}\n${help.stderr}`
+    const missing = COPILOT_FLAGS.filter(f => !new RegExp(`(^|[\\s,])${f.replace(/-/g, '\\-')}(?=[\\s,=<\\[]|$)`, 'm').test(text))
+    if (missing.length === 0) ok(`Copilot CLI: every flag jobdesk passes is in its help (${COPILOT_FLAGS.join(' ')})`)
+    else bad(`Copilot CLI lacks ${missing.join(', ')} in its help: Copilot jobs may fail or run without jobdesk's limits. Check hooks/copilot.ts against copilot --help.`)
+    if (/premium request|AI credit|AIC/i.test(text)) ok('Copilot help mentions its usage units')
+  }
+
+  // Credentials and the tools that need them.
+  const c = await read($, creds)
+  const tb = await read($, toolbox)
+  if (c.error) bad(`credential store (${c.backend}): ${c.error}`)
+  else ok(`credential store: ${c.backend}, ${c.names.length} stored`)
+  const needed = new Map<string, string[]>()
+  for (const t of tb.tools) for (const n of t.needs ?? []) if (!tb.env[n] && !c.names.includes(n)) needed.set(n, [...(needed.get(n) ?? []), t.name])
+  for (const [n, ts] of needed) warn(`${n} is not stored or configured: ${ts.slice(0, 4).join(', ')}${ts.length > 4 ? '…' : ''} can't run unless it's in the environment (/cred)`)
+
+  // The developer's config.
+  const b = await read($, budget)
+  const now = await $.clock.now()
+  if (b.cfg) ok(`spend limits: ${RUNNERS.map(r => brief(standing(b.cfg!, b.ledger, r, now))).join(' · ')}`)
+  else warn('no spend limits: jobs go where asked. /jobdesk init writes a config to fill in.')
+  ok(`parallel jobs: claude ${slotsFor('claude', b.slots)}, copilot ${slotsFor('copilot', b.slots)} · worktrees ${b.worktrees === false ? 'off' : 'on'}`)
+  ok(`leader: ${LEAD.model || "the session's model"}${LEAD.maxTokens ? `, compacted before ${k(LEAD.maxTokens)} tokens` : ''}`)
+  const wf = await read($, workflows)
+  if (wf.autoGates?.length) ok(`auto-gates: ${wf.autoGates.map(g => `${g.kind} at ${g.phase}`).join(', ')} (/gates)`)
+
+  const counts = lines.reduce((n, l) => ({ ...n, [l[0]!]: (n[l[0]!] ?? 0) + 1 }), {} as Record<string, number>)
+  return `jobdesk doctor: ${counts['✓'] ?? 0} ok, ${counts['!'] ?? 0} to look at, ${counts['✗'] ?? 0} broken\n${lines.join('\n')}`
+}
+
+/** Writes a starting ~/.claude/jobdesk/config.json for this machine, unless one exists. */
+async function initConfig($: $): Promise<string> {
+  const path = `${await home($)}/.claude/jobdesk/config.json`
+  if (await $.fs.exists(path)) return `${path.replace(await home($), '~')} exists; jobdesk leaves it as it is. /jobdesk doctor checks it.`
+  const copilot = (await $.process.run([...COPILOT.command.trim().split(/\s+/), '--version'], { timeoutMs: 20_000 }).catch(() => undefined))?.exitCode === 0
+  const config = {
+    budgets: { claude: { daily: 0, monthly: 0 }, ...(copilot ? { copilot: { monthly: 0, creditUsd: 0.01 } } : {}), switchAt: 0.7 },
+    parallel: { claude: 3, ...(copilot ? { copilot: 2 } : {}) },
+    worktrees: true,
+    env: {},
+  }
+  await $.process.run(['mkdir', '-p', '-m', '700', path.replace(/\/config\.json$/, '')], { timeoutMs: 10_000 }).catch(() => undefined)
+  await $.fs.write(path, `${JSON.stringify(config, null, 2)}\n`)
+  await loadBudget($)
+  return [
+    `Wrote ~/.claude/jobdesk/config.json${copilot ? '' : ' (Copilot CLI not found: Claude only)'}. Fill in:`,
+    '- budgets: your limits in dollars (0 means none yet). Copilot counts AI credits at creditUsd each: 40,000 AIC at 0.01 is "monthly": 400.',
+    '- switchAt: the share of a limit at which jobs move to the other runner.',
+    '- parallel: how many jobs each runner runs at once.',
+    '- env: plain settings tools read (JIRA_URL, TEST_CMD…). Never secrets: /cred stores those.',
+    'jobdesk re-reads it every minute. Then run /jobdesk doctor.',
+  ].join('\n')
+}
+
 /** The store in words: for /cred and cred_status alike. */
 async function credReport($: $): Promise<string> {
   const c = await read($, creds)
@@ -1422,6 +1515,7 @@ export const register: Register = (on, options) => {
       isDeferred: false,
       description: 'Run a retro over the finished jobs in the retro queue. A retro agent proposes changes to job workflows and to worker and leader guidance; the owner accepts or rejects each in the Jobs pane, and the accepted ones are written to .claude/jobdesk/workflows.json.',
     })
+    await $.command.register({ name: 'jobdesk', description: 'Set up and check jobdesk on this machine: /jobdesk init writes your config, /jobdesk doctor checks tools, Copilot, credentials and limits' })
     await $.command.register({ name: 'jobs', description: 'Open the Jobs pane; /jobs clean removes the worktrees of ended jobs (their branches stay)' })
     await $.command.register({ name: 'gates', description: 'Auto-gates: gates jobdesk approves by itself. /gates lists them, /gates off N removes one' })
     await $.command.register({ name: 'budget', description: 'Spend limits for Claude and Copilot: /budget, /budget spent claude|copilot today|month USD, /budget reload' })
@@ -1501,6 +1595,13 @@ export const register: Register = (on, options) => {
     if (e.traits.includes('bare')) return composed
     const wf = await read($, workflows)
     return { sections: [...composed.sections, { id: 'jobdesk:leader', text: leaderSection(wf), scope: 'session' as const }] }
+  })
+
+  on('command.run', { command: 'jobdesk' }, async ($, e) => {
+    const sub = String(e.args ?? '').trim()
+    if (sub === 'init') return { text: await initConfig($) }
+    if (sub === 'doctor') return { text: await doctor($) }
+    return { text: 'Usage: /jobdesk init (write your config) · /jobdesk doctor (check the setup)' }
   })
 
   on('command.run', { command: 'gates' }, async ($, e) => {

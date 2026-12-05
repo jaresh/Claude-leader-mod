@@ -268,7 +268,14 @@ When you want a retro, press that button, type `/retro`, or ask the leader (`ret
 claude --plugin-dir mods/jobdesk
 ```
 
-Then ask: "Delegate an investigation job: find out what this repo is for." Answer the gates in the Jobs pane, or just tell the leader ("approve job 1").
+Then:
+1. **Set up:** `/jobdesk init` writes `~/.claude/jobdesk/config.json` for your machine, with your limits, parallel slots, worktrees, digest time and plain settings. Fill it in.
+2. **Check:** `/jobdesk doctor` checks your setup, one line each:
+   - git, `gh` (installed and logged in), `jq`, `curl`, `rg` and `python3`;
+   - Copilot CLI, with every flag jobdesk passes checked against your `copilot --help`;
+   - the credential store, and the credentials your tools still need;
+   - your limits, slots, leader model and auto-gates.
+3. **Use it:** ask "Delegate an investigation job: find out what this repo is for." Answer the gates in the Jobs pane, or just tell the leader ("approve job 1").
 
 ### Check it
 
