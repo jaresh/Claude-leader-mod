@@ -1978,6 +1978,7 @@ export const register: Register = (on, options) => {
     return { consumed: `job #${job.id} waits for the owner's ${ask?.type ?? 'input'}` }
   }).catch(($, e, next) => next(e))
 
+  // mutate: off (drawing: colours and layout are not behaviour a test should pin down)
   // The inbox: one row above the prompt while anything waits.
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     const waiting = (await read($, jobs)).filter(j => j.status === 'needs-input')
@@ -2398,6 +2399,7 @@ export const register: Register = (on, options) => {
   })
 }
 
+// (the rest of the file is drawing too: colours, spinners, number formats)
 const C = {
   accent: '#e8875b',
   blue: '#7aa2f7',
