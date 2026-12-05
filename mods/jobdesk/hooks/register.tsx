@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { Answer, Ask, Budget, CredPolicy, Creds, Job, Kind, KindName, Layer, Leader, LogEntry, Option, RetroRecord, Toolbox, ToolDef, ToolFile, Workflows } from '../types'
+import type { Answer, Ask, CredPolicy, Creds, DevSettings, Job, Kind, KindName, Layer, Leader, LogEntry, Option, RetroRecord, Toolbox, ToolDef, ToolFile, Workflows } from '../types'
 import { addSpend, brief, copilotCost, dayKey, describe, emptyLedger, newSpend, parseBudgets, route, RUNNERS, setSpent, standing, toUsd } from './budget'
 import type { Ledger, Runner } from './budget'
 import { hostOf, mayUse, redact } from './credentials'
@@ -44,8 +44,9 @@ const leader = atom({ plugin: 'jobdesk', key: 'leader' } as const, { isBusy: fal
 const creds = atom({ plugin: 'jobdesk', key: 'creds' } as const, { backend: '?', names: [], policy: {}, uses: {} } as Creds)
 /** Values fetched this session, held in memory only, for tools' processes and for redaction. */
 const secrets = new Map<string, string>()
-// The developer's spend limits and the ledger of what each runner spent (shared by every session, in the store).
-const budget = atom({ plugin: 'jobdesk', key: 'budget' } as const, { ledger: { days: {}, seen: {} } } as Budget)
+// The developer's settings from ~/.claude/jobdesk/config.json (spend limits, slots, worktrees, digest) and the
+// ledger of what each runner spent (shared by every session, in the store).
+const settings = atom({ plugin: 'jobdesk', key: 'settings' } as const, { ledger: { days: {}, seen: {} } } as DevSettings)
 const SPEND_KEY = 'spend'
 /** Files of the store that no agent may read or change: the vault, its key, the policy and the index. */
 const CRED_FILES = /\.claude\/jobdesk\/(vault\.json|vault\.key|credentials\.json|credentials-index\.json)/
@@ -520,10 +521,10 @@ async function runToolNow($: $, tool: ToolDef, input: Record<string, unknown>): 
 
 // ---- spend limits
 
-/** Reads the limits from the personal config and the ledger from the store. */
-async function loadBudget($: $): Promise<void> {
-  let cfg: Budget['cfg']
-  let slots: Budget['slots']
+/** Reads the developer's settings from their config and the spend ledger from the store. */
+async function loadSettings($: $): Promise<void> {
+  let cfg: DevSettings['cfg']
+  let slots: DevSettings['slots']
   let worktrees = true
   let digest: string | undefined
   let leaderRaw: unknown
@@ -541,7 +542,7 @@ async function loadBudget($: $): Promise<void> {
     // A broken config sets no limits; /tools shows the file was skipped.
   }
   const ledger = ((await $.store.get(SPEND_KEY).catch(() => undefined)) as Ledger | undefined) ?? emptyLedger()
-  await update($, budget, b => ({ ...b, cfg, ledger, slots, worktrees, digest }))
+  await update($, settings, b => ({ ...b, cfg, ledger, slots, worktrees, digest }))
   Object.assign(LEAD, leadSettings(LEAD_DEFAULTS, leaderRaw))
   await refreshStatus($)
 }
@@ -551,7 +552,7 @@ async function changeLedger($: $, fn: (l: Ledger) => Ledger): Promise<Ledger> {
   const stored = ((await $.store.get(SPEND_KEY).catch(() => undefined)) as Ledger | undefined) ?? emptyLedger()
   const ledger = fn({ days: stored.days ?? {}, seen: stored.seen ?? {} })
   await $.store.set(SPEND_KEY, ledger)
-  await update($, budget, b => ({ ...b, ledger }))
+  await update($, settings, b => ({ ...b, ledger }))
   await refreshStatus($)
   return ledger
 }
@@ -562,7 +563,7 @@ async function countClaudeSpend($: $): Promise<void> {
   const total = usage.cost?.usd
   if (total === undefined) return
   const key = String(usage.startedAt)
-  const seen = (await read($, budget)).ledger.seen?.[key]
+  const seen = (await read($, settings)).ledger.seen?.[key]
   const add = newSpend(total, seen)
   if (seen !== undefined && add < 0.01) return
   const now = await $.clock.now()
@@ -575,7 +576,7 @@ async function countClaudeSpend($: $): Promise<void> {
 
 /** Where each runner stands, one line each, for the leader. */
 async function budgetText($: $): Promise<string> {
-  const b = await read($, budget)
+  const b = await read($, settings)
   const now = await $.clock.now()
   if (!b.cfg) {
     return `Spend limits: none set (budgets in ~/.claude/jobdesk/config.json); jobs go where asked.\n${RUNNERS.map(r => `  ${describe(standing({}, b.ledger, r, now))}`).join('\n')}`
@@ -591,7 +592,7 @@ async function refreshStatus($: $): Promise<void> {
   const queued = (await read($, queue)).length
   const parts = [`${count('running')} running`, ...(count('queued') ? [`${count('queued')} queued`] : []), `${waiting} need${waiting === 1 ? 's' : ''} you`, `${count('done')} done`]
   if (queued) parts.push(`↻ ${queued} for retro`)
-  const b = await read($, budget)
+  const b = await read($, settings)
   const now = await $.clock.now()
   const money = b.cfg ? RUNNERS.map(r => brief(standing(b.cfg!, b.ledger, r, now))).join(' · ') : ''
   const jobsText = list.length === 0 && !queued ? '' : `jobs: ${parts.join(' · ')}`
@@ -752,7 +753,7 @@ async function runCopilot($: $, next: Job, prompt: string, handoff: string, wf: 
     const session = sessionOf(out + err)
     if (session) await patch($, next.id, j => ({ ...j, session }))
     // What the run cost, from Copilot's usage summary: on the job and in the ledger.
-    const cost = copilotCost(`${out}\n${err}`, (await read($, budget)).cfg?.copilot)
+    const cost = copilotCost(`${out}\n${err}`, (await read($, settings)).cfg?.copilot)
     const at = await $.clock.now()
     await changeLedger($, l => addSpend(l, 'copilot', cost.usd, at)).catch(() => undefined)
     await patch($, next.id, j => ({ ...j, cost: (j.cost ?? 0) + cost.usd }))
@@ -776,7 +777,7 @@ async function runCopilot($: $, next: Job, prompt: string, handoff: string, wf: 
  */
 async function ensureWorktree($: $, job: Job): Promise<Job['worktree']> {
   if (job.worktree && (await $.fs.exists(job.worktree.path))) return job.worktree
-  if (job.kind === 'retro' || job.phases.every(p => p.readOnly) || (await read($, budget)).worktrees === false) return undefined
+  if (job.kind === 'retro' || job.phases.every(p => p.readOnly) || (await read($, settings)).worktrees === false) return undefined
   const root = await $.session.cwd()
   const git = (argv: string[]) => $.process.run(['git', '-C', root, ...argv], { timeoutMs: 60_000 })
   const head = await git(['rev-parse', 'HEAD']).catch(() => undefined)
@@ -986,7 +987,7 @@ async function pumpOnce($: $, id?: number): Promise<string | undefined> {
       continue
     }
     const now = await $.clock.now()
-    const b = await read($, budget)
+    const b = await read($, settings)
     const req = queued.request ?? { runner: queued.runner ?? 'claude' }
     const routed = route(req.runner, req.force === true, b.cfg, b.ledger, now)
     if (!routed.runner) {
@@ -1329,7 +1330,7 @@ async function digestText($: $): Promise<string> {
   const stopped = ended.filter(j => j.status !== 'done')
   const waiting = list.filter(j => j.status === 'needs-input')
   const queued = list.filter(j => j.status === 'queued')
-  const b = await read($, budget)
+  const b = await read($, settings)
   const branches = done.filter(j => j.worktree).map(j => j.worktree!.branch)
   return [
     `jobdesk today: ${done.length} done, ${stopped.length} stopped, ${waiting.length} wait for you, ${queued.length} queued`,
@@ -1345,7 +1346,7 @@ async function digestText($: $): Promise<string> {
 
 /** Sends the digest once a day at the owner's `digest` time ("18:00", local), when jobs ran that day. */
 async function maybeDigest($: $): Promise<void> {
-  const at = (await read($, budget)).digest
+  const at = (await read($, settings)).digest
   if (!at) return
   const now = await $.clock.now()
   const d = new Date(now)
@@ -1417,7 +1418,7 @@ async function doctor($: $): Promise<string> {
   for (const [n, ts] of needed) warn(`${n} is not stored or configured: ${ts.slice(0, 4).join(', ')}${ts.length > 4 ? '…' : ''} can't run unless it's in the environment (/cred)`)
 
   // The developer's config.
-  const b = await read($, budget)
+  const b = await read($, settings)
   const now = await $.clock.now()
   if (b.cfg) ok(`spend limits: ${RUNNERS.map(r => brief(standing(b.cfg!, b.ledger, r, now))).join(' · ')}`)
   else warn('no spend limits: jobs go where asked. /jobdesk init writes a config to fill in.')
@@ -1445,7 +1446,7 @@ async function initConfig($: $): Promise<string> {
   }
   await $.process.run(['mkdir', '-p', '-m', '700', path.replace(/\/config\.json$/, '')], { timeoutMs: 10_000 }).catch(() => undefined)
   await $.fs.write(path, `${JSON.stringify(config, null, 2)}\n`)
-  await loadBudget($)
+  await loadSettings($)
   return [
     `Wrote ~/.claude/jobdesk/config.json${copilot ? '' : ' (Copilot CLI not found: Claude only)'}. Fill in:`,
     '- budgets: your limits in dollars (0 means none yet). Copilot counts AI credits at creditUsd each: 40,000 AIC at 0.01 is "monthly": 400.',
@@ -1503,9 +1504,9 @@ export const register: Register = (on, options) => {
     await loadState($)
     await loadToolbox($)
     await loadCreds($)
-    await loadBudget($)
+    await loadSettings($)
     // The config is re-read every minute: a changed limit applies without a reload.
-    $.clock.every(60_000, () => void loadBudget($).catch(() => undefined))
+    $.clock.every(60_000, () => void loadSettings($).catch(() => undefined))
     await $.agent.register({
       name: 'worker',
       description: 'A jobdesk worker. Started by the jobdesk tools, not directly.',
@@ -1597,7 +1598,7 @@ export const register: Register = (on, options) => {
       // A Claude worker's request: the model its current phase names, one tier down while Claude is near its spend limit.
       const job = (await read($, jobs)).find(j => j.agentId === e.agentId)
       if (!job) return yield* next(e)
-      const b = await read($, budget)
+      const b = await read($, settings)
       const low = b.cfg ? standing(b.cfg, b.ledger, 'claude', await $.clock.now()).state !== 'ok' : false
       const named = phaseNow(job)?.model ?? e.model
       const model = low && b.cfg?.claude && b.cfg.downgrade !== false ? tierDown(named) : named
@@ -1671,18 +1672,18 @@ export const register: Register = (on, options) => {
 
   on('command.run', { command: 'budget' }, async ($, e) => {
     const [sub, who, period, amount, unit] = String(e.args ?? '').trim().split(/\s+/)
-    if (sub === 'reload') await loadBudget($)
+    if (sub === 'reload') await loadSettings($)
     if (sub === 'spent') {
       const value = Number(amount)
       if ((who !== 'claude' && who !== 'copilot') || (period !== 'today' && period !== 'month') || !Number.isFinite(value) || value < 0) {
         return { text: 'Usage: /budget spent claude|copilot today|month AMOUNT [aic]  (the figure from the real dashboard: dollars, or Copilot AI credits with aic)' }
       }
       const now = await $.clock.now()
-      const dollars = toUsd(value, unit, (await read($, budget)).cfg?.copilot)
+      const dollars = toUsd(value, unit, (await read($, settings)).cfg?.copilot)
       await changeLedger($, l => setSpent(l, who, period, dollars, now))
       await addLog($, 'leader', `$ owner set ${who} spend ${period} to $${dollars}${dollars !== value ? ` (${value} ${unit})` : ''}`)
     }
-    const b = await read($, budget)
+    const b = await read($, settings)
     const help = b.cfg
       ? '\n\n/budget spent claude|copilot today|month AMOUNT [aic] sets a figure from the real dashboard (Copilot shows AI credits: add aic, e.g. /budget spent copilot month 8500 aic). Limits: budgets in ~/.claude/jobdesk/config.json; /budget reload re-reads it.'
       : '\n\nSet your own limits in ~/.claude/jobdesk/config.json, in dollars, e.g.\n  "budgets": { "claude": { "daily": 25, "monthly": 400 }, "copilot": { "monthly": 300 }, "switchAt": 0.7 }\nCopilot counts AI credits at $0.01 each (creditUsd), so 30,000 AIC is "monthly": 300. Then /budget reload.'
@@ -1879,7 +1880,7 @@ export const register: Register = (on, options) => {
       const shown = all.filter(j => !isEnded(j.status) || !seen.has(j.id))
       const older = all.length - shown.length
       const queuedN = (await read($, queue)).length
-      const b = await read($, budget)
+      const b = await read($, settings)
       const now = await $.clock.now()
       const money = b.cfg ? `Budget: ${RUNNERS.map(r => brief(standing(b.cfg!, b.ledger, r, now))).join(' · ')} → next job: ${route('auto', false, b.cfg, b.ledger, now).runner ?? 'none (ask the owner)'}` : ''
       const lines = [
@@ -2021,7 +2022,7 @@ export const register: Register = (on, options) => {
     const lead = await read($, leader)
     const cr = await read($, creds)
     const credUses = Object.values(cr.uses).reduce((a, b) => a + b, 0)
-    const bud = await read($, budget)
+    const bud = await read($, settings)
     const stands = bud.cfg ? RUNNERS.map(r => standing(bud.cfg!, bud.ledger, r, now)) : []
     const nextRunner = bud.cfg ? route('auto', false, bud.cfg, bud.ledger, now).runner : undefined
     const money = (n: number) => `$${n < 100 ? n.toFixed(2) : Math.round(n)}`

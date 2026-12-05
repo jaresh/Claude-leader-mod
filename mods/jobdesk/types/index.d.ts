@@ -240,7 +240,6 @@ export type Leader = {
   seenEnded?: number[]
 }
 
-/** The developer's spend limits (from their config) and the ledger of what each runner spent. */
 export type Runner = 'claude' | 'copilot'
 
 /** One runner's limits in US dollars. `switchAt`: the share of a limit at which jobs go to the other runner. */
@@ -272,10 +271,14 @@ export type Ledger = { days: Record<string, Partial<Record<Runner, number>>>; se
 /** How many jobs each runner runs at once. */
 export type Slots = { claude: number; copilot: number }
 
-export type Budget = { cfg?: BudgetConfig; ledger: Ledger; slots?: Partial<Slots>; worktrees?: boolean; digest?: string }
+/**
+ * The developer's settings from ~/.claude/jobdesk/config.json (spend limits,
+ * parallel slots, worktrees, the digest time) and the spend ledger.
+ */
+export type DevSettings = { cfg?: BudgetConfig; ledger: Ledger; slots?: Partial<Slots>; worktrees?: boolean; digest?: string }
 
 declare module 'claude-code' {
   interface PluginState {
-    jobdesk: { jobs: Shaped<Job[]>; log: LogEntry[]; queue: RetroRecord[]; workflows: Workflows; toolbox: Toolbox; leader: Leader; creds: Creds; budget: Budget }
+    jobdesk: { jobs: Shaped<Job[]>; log: LogEntry[]; queue: RetroRecord[]; workflows: Workflows; toolbox: Toolbox; leader: Leader; creds: Creds; settings: DevSettings }
   }
 }
