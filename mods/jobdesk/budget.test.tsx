@@ -2,7 +2,7 @@ import { expect, test } from 'claude-code/testing'
 
 import { autoGateFor, gateStats } from './hooks/decide'
 
-import { addSpend, copilotCost, dayKey, describe, emptyLedger, newSpend, parseBudgets, route, setSpent, spent, standing, toUsd } from './hooks/budget'
+import { addSpend, brief, copilotCost, dayKey, describe, emptyLedger, newSpend, parseBudgets, route, setSpent, spent, standing, toUsd } from './hooks/budget'
 
 const NOW = new Date(2026, 4, 20, 15, 0).getTime()
 const DAY = 86_400_000
@@ -57,6 +57,13 @@ test('a runner near a limit hands jobs to the other; at its limit it takes none;
   expect(route('copilot', false, undefined, at(1000), NOW)).toEqual({ runner: 'copilot' })
 })
 
+test('a runner with limits of 0, as /jobdesk init writes them, shows its spend and no limit', () => {
+  const fresh = parseBudgets({ claude: { daily: 0, monthly: 0 } })!
+  const l = addSpend(emptyLedger(), 'claude', 3.5, NOW)
+  expect(brief(standing(fresh, l, 'claude', NOW))).toBe('claude $3.50 mo, no limit')
+  expect(brief(standing(cfg, l, 'claude', NOW))).toBe('claude $3.50/25 day $3.50/400 mo')
+})
+
 test('Copilot counts AI credits: 40,000 AIC is $400', () => {
   const own = parseBudgets({ copilot: { monthly: 400 } })!
   expect(copilotCost('Total usage est: 1,250 AI credits', own.copilot)).toEqual({ usd: 12.5, credits: 1250 })
@@ -66,6 +73,14 @@ test('Copilot counts AI credits: 40,000 AIC is $400', () => {
   expect(toUsd(100, 'credits', { creditUsd: 0.02 })).toBe(2)
   const l = addSpend(emptyLedger(), 'copilot', 85, NOW)
   expect(describe(standing(own, l, 'copilot', NOW))).toBe('copilot $85 of $400 this month (8,500 of 40,000 AIC)')
+})
+
+test('a Copilot run costs what its summary says, in either wording', () => {
+  // Copilot CLI 1.0.61 prints its stats on stderr, the figure after the label.
+  const real = '\n\nChanges    +0 -0\nAI Credits 0.12 (4s)\nTokens     ↑ 11.5k • ↓ 5\n'
+  expect(copilotCost(real, cfg.copilot)).toEqual({ usd: 0.0012, credits: 0.12 })
+  expect(copilotCost('AI credits: 1,250', cfg.copilot)).toEqual({ usd: 12.5, credits: 1250 })
+  expect(copilotCost('Premium requests 3', cfg.copilot)).toEqual({ usd: 0.12, requests: 3 })
 })
 
 test('a Copilot run costs its premium requests', () => {

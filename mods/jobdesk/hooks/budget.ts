@@ -146,24 +146,27 @@ export function brief(s: Standing): string {
   const money = (n: number) => `$${n < 100 ? n.toFixed(2) : Math.round(n)}`
   if (s.state === 'off') return `${s.runner} ${money(s.month)} mo, no limit`
   const parts = [s.daily ? `${money(s.today)}/${s.daily} day` : '', s.monthly ? `${money(s.month)}/${s.monthly} mo` : ''].filter(Boolean)
+  // Limits of 0 are "none yet" (/jobdesk init writes them so): the spend shows, with no limit beside it.
+  if (parts.length === 0) return `${s.runner} ${money(s.month)} mo, no limit`
   return `${s.runner} ${parts.join(' ')}${s.state === 'low' ? ' ⚠' : s.state === 'out' ? ' ✖' : ''}`
 }
 
 /**
- * What a Copilot run cost, from the usage summary it prints at the end: AI
- * credits (`Total usage est: 120 AI credits`), converted at `creditUsd`, or
- * premium requests (`3 Premium requests`) at `premiumRequestUsd`; one
- * request's worth when it names neither.
- * NOTE: the summary's wording is from Copilot's documentation, not checked against a real run.
+ * What a Copilot run cost, from the usage summary it prints at the end (on
+ * stderr): AI credits (`AI Credits 0.12 (4s)` from Copilot CLI 1.0.61, or
+ * `120 AI credits`), converted at `creditUsd`, or premium requests on the legacy
+ * billing (`Premium requests 3`, `3 Premium requests`) at `premiumRequestUsd`;
+ * one request's worth when it names neither.
  */
 export function copilotCost(output: string, cfg?: CopilotLimits): { usd: number; requests?: number; credits?: number } {
-  const c = /([\d][\d,]*(?:\.\d+)?)\s*(?:AI\s*credits?|AICs?)\b/i.exec(output)
+  // The label first, then the figure after it on the same line; the other order only within one line.
+  const c = /\bAI[ \t]*credits?[ \t]*[:=]?[ \t]*(\d[\d,]*(?:\.\d+)?)/i.exec(output) ?? /(\d[\d,]*(?:\.\d+)?)[ \t]*(?:AI[ \t]*credits?|AICs?)\b/i.exec(output)
   if (c) {
     const used = Number(c[1]!.replace(/,/g, ''))
     if (Number.isFinite(used)) return { usd: round(used * creditPrice(cfg)), credits: used }
   }
   const price = cfg?.premiumRequestUsd ?? 0.04
-  const m = /([\d.]+)\s+premium\s+requests?/i.exec(output)
+  const m = /premium[ \t]+requests?[ \t]*[:=]?[ \t]*(\d+(?:\.\d+)?)/i.exec(output) ?? /(\d+(?:\.\d+)?)[ \t]+premium[ \t]+requests?/i.exec(output)
   if (m) {
     const requests = Number(m[1])
     if (Number.isFinite(requests)) return { usd: round(requests * price), requests }
