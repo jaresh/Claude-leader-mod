@@ -1150,6 +1150,40 @@ test("knowledge that went stale is flagged with a refresh the owner may start; t
   expect(String((await $.command.run({ command: 'project', args: 'refresh nope' })).text)).toBe('There is no project nope.')
 })
 
+test('a proven playbook is offered to the worker and runs a tier down; sent back, the job goes back up, and the failure is counted', async ($, on) => {
+  const book = { name: 'release', about: 'cut a release', when: 'release jobs', steps: ['bump the version in VERSION', 'run make test'] }
+  const seed = { ...appProject(), '/repo/projects/app/workflows.json': JSON.stringify({ playbooks: [book] }) }
+  const { spawns } = world(on, seed, { store: { 'playbooks:/repo': { 'app/release': { worked: 3, failed: 0, streak: 3 } } } })
+  const sent: string[] = []
+  on('turn.step', async function* (_, e) {
+    sent.push(e.model)
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'end_turn', usage: null } as never
+  })
+  const step = async (agentId: string) => {
+    for await (const _ of $.turn.step({ turnId: 't', index: 0, model: 'claude-opus-5-5', messageCount: 3, agentId } as never));
+  }
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  const start = (playbook: string) => $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'investigation', title: 'Release', task: 'cut 1.2', project: 'app', runner: 'claude', playbook })
+  expect(String((await start('nope')).result)).toBe('There is no playbook nope for app. Playbooks: release.')
+  await start('release')
+  expect(spawns[0]!.prompt).toContain('Playbook "release": cut a release.')
+  expect(spawns[0]!.prompt).toContain('offered, not imposed')
+  expect(spawns[0]!.prompt).toContain('1. bump the version in VERSION\n2. run make test')
+  // Proven: three in a row, so the job runs one tier down.
+  await step('a1')
+  expect(sent).toEqual(['sonnet'])
+  // Sent back: the rework runs at the job's own tier.
+  await $.agent.report(report('a1', '<job-input type="plan-approval">Plan\n<option recommended approve>Go</option></job-input>'))
+  await $.tool.call({ tool: 'mcp__jobdesk__job_answer', job: 1, decision: 'changes', text: 'also tag it' })
+  await step(`a${spawns.length}`)
+  expect(sent).toEqual(['sonnet', 'claude-opus-5-5'])
+  // It ends without finishing: the failure ends the streak, so the next job on it runs at its own tier too.
+  await $.tool.call({ tool: 'mcp__jobdesk__job_answer', job: 1, decision: 'cancel' })
+  await start('release')
+  await step(`a${spawns.length}`)
+  expect(sent.at(-1)).toBe('claude-opus-5-5')
+})
+
 test('knowledge accepted before commits were recorded is measured from the commit the leader first sees', async ($, on) => {
   const { writes } = world(on, appProject(), { run: movedOn })
   await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })

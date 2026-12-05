@@ -66,6 +66,9 @@ test('what a finished job teaches a retro: time working and waiting, and how oft
   const bare = recordOf({ ...job, history: undefined, status: 'cancelled', runner: undefined, result: undefined })
   expect([bare.runMs, bare.waitMs, bare.rounds, bare.runner, bare.outcome, bare.answers, bare.fallbacks]).toEqual([0, 0, {}, 'claude', 'cancelled', [], 0])
   expect(recordOf({ ...job, status: 'failed' }).outcome).toBe('failed')
+  // What became of its branch rides beside how the job ended, never over it.
+  const merged = recordOf({ ...job, outcome: { checkedAt: 1, final: true, merged: true } })
+  expect([merged.outcome, merged.branch?.merged]).toEqual(['done', true])
 })
 
 test("a job's chain: done, running, waiting, the phases to come, and where a failed job stopped", () => {
@@ -233,6 +236,23 @@ test("a retro's knowledge proposals: one fact per line, or a removal; they never
   const { next, applied } = applyProposals({}, {}, job, 5)
   expect([applied.length, next.kinds, next.guidance]).toEqual([2, undefined, undefined])
   expect(next.retros!.at(-1)!.applied.map(a => a.type)).toEqual(['knowledge', 'knowledge'])
+})
+
+test("a retro's playbook proposals: a whole recipe, or a drop by name; applied to the playbook list, not to guidance", () => {
+  const proposals = parseProposals(
+    block([
+      { type: 'playbook', name: 'release', about: 'cut a release', when: 'release jobs', steps: ['bump', 'test', 'changelog'], title: 'release', why: 'w', evidence: [1, 2], recommended: true },
+      { type: 'playbook', name: 'flaky', remove: true, title: 'drop', why: 'w', evidence: [3], recommended: true },
+      { type: 'playbook', name: 'Bad Name', steps: ['x'], title: 'bad', why: 'w', evidence: [], recommended: true },
+      { type: 'playbook', name: 'empty', steps: [], title: 'bad', why: 'w', evidence: [], recommended: true },
+    ]),
+  )!
+  expect(proposals.map(proposalLine)).toEqual(['playbook release (3 steps): release jobs', 'drop playbook flaky'])
+  const wf = { playbooks: [{ name: 'flaky', about: '', when: '', steps: ['rerun'] }] }
+  const job = { id: 9, kind: 'retro', title: '', task: '', phases: [], phase: 0, status: 'needs-input' as const, startedAt: 0, updatedAt: 0, proposals, picks: {} }
+  const { next } = applyProposals(wf, {}, job, 5)
+  expect(next.playbooks).toEqual([{ name: 'release', about: 'cut a release', when: 'release jobs', steps: ['bump', 'test', 'changelog'], retro: 9, at: 5 }])
+  expect(next.guidance).toBeUndefined()
 })
 
 test('a retro schedule from the config: whole numbers from 1 to 50, anything else unset', () => {

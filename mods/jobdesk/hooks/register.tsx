@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { Answer, Ask, CredPolicy, Creds, DevSettings, Job, Kind, KindName, Layer, Leader, LogEntry, Option, Project, RetroRecord, Toolbox, ToolDef, ToolFile, Workflows } from '../types'
+import type { Answer, Ask, CredPolicy, Creds, DevSettings, Job, Kind, KindName, Layer, Leader, LogEntry, Option, PlaybookStats, Project, RetroRecord, Toolbox, ToolDef, ToolFile, Workflows } from '../types'
 import { addSpend, brief, copilotCost, dayKey, describe, emptyLedger, newSpend, parseBudgets, route, RUNNERS, setSpent, standing, toUsd } from './budget'
 import type { Ledger, Runner } from './budget'
 import { hostOf, mayUse, redact, touchesStore } from './credentials'
@@ -12,6 +12,7 @@ import { describeOutcome, firstPr, outcomeOf, WATCH_FOR } from './outcome'
 import type { BranchFacts } from './outcome'
 import { busy, parseSlots, readiness, slotsFor } from './queue'
 import { bridgeConfig, COPILOT_PROTOCOL, copilotArgv, copilotEnv, phaseLine, sessionUuid } from './copilot'
+import { counted, endVerdict, outcomeVerdict, playbookLine, playbookSection, proven, statsKey } from './playbooks'
 import { afterGate, applyProposals, autoGateFor, chain, choices, gateStats, parseProposals, parseReport, parseSchedule, phaseNow, pickOf, proposalLine, recordOf, retrosDue, segment, tierDown } from './decide'
 import { countOp, mergeLayers, missingEnv, parseToolFile, repeatedOps, schemaOf, TOOL_PREFIX, toolArgv, upsertTool } from './toolbox'
 
@@ -175,7 +176,7 @@ Look for patterns across jobs, for example:
 - tool calls the guard blocked: a phase that should allow something, or workers trying what they must not;
 - jobs that failed or were cancelled, and why; long waits on the owner; phases that never add anything;
 - how Copilot jobs went next to Claude jobs;
-- what became of the work (the outcome of each record): merged and how soon, CI on its PR, a revert. Merged with no follow-up is the best evidence of what works. A record whose outcome is not final may still change, and a job never merged is not failed by that alone: the owner may have taken the work another way.
+- what became of the work (each record's "branch"): merged and how soon, CI on its PR, a revert. Merged with no follow-up is the best evidence of what works. A branch whose outcome is not final may still change, and a job never merged is not failed by that alone: the owner may have taken the work another way.
 - the facts workers reported about the project (each record's "learned"): these are proposed for the project's knowledge file, see knowledge below.
 
 Rules:
@@ -193,6 +194,8 @@ Rules:
     A tool for an operation workers repeat (see "Repeated operations"), so they call it next time instead of working it out again. Check the toolbox first: do not propose what a tool already does. "project" when it helps everyone on this repo; "personal" when it depends on the owner's own setup. Never put a secret in "run": name the variable in "needs". "write" for anything that changes something outside the machine.
   {"type":"knowledge","text":"one fact, one line"}
     A fact for the project's knowledge.md (where something lives, a command that works, a pitfall), taken from a record's "learned" or from your own reading of the repository. Only for a project's retro. Skip any fact the knowledge file already has (it is given below), and facts that are only how to work. A few per retro at most. "## Learned" holds at most ${LEARNED_MAX} facts: past that, each new one pushes out the oldest, so when it is full, propose dropping the weakest instead. A fact that is wrong or stale: the same object with "remove": true, its text being the fact as the knowledge file words it.
+  {"type":"playbook","name":"kebab-name","about":"what it does","when":"which jobs it fits","steps":["one step: the command, and what to check after it", …]}
+    A procedure that settled: two or more jobs (see "notes", "Repeated operations" and the outcomes) went through the same steps and worked (merged with no rework, or accepted without a send-back), but the steps still need judgement. When they are purely mechanical, propose a tool instead. Workers are offered it as a recipe they may follow or adapt, never as an order. 1 to 10 steps. A playbook that keeps working lets its jobs run a model tier down, so a playbook whose jobs failed or were sent back needs a fix (the same name, new steps) or a drop ({"type":"playbook","name":"…","remove":true}). A few per project at most.
   {"type":"auto-gate","kind":"<kind>","phase":"<the gate's phase name>"}
     jobdesk then approves that gate by itself with the worker's recommended option, without asking the owner. Only for a gate the owner approved as recommended every time it was asked, at least 3 times, and never sent back (see "Gates"). Never for a question.
   Each also has "title" (a few words), "why" (one or two sentences naming the pattern), "evidence" (job numbers) and "recommended" (true when you would apply it).
@@ -236,11 +239,12 @@ function toolList(tb: Toolbox, named: (tool: string) => string = T, project?: st
 function firstPrompt(job: Job, wf: Workflows, tb?: Toolbox, named?: (tool: string) => string, project?: Project): string {
   // The parts every job of a kind on a project shares come first and the job's own last, so the prompt cache serves the start.
   const shared = `${tb ? toolList(tb, named, job.project) : ''}${lessons(job, wf)}${project ? `\n\n${projectSection(project)}` : ''}`.trim()
+  const pb = job.playbook ? (wf.playbooks ?? []).find(p => p.name === job.playbook!.name) : undefined
   return `${shared ? `${shared}\n\n` : ''}Job #${job.id} (${job.kind}): ${job.title}
 
 Task:
 ${job.task}
-
+${pb ? `\n${playbookSection(pb, undefined)}\n` : ''}
 ${describeRun(job)}`
 }
 
@@ -269,7 +273,12 @@ async function patch($: $, id: number, fn: (job: Job) => Job): Promise<Job | und
     else if (j.status === 'done') await addLog($, 'done', `✓ done: ${(j.result ?? '').slice(0, 80)}`, j.id)
     else await addLog($, 'fail', `${j.status}: ${(j.result ?? '').slice(0, 80)}`, j.id)
     // A finished job joins the retro queue; a retro itself does not.
-    if (isEnded(j.status) && !isEnded(before.status) && j.kind !== 'retro') await enqueue($, j)
+    if (isEnded(j.status) && !isEnded(before.status) && j.kind !== 'retro') {
+      await enqueue($, j)
+      // A playbook job that ended: counted now, or once its branch's outcome is final.
+      const verdict = endVerdict(j)
+      if (verdict) await countPlaybook($, j, verdict)
+    }
   }
   await refreshStatus($)
   return changed
@@ -1109,8 +1118,10 @@ async function checkOutcomes($: $): Promise<void> {
       if (JSON.stringify({ ...outcome, checkedAt: 0 }) === JSON.stringify({ ...job.outcome, checkedAt: 0 })) continue
       if (outcome.merged && !job.outcome?.merged) await addLog($, 'note', `⎇ merged: ${describeOutcome(outcome, job.updatedAt)}`, job.id)
       await update($, jobs, list => list.map(j => (j.id === job.id ? { ...j, outcome } : j)))
-      await update($, queue, list => list.map(r => (r.job === job.id ? { ...r, outcome } : r)))
+      await update($, queue, list => list.map(r => (r.job === job.id ? { ...r, branch: outcome } : r)))
       await saveQueue($)
+      const verdict = outcome.final && !job.outcome?.final ? outcomeVerdict(job, outcome) : undefined
+      if (verdict) await countPlaybook($, job, verdict)
     }
   } finally {
     checkingOutcomes = false
@@ -1229,6 +1240,43 @@ type NewJob = {
   force?: boolean
   after?: number[]
   project?: string
+  /** A playbook of the project (or the leader's) to offer the worker. */
+  playbook?: string
+}
+
+// ---- playbooks: how each one's jobs went, kept in the store per leader folder
+
+async function playbookStats($: $): Promise<Record<string, PlaybookStats>> {
+  return ((await $.store.get(`playbooks:${await $.session.cwd()}`).catch(() => undefined)) as Record<string, PlaybookStats> | undefined) ?? {}
+}
+
+/** Counts a playbook job's verdict. A failure ends its streak: its jobs are back at their own tier, and the next retro sees it. */
+/** The playbooks a retro sees: each with its record and steps. */
+async function playbooksText($: $, wf: Workflows, project: string | undefined): Promise<string> {
+  const stats = await playbookStats($)
+  const lines: string[] = []
+  for (const pb of wf.playbooks ?? []) {
+    const of = await playbookOwner($, project, pb.name)
+    lines.push(`- ${playbookLine(pb, stats[statsKey(of, pb.name)])}${of ? '' : ' [the leader\'s, for every project]'}\n  ${pb.steps.map((s, i) => `${i + 1}. ${s}`).join(' ')}`)
+  }
+  return lines.join('\n') || '(none)'
+}
+
+/** The project whose own playbook `name` is, for a job on `project`; undefined when it is the leader's. */
+async function playbookOwner($: $, project: string | undefined, name: string): Promise<string | undefined> {
+  const p = project ? (await read($, projects))[project] : undefined
+  return p?.workflows?.playbooks?.some(b => b.name === name) ? project : undefined
+}
+
+async function countPlaybook($: $, job: Job, verdict: 'worked' | 'failed'): Promise<void> {
+  const key = statsKey(job.playbook!.of, job.playbook!.name)
+  const all = await playbookStats($)
+  const was = proven(all[key])
+  const now = counted(all[key], verdict)
+  await $.store.set(`playbooks:${await $.session.cwd()}`, { ...all, [key]: now })
+  if (verdict === 'failed') await addLog($, 'retro', `▤ playbook ${job.playbook!.name} did not work out on #${job.id}${was ? ': its jobs are back at their own model tier' : ''}; the next retro sees it`, job.id)
+  else if (proven(now) && !was) await addLog($, 'retro', `▤ playbook ${job.playbook!.name} worked ${now.streak} times in a row: its jobs now run a model tier down`, job.id)
+  await registerStartTool($)
 }
 
 /** Creates a job: a retro starts at once; any other job joins the queue, which starts it when it can. Returns its number. */
@@ -1239,9 +1287,15 @@ async function queueJob($: $, o: NewJob): Promise<{ id?: number; text: string }>
     return { text: `There is no project ${project}. Projects: ${Object.keys(all).join(', ') || 'none yet (project_add adds one)'}.` }
   }
   if (project && all[project]!.missing) return { text: `The project ${project}'s folder ${all[project]!.path} is not there.` }
-  const kinds = kindsOf(await workflowsFor($, project))
+  const wfNow = await workflowsFor($, project)
+  const kinds = kindsOf(wfNow)
   const def = kind === 'retro' ? RETRO_KIND : kind === 'onboarding' ? ONBOARD_KIND : kinds[kind]
   if (!def) return { text: `Unknown kind "${kind}". Kinds: ${Object.keys(kinds).join(', ')}.` }
+  // A proven playbook's jobs run a model tier down; a new or failing one's at their own.
+  const pb = o.playbook ? (wfNow.playbooks ?? []).find(p => p.name === o.playbook) : undefined
+  if (o.playbook && !pb) return { text: `There is no playbook ${o.playbook}${project ? ` for ${project}` : ''}. Playbooks: ${(wfNow.playbooks ?? []).map(p => p.name).join(', ') || 'none yet (retros propose them)'}.` }
+  const of = pb ? await playbookOwner($, project, pb.name) : undefined
+  const playbook = pb ? { playbook: { name: pb.name, ...(of ? { of } : {}), ...(proven((await playbookStats($))[statsKey(of, pb.name)]) ? { lowered: true } : {}) } } : {}
   const known = new Set((await read($, jobs)).map(j => j.id))
   const unknown = after.filter(id => !known.has(id))
   if (unknown.length) return { text: `There is no job ${unknown.map(id => `#${id}`).join(', ')} to wait for.` }
@@ -1253,7 +1307,7 @@ async function queueJob($: $, o: NewJob): Promise<{ id?: number; text: string }>
     void $.ui.open({ id: PANE, title: 'Jobs' })
     return { id: job.id, text: await spawnRun($, job, '') }
   }
-  const job = await addJob($, { kind, title, task, phases: def.phases, runner: requested === 'auto' ? 'claude' : requested, model, status: 'queued', after, request: { runner: requested, force }, ...where }, now)
+  const job = await addJob($, { kind, title, task, phases: def.phases, runner: requested === 'auto' ? 'claude' : requested, model, status: 'queued', after, request: { runner: requested, force }, ...where, ...playbook }, now)
   void $.ui.open({ id: PANE, title: 'Jobs' })
   const said = await pump($, job.id)
   return { id: job.id, text: said ?? `Job #${job.id} (${kind}${project ? ` on ${project}` : ''}) is queued: ${(await read($, jobs)).find(j => j.id === job.id)?.note ?? 'waiting'}.` }
@@ -1351,6 +1405,9 @@ ${JSON.stringify(gateStats(records), null, 1)}
 
 Auto-gates in use: ${JSON.stringify(wf.autoGates ?? [])}
 
+Playbooks in use, with how their jobs went (each record's "playbook" names the one it was offered):
+${await playbooksText($, wf, project)}
+
 Repeated operations across these jobs (a command's shape, the jobs, how often, one real example):
 ${JSON.stringify(repeatedOps(records), null, 1)}
 
@@ -1387,6 +1444,13 @@ async function applyRetro($: $, job: Job, note: string): Promise<string> {
         for (const tool of tools) file = upsertTool(file, tool)
         await $.fs.write(path, `${JSON.stringify(file, null, 2)}\n`)
         written.push(layer === 'project' && p ? `projects/${p.name}/tools.json` : `${LOCAL}/tools.json`)
+      }
+      // A playbook a retro adds, changes or drops starts its record over: a changed recipe has proven nothing yet.
+      const books = applied.filter(x => x.type === 'playbook' && x.playbook)
+      if (books.length) {
+        const stats = await playbookStats($)
+        for (const b of books) delete stats[statsKey(job.project, b.playbook!.name)]
+        await $.store.set(`playbooks:${await $.session.cwd()}`, stats)
       }
       // Accepted facts go into the project's knowledge.md, under its Learned heading.
       const facts = applied.filter(x => x.type === 'knowledge' && x.text)
@@ -1499,6 +1563,11 @@ async function answerJob($: $, id: number, decision: Decision, text = '', option
     prompt = `The owner approved (${job.ask.type}).${said ? `\n${said}` : ''}\n\n${describeRun(next)}`
   } else if (decision === 'changes') {
     prompt = `The owner does not approve yet (${job.ask.type}):\n${said || '(no details given)'}\n\nRework the current run and ask again.\n${describeRun(job)}`
+    // Sent back: a playbook job that ran a tier down goes back up for the rework.
+    if (job.playbook?.lowered) {
+      await patch($, id, j => ({ ...j, playbook: { ...j.playbook!, lowered: undefined } }))
+      await addLog($, 'retro', `▤ sent back: job #${id} leaves playbook ${job.playbook.name}'s lower tier`, id)
+    }
   } else {
     prompt = `The owner answers your question:\n${said}\n\nContinue.\n${describeRun(job)}`
   }
@@ -1546,6 +1615,15 @@ async function registerStartTool($: $): Promise<void> {
   // The leader's lessons ride on this tool too: its description reaches the leader even where
   // another plugin's prompt.compose hook keeps jobdesk's system prompt section out.
   const learned = wf.guidance?.leader ?? []
+  // The playbooks retros saved, the leader's and each project's, with how their jobs went.
+  const stats = await playbookStats($)
+  const books = [
+    ...(wf.playbooks ?? []).map(pb => playbookLine(pb, stats[statsKey(undefined, pb.name)])),
+    ...Object.values(all).flatMap(p => (p.workflows?.playbooks ?? []).map(pb => playbookLine(pb, stats[statsKey(p.name, pb.name)], p.name))),
+  ]
+  const playbookParam = books.length
+    ? { playbook: { type: 'string', description: `A playbook to offer the worker, when the job fits one: a recipe that worked here before, which the worker may follow or adapt. Its project's own, or the leader's for any project. ${books.join('; ')}.` } }
+    : {}
   await $.tool.register({
     name: 'job_start',
     isDeferred: false,
@@ -1565,6 +1643,7 @@ async function registerStartTool($: $): Promise<void> {
         model: { type: 'string', description: 'For copilot: the model to run on, e.g. claude-sonnet-4.5' },
         after: { type: 'array', items: { type: 'number' }, description: 'Job numbers that must be done first: the job waits in the queue and starts by itself' },
         ...projectParam,
+        ...playbookParam,
       },
       required: ['kind', 'title', 'task'],
     },
@@ -1588,6 +1667,7 @@ async function registerStartTool($: $): Promise<void> {
               after: { type: 'array', items: { type: 'number' }, description: 'Existing job numbers to wait for' },
               afterItems: { type: 'array', items: { type: 'number' }, description: 'Positions in this list (1 = the first) to wait for' },
               ...projectParam,
+              ...playbookParam,
             },
             required: ['kind', 'title', 'task'],
           },
@@ -2045,7 +2125,9 @@ export const register: Register = (on, options) => {
       if (!job) return yield* next(e)
       const b = await read($, settings)
       const low = b.cfg ? standing(b.cfg, b.ledger, 'claude', await $.clock.now()).state !== 'ok' : false
-      const named = phaseNow(job)?.model ?? e.model
+      // A proven playbook's job runs a tier down: the thinking was done once, and the steps are known.
+      const phaseModel = phaseNow(job)?.model ?? e.model
+      const named = job.playbook?.lowered ? tierDown(phaseModel) : phaseModel
       const model = low && b.cfg?.claude && b.cfg.downgrade !== false ? tierDown(named) : named
       if (job.modelNow !== model) await patch($, job.id, j => ({ ...j, modelNow: model }))
       return yield* next(model === e.model ? e : { ...e, model })
@@ -2322,6 +2404,7 @@ export const register: Register = (on, options) => {
       force: a.force === true,
       after: Array.isArray(a.after) ? a.after.map(Number).filter(Number.isFinite) : [],
       project: typeof a.project === 'string' && a.project ? a.project : undefined,
+      playbook: typeof a.playbook === 'string' && a.playbook ? a.playbook : undefined,
     })
     return { result: made.text }
   }).catch((_$, _e, next) => ({ result: `jobdesk: job_start failed: ${String(next.error ?? 'unknown error').slice(0, 300)}` }))
@@ -2342,7 +2425,8 @@ export const register: Register = (on, options) => {
       const after = [...nums(item.after), ...nums(item.afterItems).map(n => ids[n - 1]!)]
       const runner = item.runner === 'claude' || item.runner === 'copilot' ? (item.runner as Runner) : 'auto'
       const project = typeof item.project === 'string' && item.project ? item.project : undefined
-      const made = await queueJob($, { kind: String(item.kind), title: String(item.title ?? `job ${i + 1}`), task: String(item.task ?? ''), runner, after, project })
+      const playbook = typeof item.playbook === 'string' && item.playbook ? item.playbook : undefined
+      const made = await queueJob($, { kind: String(item.kind), title: String(item.title ?? `job ${i + 1}`), task: String(item.task ?? ''), runner, after, project, playbook })
       // A later item's afterItems names this one by position: a job that was not made leaves a gap, never another job's number.
       ids[i] = made.id ?? NaN
       out.push(`${i + 1}. ${made.text}`)

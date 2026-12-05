@@ -3,6 +3,7 @@
 // and how accepted ones change the workflows file.
 
 import type { Ask, AskType, AutoGate, GateStat, Job, Kind, Option, Phase, Proposal, RetroRecord, RetroSchedule, Workflows } from '../types'
+import { parsePlaybook, withPlaybook } from './playbooks'
 import { toolOf, toolSummary } from './toolbox'
 
 /** The phases one run covers: from `from` up to and including the first gate. */
@@ -100,12 +101,13 @@ export function recordOf(job: Job): RetroRecord {
     blocked: job.blocked ?? [],
     notes: job.notes ?? [],
     ...(job.learned?.length ? { learned: job.learned } : {}),
+    ...(job.playbook ? { playbook: job.playbook } : {}),
     fallbacks: job.fallbacks ?? 0,
     ops: job.ops,
     toolsUsed: job.toolsUsed,
     cost: job.cost,
     ...(job.project ? { project: job.project } : {}),
-    ...(job.outcome ? { outcome: job.outcome } : {}),
+    ...(job.outcome ? { branch: job.outcome } : {}),
     endedAt: job.updatedAt,
   }
 }
@@ -144,7 +146,7 @@ export function parseProposals(text: string): Proposal[] | undefined {
   raw.slice(0, 8).forEach((r, i) => {
     const p = r as Record<string, unknown>
     const type = p?.type
-    if (type !== 'workflow' && type !== 'worker-guidance' && type !== 'leader-guidance' && type !== 'tool' && type !== 'auto-gate' && type !== 'knowledge') return
+    if (type !== 'workflow' && type !== 'worker-guidance' && type !== 'leader-guidance' && type !== 'tool' && type !== 'auto-gate' && type !== 'knowledge' && type !== 'playbook') return
     const base: Proposal = {
       id: `p${i + 1}`,
       type,
@@ -152,6 +154,17 @@ export function parseProposals(text: string): Proposal[] | undefined {
       why: String(p.why ?? '').slice(0, 400),
       evidence: Array.isArray(p.evidence) ? p.evidence.map(Number).filter(n => Number.isInteger(n)) : [],
       recommended: p.recommended === true,
+    }
+    if (type === 'playbook') {
+      // A drop needs only the name; an addition or a fix, the whole recipe.
+      const name = String(p.name ?? (p.playbook as Record<string, unknown> | undefined)?.name ?? '').trim()
+      if (p.remove === true) {
+        if (/^[a-z][a-z0-9-]{1,40}$/.test(name)) out.push({ ...base, playbook: { name, about: '', when: '', steps: [] }, remove: true })
+        return
+      }
+      const playbook = parsePlaybook(p.playbook ?? p)
+      if (playbook) out.push({ ...base, playbook })
+      return
     }
     if (type === 'auto-gate') {
       const kind = String(p.kind ?? '')
@@ -259,6 +272,11 @@ export function applyProposals(
   for (const p of applied) {
     if (p.type === 'tool') continue // a tool goes to its layer's tools.json: see register.tsx
     if (p.type === 'knowledge') continue // a fact goes into the project's knowledge.md: see register.tsx
+    if (p.type === 'playbook') {
+      const name = p.playbook!.name
+      next.playbooks = withPlaybook(next.playbooks, name, p.remove ? undefined : { ...p.playbook!, retro: job.id, at })
+      continue
+    }
     // parseProposals checked each proposal's fields, so they are there.
     if (p.type === 'auto-gate') {
       const rule: AutoGate = { kind: p.kind!, phase: p.phase!, why: p.why, retro: job.id, at }
@@ -300,6 +318,7 @@ export function proposalLine(p: Proposal): string {
   if (p.type === 'workflow') return `${p.kind}: ${p.phases!.map(ph => ph.name + (ph.gate ? '⏸' : '') + (ph.readOnly ? '(ro)' : '') + (ph.model ? `[${ph.model}]` : '')).join(' → ')}`
   if (p.type === 'auto-gate') return `auto-approve ${p.kind} at ${p.phase} with the worker's recommended option`
   if (p.type === 'knowledge') return `${p.remove ? 'drop from knowledge' : 'knowledge'}: ${p.text}`
+  if (p.type === 'playbook') return p.remove ? `drop playbook ${p.playbook!.name}` : `playbook ${p.playbook!.name} (${p.playbook!.steps.length} steps): ${p.playbook!.when || p.playbook!.about}`
   if (p.type === 'worker-guidance') return `${p.remove ? 'drop for ' : ''}workers (${p.scope}): ${p.text}`
   return `${p.remove ? 'drop for the ' : ''}leader: ${p.text}`
 }

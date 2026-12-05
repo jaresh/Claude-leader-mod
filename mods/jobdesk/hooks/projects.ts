@@ -134,6 +134,7 @@ export function mergeWorkflows(base: Workflows, project: Workflows | undefined):
     kinds: { ...base.kinds, ...project.kinds },
     guidance: { worker, leader: base.guidance?.leader },
     autoGates: [...(base.autoGates ?? []), ...(project.autoGates ?? [])],
+    playbooks: [...(base.playbooks ?? []).filter(b => !(project.playbooks ?? []).some(p => p.name === b.name)), ...(project.playbooks ?? [])],
   }
 }
 

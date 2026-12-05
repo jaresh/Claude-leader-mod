@@ -306,7 +306,20 @@ A retro can also start on its own if you set `"retro": { "after": 8, "atDigest":
   - **worker guidance**: a rule for all workers or for one kind;
   - **leader guidance**: a rule for how the leader splits, words or routes jobs;
   - **tool**: a new toolbox tool for an operation the workers repeat (see below);
-  - **knowledge**: a fact for a project's `knowledge.md`, or a stale one to drop (project retros only).
+  - **knowledge**: a fact for a project's `knowledge.md`, or a stale one to drop (project retros only);
+  - **playbook**: a recipe for a procedure that settled across jobs but still needs judgement: its steps, the commands, and what to check after each. It is saved in `workflows.json`, at most 8 per project. When the steps are purely mechanical, the retro proposes a tool instead.
+
+### Playbooks
+
+- The leader can pass `playbook` to `job_start` when a job fits one. The tool's description lists each playbook with when it fits and how its jobs went.
+- The worker gets the steps as a recipe it may follow, adapt or skip, as long as it says why.
+- Counting:
+  - a playbook job that finishes without a send-back counts as worked, as does one whose branch is merged and not reverted;
+  - a failed, cancelled or sent-back job counts as failed, as does one whose branch is reverted;
+  - an unmerged branch counts as neither.
+- After 3 successes in a row, the playbook's jobs run on Claude one model tier down (Opus to Sonnet to Haiku). This applies to Claude workers only, not Copilot.
+- If such a job is sent back, the rework runs at the job's own tier again.
+- A failure ends the streak, and the next retro sees the playbook's record so it can fix or drop it. A playbook that a retro changes starts its record over.
 - At the Proposals gate you accept or reject each proposal. The recommended ones start accepted. You can also type a comment to have the agent rework them.
 - **Apply** is done by the mod, not by the agent. It writes the accepted changes into the leader's folder: the project's `projects/<name>/workflows.json` (and `tools.json`), and lessons for the leader to `local/workflows.json`. They're yours to read and edit; none of it is committed.
   - Workflow changes apply to new jobs.

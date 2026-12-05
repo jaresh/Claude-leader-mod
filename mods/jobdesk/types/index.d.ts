@@ -96,7 +96,7 @@ export type OpCount = { n: number; example: string }
 /** A change a retro proposes; the owner accepts or rejects each one. */
 export type Proposal = {
   id: string
-  type: 'workflow' | 'worker-guidance' | 'leader-guidance' | 'tool' | 'auto-gate' | 'knowledge'
+  type: 'workflow' | 'worker-guidance' | 'leader-guidance' | 'tool' | 'auto-gate' | 'knowledge' | 'playbook'
   title: string
   why: string
   /** The job numbers that show the pattern. */
@@ -114,6 +114,8 @@ export type Proposal = {
   /** worker-guidance and leader-guidance: the rule to add, or with `remove` the rule to drop. */
   text?: string
   remove?: boolean
+  /** playbook: the recipe to add or replace (by name), or with `remove` the one to drop. */
+  playbook?: Playbook
   /** tool: the new tool and where it goes. */
   tool?: ToolDef
   layer?: 'project' | 'personal'
@@ -166,6 +168,12 @@ export type Job = {
   note?: string
   /** The latest few notes, for the retro. */
   notes?: string[]
+  /**
+   * The playbook the leader offered this job. `of`: the project whose playbook
+   * it is, absent for the leader's own. `lowered`: its Claude phases run one
+   * model tier down (the playbook is proven).
+   */
+  playbook?: { name: string; of?: string; lowered?: boolean }
   /** Facts a worker reported about the project (<knowledge-note>), for the retro to propose into knowledge.md. */
   learned?: string[]
   result?: string
@@ -243,6 +251,8 @@ export type RetroRecord = {
   answers: Answer[]
   blocked: string[]
   notes: string[]
+  /** The playbook the job was offered, and whether it ran a tier down. */
+  playbook?: { name: string; of?: string; lowered?: boolean }
   /** Facts the workers reported about the project, for the retro. */
   learned?: string[]
   fallbacks: number
@@ -251,8 +261,8 @@ export type RetroRecord = {
   /** What the job's runs cost, estimated, in US dollars. */
   cost?: number
   project?: string
-  /** What became of the branch: the check keeps it current while the record waits for a retro. */
-  outcome?: Outcome
+  /** What became of the job's branch: the check keeps it current while the record waits for a retro. */
+  branch?: Outcome
   endedAt: number
 }
 
@@ -263,7 +273,18 @@ export type Workflows = {
   retros?: { at: number; job: number; jobs: number[]; applied: { id: string; type: string; title: string; why: string }[]; rejected: { id: string; title: string }[] }[]
   /** Gates jobdesk approves with the worker's recommended option, without asking: the owner accepted each from a retro. */
   autoGates?: AutoGate[]
+  /** Recipes retros saw work, offered to workers on jobs they fit. */
+  playbooks?: Playbook[]
 }
+
+/**
+ * A procedure that settled but still needs judgement: the steps, the
+ * commands, what to check after each. Offered to a worker, never imposed.
+ */
+export type Playbook = { name: string; about: string; when: string; steps: string[]; retro?: number; at?: number }
+
+/** How a playbook's jobs went: worked, failed, and the successes in a row since the last failure. */
+export type PlaybookStats = { worked: number; failed: number; streak: number }
 
 /** A gate the owner always approved as recommended: jobdesk approves it by itself. */
 export type AutoGate = { kind: string; phase: string; why: string; retro: number; at: number }
