@@ -1915,7 +1915,12 @@ async function doctor($: $): Promise<string> {
   // The developer's config.
   const b = await read($, settings)
   const now = await $.clock.now()
-  if (b.cfg) ok(`spend limits: ${RUNNERS.map(r => brief(standing(b.cfg!, b.ledger, r, now))).join(' · ')}`)
+  if (b.cfg) {
+    // A runner at its limit takes no jobs: that is something to look at, not a passed check.
+    const all = RUNNERS.map(r => standing(b.cfg!, b.ledger, r, now))
+    const out = all.filter(s => s.state === 'out').map(s => s.runner)
+    ;(out.length ? warn : ok)(`spend limits: ${all.map(brief).join(' · ')}${out.length ? ` · ${out.join(' and ')} at the limit: no jobs go there unless forced` : ''}`)
+  }
   else warn('no spend limits: jobs go where asked. /jobdesk init writes a config to fill in.')
   ok(`parallel jobs: claude ${slotsFor('claude', b.slots)}, copilot ${slotsFor('copilot', b.slots)} · worktrees ${b.worktrees === false ? 'off' : 'on'}`)
   for (const p of Object.values(await read($, projects))) {

@@ -688,6 +688,12 @@ test('spend limits: the leader tracks Claude and Copilot spend and delegates by 
   expect(shown).toContain('claude $5 of $25 today')
   expect(shown).toContain('goes to claude')
   expect(shown).toContain('copilot $85 of $300 this month (8,500 of 30,000 AIC)')
+  // Doctor: limits with room pass; a runner at its limit is something to look at, not a passed check.
+  expect(String((await $.command.run({ command: 'jobdesk', args: 'doctor' })).text)).toContain('✓ spend limits: claude $5.00/25')
+  await $.command.run({ command: 'budget', args: 'spent claude today 30' })
+  const doc = String((await $.command.run({ command: 'jobdesk', args: 'doctor' })).text)
+  expect(doc).toContain('! spend limits: claude $30.00/25')
+  expect(doc).toContain('claude at the limit: no jobs go there unless forced')
 })
 
 test('the leader runs on a small model under a context ceiling', async ($, on) => {

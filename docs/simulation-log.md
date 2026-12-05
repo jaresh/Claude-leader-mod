@@ -33,6 +33,16 @@ The job: run the unit tests and the build matrix and report the result. Read onl
 | The Copilot worker running commands | ✗ every shell call failed: see finding 1 |
 | The job's result | ✗ the job reached its gates and then "done" with results that no command produced: see finding 2 |
 
+### Smoke test 2, after the owner enabled envfs
+
+| Step | Result |
+|---|---|
+| `/jobdesk doctor` | ✓ `/bin/bash: Copilot workers can run commands`, every Copilot flag in its help |
+| The job on Copilot (`auto`) | ✓ ran both commands for real; the findings quote the matrix's `SKIP` lines |
+| Copilot's toolbox bridge | ✓ connected in 75 ms (Copilot logs this at ERROR level, which is only its wording) |
+| The leader at the findings gate, told to ask | ✓ it asked "Which option do you want?" instead of choosing |
+| The leader's own account of the job | ✗ once it said job #3 was still running, with a stale "starting copilot…" note, while the status line had it waiting at its findings gate: see finding 6 |
+
 ## Findings
 
 1. **Copilot CLI's shell is hardcoded to `/bin/bash`.** *Environment, now detected.*
@@ -69,6 +79,24 @@ The job: run the unit tests and the build matrix and report the result. Read onl
    - `claude-haiku-4.5` was refused by this plan. jobdesk's default, `claude-sonnet-4.5`, is untested
      on it.
    - `/jobdesk doctor` could list the models Copilot accepts, or the leader could fall back to `auto`.
+
+6. **The leader once described a job from memory, not from jobdesk's state.** *Open.*
+   - Asked about job #3, it said the job was running with a stale note, while the status line had it
+     at its findings gate. The leader runs on a small model (Haiku) and seems to have skipped
+     `job_status`.
+   - A candidate fix: the leader's guidance to call `job_status` before it says anything about a job.
+7. **Doctor passed a runner at its limit.** *Bug, fixed.*
+   - `✓ spend limits: claude $117/30 day … ✖`: a tick next to a runner that takes no jobs, which the
+     leader then summed up as "OK overall".
+   - *Fixed:* a runner at its limit makes the line `!` and says so (`claude at the limit: no jobs go
+     there unless forced`). Tested both ways.
+8. **Doctor lists every missing credential on its own line.** *Open, usability.*
+   - Ten lines for Jira, Confluence, the service API and test reports, which this project doesn't
+     use, bury the lines that matter.
+   - A candidate fix: one line per system, or a pointer to `disable` for the core tools not in use.
+9. **A project registered by hand is never onboarded.** *As designed, noted.*
+   - Doctor says `no knowledge file yet (/project onboard driverbuild)`. Onboarding starts by itself
+     only for projects added through setup or `/project add`.
 
 ## Simulated project work, done by hand while the Copilot worker was blocked
 
