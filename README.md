@@ -4,6 +4,29 @@ Claude Code mods (plugins with a hooks module) for working through one **lead se
 
 This is a proof of concept. Screenshots are from real CLI sessions; personal details are hidden in them.
 
+## Quick start
+
+```sh
+git clone https://github.com/jaresh/Claude-leader-mod.git
+cd Claude-leader-mod
+./setup.sh
+```
+
+Then, in any project: `claude-leader`.
+
+`./setup.sh` does the whole setup in one go:
+1. **Checks the machine:** Claude Code, `python3` and `git` are required; `gh`, `curl`, `jq`, `rg` and Copilot CLI are used when present. It also checks where credentials will be kept (your OS keychain or keyring, or an encrypted file) and that both mods validate.
+2. **Writes your settings** to `~/.claude/jobdesk/config.json`, asking a few questions: spend limits for Claude and Copilot, and the leader's model. An existing file is kept as it is; `--reconfigure` asks again and keeps your values.
+3. **Connects your systems,** if you want: Jira, Confluence, a service API, test reports. URLs and emails go into the config; tokens go into the credential store, typed hidden.
+4. **Installs `claude-leader`** in `~/.local/bin`. It starts Claude Code with jobdesk and reviewdesk loaded from this folder, so `git pull` updates them. Plain `claude` sessions stay as they are.
+
+Options:
+- `--yes` takes every default and asks nothing.
+- `--global` also installs both mods into every Claude Code session, from this folder (`.claude-plugin/marketplace.json`).
+- `--uninstall` removes `claude-leader`; with `--global`, the global install too. Your config and credentials stay.
+
+Inside the leader, `/jobdesk doctor` checks everything again from within.
+
 ## jobdesk mod
 
 `mods/jobdesk` is a Claude Code mod (a plugin with a hooks module). Inside one lead session it gives you:
@@ -279,12 +302,10 @@ When you want a retro, press that button, type `/retro`, or ask the leader (`ret
 
 ### Run it
 
-```sh
-claude --plugin-dir mods/jobdesk
-```
+`./setup.sh`, then `claude-leader` in a project (see [Quick start](#quick-start)). Without the setup: `claude --plugin-dir mods/jobdesk --plugin-dir mods/reviewdesk`.
 
 Then:
-1. **Set up:** `/jobdesk init` writes `~/.claude/jobdesk/config.json` for your machine, with your limits, parallel slots, worktrees, digest time and plain settings. Fill it in.
+1. **Set up:** `./setup.sh` writes `~/.claude/jobdesk/config.json`; inside a session, `/jobdesk init` writes a starting one if there is none.
 2. **Check:** `/jobdesk doctor` checks your setup, one line each:
    - git, `gh` (installed and logged in), `jq`, `curl`, `rg` and `python3`;
    - Copilot CLI, with every flag jobdesk passes checked against your `copilot --help`;
@@ -300,6 +321,7 @@ Then:
 claude plugin validate mods/jobdesk
 claude plugin test mods/jobdesk                       # the mod: flows, gates, queue, limits, credentials
 python3 -m unittest discover -s mods/jobdesk/tests    # jobdesk-cred and jobdesk-bridge
+python3 -m unittest discover -s tests                 # ./setup.sh
 ```
 
 The Python tests use only the standard library. They run the credential helper against a throwaway HOME with the vault backend, and the bridge as Copilot would start it.

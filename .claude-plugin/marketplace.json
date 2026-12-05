@@ -1,0 +1,8 @@
+{
+  "name": "claude-leader-mod",
+  "owner": { "name": "jaresh" },
+  "plugins": [
+    { "name": "jobdesk", "source": "./mods/jobdesk", "description": "A lead session delegates typed jobs to Claude or Copilot workers, tracked live in a pane" },
+    { "name": "reviewdesk", "source": "./mods/reviewdesk", "description": "Agent code review with comments on lines" }
+  ]
+}
