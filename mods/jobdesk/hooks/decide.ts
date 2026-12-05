@@ -27,7 +27,7 @@ const OPTION = /<option\b([^>]*)>([\s\S]*?)<\/option>/g
 export function parseAsk(body: string): { text: string; options: Option[] } {
   const options: Option[] = []
   for (const m of body.matchAll(OPTION)) {
-    const attrs = m[1] ?? ''
+    const attrs = m[1]!
     const [label = '', ...rest] = (m[2] ?? '').trim().split(/\s+(?:—|--|–)\s+/)
     if (!label.trim()) continue
     const option: Option = { label: label.trim() }
@@ -229,20 +229,20 @@ export function applyProposals(
   const rejected = all.filter(p => !applied.includes(p))
   for (const p of applied) {
     if (p.type === 'tool') continue // a tool goes to its layer's tools.json: see register.tsx
-    if (p.type === 'auto-gate' && p.kind && p.phase) {
-      const rule: AutoGate = { kind: p.kind, phase: p.phase, why: p.why, retro: job.id, at }
+    // parseProposals checked each proposal's fields, so they are there.
+    if (p.type === 'auto-gate') {
+      const rule: AutoGate = { kind: p.kind!, phase: p.phase!, why: p.why, retro: job.id, at }
       next.autoGates = [...(next.autoGates ?? []).filter(g => !(g.kind === p.kind && g.phase === p.phase)), rule]
       continue
     }
-    if (p.type === 'workflow' && p.kind && p.phases) {
-      next.kinds = { ...next.kinds, [p.kind]: { about: p.about ?? kinds[p.kind]?.about ?? p.title, phases: p.phases } }
-    } else if (p.type === 'worker-guidance' && p.text) {
-      const scope = p.scope || 'all'
+    if (p.type === 'workflow') {
+      next.kinds = { ...next.kinds, [p.kind!]: { about: p.about ?? kinds[p.kind!]?.about ?? p.title, phases: p.phases! } }
+    } else if (p.type === 'worker-guidance') {
       const worker = { ...next.guidance?.worker }
-      worker[scope] = [...(worker[scope] ?? []), p.text]
+      worker[p.scope!] = [...(worker[p.scope!] ?? []), p.text!]
       next.guidance = { ...next.guidance, worker }
-    } else if (p.type === 'leader-guidance' && p.text) {
-      next.guidance = { ...next.guidance, leader: [...(next.guidance?.leader ?? []), p.text] }
+    } else {
+      next.guidance = { ...next.guidance, leader: [...(next.guidance?.leader ?? []), p.text!] }
     }
   }
   next.retros = [
@@ -260,13 +260,13 @@ export function applyProposals(
 
 /** One line on what a proposal changes. */
 export function proposalLine(p: Proposal): string {
-  if (p.type === 'tool' && p.tool) {
-    const params = p.tool.params.map(x => x.name).join(', ')
-    return `${p.tool.type} tool ${p.tool.name}(${params}) · ${p.layer} · ${p.tool.access}: ${toolSummary(p.tool).slice(0, 140)}`
+  if (p.type === 'tool') {
+    const tool = p.tool!
+    return `${tool.type} tool ${tool.name}(${tool.params.map(x => x.name).join(', ')}) · ${p.layer} · ${tool.access}: ${toolSummary(tool).slice(0, 140)}`
   }
-  if (p.type === 'workflow') return `${p.kind}: ${(p.phases ?? []).map(ph => ph.name + (ph.gate ? '⏸' : '') + (ph.readOnly ? '(ro)' : '') + (ph.model ? `[${ph.model}]` : '')).join(' → ')}`
+  if (p.type === 'workflow') return `${p.kind}: ${p.phases!.map(ph => ph.name + (ph.gate ? '⏸' : '') + (ph.readOnly ? '(ro)' : '') + (ph.model ? `[${ph.model}]` : '')).join(' → ')}`
   if (p.type === 'auto-gate') return `auto-approve ${p.kind} at ${p.phase} with the worker's recommended option`
-  if (p.type === 'worker-guidance') return `workers (${p.scope || 'all'}): ${p.text}`
+  if (p.type === 'worker-guidance') return `workers (${p.scope}): ${p.text}`
   return `leader: ${p.text}`
 }
 
