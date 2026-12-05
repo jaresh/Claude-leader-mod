@@ -134,10 +134,15 @@ The leader holds no job state of its own; jobdesk does.
   - the retro queue;
   - one line of spend against the limits.
   Ended jobs it has already seen are counted, not listed again. `full: true` adds every earlier job, the job kinds and the toolbox.
-- **A small leader model.** The leader dispatches and relays; the work happens in workers. So jobdesk sends the leader's own requests to `leaderModel`, which defaults to Haiku 5.5, much cheaper per token. Workers keep their models.
-  - **Context ceiling:** `leaderMaxTokens`, 100k by default. Right after a turn that leaves the context above 80% of it, jobdesk compacts the leader, so it stays under the ceiling and every request stays cheap.
-  - A request that still goes over the ceiling, for example after one huge tool result, goes to the session's own model for that request, and the pane shows that in amber.
-  - The pane shows the leader's model and context: `haiku-5-5 · 42k/100k ctx`. An empty `leaderModel` turns this off.
+- **A small leader model, set by each developer.** The leader dispatches and relays; the work happens in workers. So jobdesk sets the model and effort of the leader's own requests, and workers keep theirs. Each developer sets these in `~/.claude/jobdesk/config.json`, over the plugin's options:
+  ```json
+  "leader": { "model": "claude-haiku-5-5", "effort": "medium", "compactAt": 140000, "idleMinutes": 5 }
+  ```
+  - **`model`:** defaults to Haiku 5.5, which is much cheaper per token. `""` uses the session's model.
+  - **`effort`:** `low`, `medium`, `high`, `xhigh` or `max`. Left out, the model's default applies.
+  - **`compactAt`:** 140k tokens by default. Right after a turn that leaves the context at `compactAt` or more, jobdesk compacts the leader; `0` turns that off. A request that still goes past 1.25 × `compactAt`, for example after one huge tool result, goes to the session's own model for that request, and the pane shows that in amber.
+  - **`idleMinutes`:** idle compaction, described below, with `idleMinTokens`.
+  - The pane shows the leader's model, effort and context: `haiku-5-5 · medium effort · 42k/140k ctx`. `/jobdesk doctor` shows the settings in force.
 - **Jobs outlive the session.** jobdesk saves the jobs per project.
   - A restart brings them back.
   - A job that was running when the session ended returns as a question: **Resume** (a fresh worker continues from its phase, with a summary of the earlier runs) or cancel.
@@ -145,7 +150,7 @@ The leader holds no job state of its own; jobdesk does.
   - The summary keeps your goals and open decisions and drops job details, which jobdesk already holds.
   - It runs once per idle stretch and never while a turn runs.
   - The pane shows `leader idle 3m` and then `compacted 14:05 · 120k → 18k`.
-  - The settings are `idleCompactMinutes` (0 turns it off) and `idleCompactMinTokens`.
+  - The settings are `leader.idleMinutes` (0 turns it off) and `leader.idleMinTokens` in your config, or the `idleCompactMinutes` and `idleCompactMinTokens` options.
 
 ### The job queue: plans in one call
 

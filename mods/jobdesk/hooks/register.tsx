@@ -49,10 +49,37 @@ const CRED_FILES = /\.claude\/jobdesk\/(vault\.json|vault\.key|credentials\.json
 /** Commands that would read a secret out of a store. */
 const CRED_READS = /jobdesk-cred\S*\s+get\b|find-generic-password|secret-tool\s+lookup|vault\.key|vault\.json/
 /** Idle compaction settings, from the plugin's options. */
-const IDLE = { minutes: 5, minTokens: 40_000 }
-// The leader's own model and its context ceiling: it only dispatches and relays, so a small, cheap model does,
-// and a context kept under the ceiling (compacted early) keeps every request cheap.
-const LEAD = { model: 'claude-haiku-5-5', maxTokens: 100_000 }
+/**
+ * The leader's own settings. It only dispatches and relays, so a small, cheap
+ * model does, and a context compacted before it grows keeps every request
+ * cheap. Each developer sets them: the plugin's options give the defaults,
+ * `leader` in ~/.claude/jobdesk/config.json overrides them.
+ *   model        the leader's requests go to it ('' = the session's model)
+ *   effort       how hard it thinks (low … max; unset = the model's default)
+ *   compactAt    compact right after a turn that leaves this much context (0 = never)
+ *   idleMinutes  compact after this long idle (0 = never), once it holds idleMinTokens
+ */
+type LeadSettings = { model: string; effort?: Effort; compactAt: number; idleMinutes: number; idleMinTokens: number }
+type Effort = 'low' | 'medium' | 'high' | 'xhigh' | 'max'
+const EFFORTS: readonly Effort[] = ['low', 'medium', 'high', 'xhigh', 'max']
+const LEAD_DEFAULTS: LeadSettings = { model: 'claude-haiku-5-5', compactAt: 140_000, idleMinutes: 5, idleMinTokens: 40_000 }
+const LEAD: LeadSettings = { ...LEAD_DEFAULTS }
+
+/** A request over this much context, which compaction should have prevented, goes to the session's own model. */
+const overCeiling = (tokens: number) => LEAD.compactAt > 0 && tokens > LEAD.compactAt * 1.25
+
+/** The developer's `leader` settings over the defaults; unknown or out-of-range values are ignored. */
+export function leadSettings(defaults: LeadSettings, raw: unknown): LeadSettings {
+  const r = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>
+  const n = (v: unknown, min: number) => (typeof v === 'number' && Number.isFinite(v) && v >= min ? v : undefined)
+  return {
+    model: typeof r.model === 'string' ? r.model.trim() : defaults.model,
+    effort: EFFORTS.includes(r.effort as Effort) ? (r.effort as Effort) : defaults.effort,
+    compactAt: n(r.compactAt, 0) ?? defaults.compactAt,
+    idleMinutes: n(r.idleMinutes, 0) ?? defaults.idleMinutes,
+    idleMinTokens: n(r.idleMinTokens, 0) ?? defaults.idleMinTokens,
+  }
+}
 // A worker past this many tokens of context is not forked for its next run: a fresh one starts with a short handoff.
 const FORK = { maxTokens: 80_000 }
 
@@ -562,10 +589,12 @@ async function loadBudget($: $): Promise<void> {
   let slots: Budget['slots']
   let worktrees = true
   let digest: string | undefined
+  let leaderRaw: unknown
   try {
     const path = `${await home($)}/.claude/jobdesk/config.json`
     if (await $.fs.exists(path)) {
-      const raw = JSON.parse(String(await $.fs.read(path))) as { budgets?: unknown; parallel?: unknown; worktrees?: unknown; digest?: unknown }
+      const raw = JSON.parse(String(await $.fs.read(path))) as { budgets?: unknown; parallel?: unknown; worktrees?: unknown; digest?: unknown; leader?: unknown }
+      leaderRaw = raw.leader
       digest = typeof raw.digest === 'string' && /^\d{1,2}:\d{2}$/.test(raw.digest) ? raw.digest : undefined
       cfg = parseBudgets(raw.budgets)
       slots = parseSlots(raw.parallel)
@@ -576,6 +605,7 @@ async function loadBudget($: $): Promise<void> {
   }
   const ledger = ((await $.store.get(SPEND_KEY).catch(() => undefined)) as Ledger | undefined) ?? emptyLedger()
   await update($, budget, b => ({ ...b, cfg, ledger, slots, worktrees, digest }))
+  Object.assign(LEAD, leadSettings(LEAD_DEFAULTS, leaderRaw))
   await refreshStatus($)
 }
 
@@ -1294,26 +1324,26 @@ function statusText(list: Job[]): string {
 }
 
 /**
- * Compacts the leader once it has been idle for IDLE.minutes with enough
+ * Compacts the leader once it has been idle for LEAD.idleMinutes with enough
  * context to be worth it: jobdesk holds the job state, so the leader's long
  * conversation is mostly cost. Never while a turn runs.
  */
 async function idleCompact($: $): Promise<void> {
-  if (IDLE.minutes <= 0) return
+  if (LEAD.idleMinutes <= 0) return
   const lead = await read($, leader)
   const now = await $.clock.now()
-  if (lead.isBusy || lead.isCompactedSinceActive || lead.lastActive === 0 || now - lead.lastActive < IDLE.minutes * 60_000) return
+  if (lead.isBusy || lead.isCompactedSinceActive || lead.lastActive === 0 || now - lead.lastActive < LEAD.idleMinutes * 60_000) return
   const tokens = (await $.session.usage().catch(() => undefined))?.context?.tokens ?? 0
-  if (tokens < IDLE.minTokens) return
-  await compactLeader($, tokens, `after ${IDLE.minutes}m idle`)
+  if (tokens < LEAD.idleMinTokens) return
+  await compactLeader($, tokens, `after ${LEAD.idleMinutes}m idle`)
 }
 
-/** Compacts the leader once its context nears the ceiling (80% of it), right after a turn: it stays under the ceiling. */
+/** Compacts the leader right after a turn that leaves its context at compactAt or more. */
 async function ceilingCompact($: $): Promise<void> {
-  if (!LEAD.maxTokens) return
+  if (!LEAD.compactAt) return
   const tokens = (await $.session.usage().catch(() => undefined))?.context?.tokens ?? 0
-  if (tokens < LEAD.maxTokens * 0.8) return
-  await compactLeader($, tokens, `near the ${k(LEAD.maxTokens)} ceiling`)
+  if (tokens < LEAD.compactAt) return
+  await compactLeader($, tokens, `at ${k(tokens)} of ${k(LEAD.compactAt)}`)
 }
 
 async function compactLeader($: $, tokens: number, why: string): Promise<void> {
@@ -1440,7 +1470,7 @@ async function doctor($: $): Promise<string> {
   if (b.cfg) ok(`spend limits: ${RUNNERS.map(r => brief(standing(b.cfg!, b.ledger, r, now))).join(' · ')}`)
   else warn('no spend limits: jobs go where asked. /jobdesk init writes a config to fill in.')
   ok(`parallel jobs: claude ${slotsFor('claude', b.slots)}, copilot ${slotsFor('copilot', b.slots)} · worktrees ${b.worktrees === false ? 'off' : 'on'}`)
-  ok(`leader: ${LEAD.model || "the session's model"}${LEAD.maxTokens ? `, compacted before ${k(LEAD.maxTokens)} tokens` : ''}`)
+  ok(`leader: ${LEAD.model || "the session's model"}${LEAD.effort ? `, ${LEAD.effort} effort` : ''}${LEAD.compactAt ? `, compacted at ${k(LEAD.compactAt)} tokens` : ''}${LEAD.idleMinutes ? ` and after ${LEAD.idleMinutes}m idle` : ''} (leader in config.json)`)
   const wf = await read($, workflows)
   if (wf.autoGates?.length) ok(`auto-gates: ${wf.autoGates.map(g => `${g.kind} at ${g.phase}`).join(', ')} (/gates)`)
 
@@ -1456,6 +1486,7 @@ async function initConfig($: $): Promise<string> {
   const config = {
     budgets: { claude: { daily: 0, monthly: 0 }, ...(copilot ? { copilot: { monthly: 0, creditUsd: 0.01 } } : {}), switchAt: 0.7 },
     parallel: { claude: 3, ...(copilot ? { copilot: 2 } : {}) },
+    leader: { model: LEAD_DEFAULTS.model, effort: LEAD_DEFAULTS.effort ?? 'medium', compactAt: LEAD_DEFAULTS.compactAt, idleMinutes: LEAD_DEFAULTS.idleMinutes },
     worktrees: true,
     digest: '18:00',
     env: {},
@@ -1468,6 +1499,7 @@ async function initConfig($: $): Promise<string> {
     '- budgets: your limits in dollars (0 means none yet). Copilot counts AI credits at creditUsd each: 40,000 AIC at 0.01 is "monthly": 400.',
     '- switchAt: the share of a limit at which jobs move to the other runner.',
     '- parallel: how many jobs each runner runs at once.',
+    '- leader: the leader\'s model ("" for the session\'s), effort (low … max), compactAt (tokens; 0 never) and idleMinutes.',
     '- digest: when the day\'s summary is sent as a notification (local time; remove it for none).',
     '- env: plain settings tools read (JIRA_URL, TEST_CMD…). Never secrets: /cred stores those.',
     'jobdesk re-reads it every minute. Then run /jobdesk doctor.',
@@ -1499,10 +1531,18 @@ async function credReport($: $): Promise<string> {
 
 
 export const register: Register = (on, options) => {
-  if (typeof options?.idleCompactMinutes === 'number') IDLE.minutes = options.idleCompactMinutes
-  if (typeof options?.idleCompactMinTokens === 'number') IDLE.minTokens = options.idleCompactMinTokens
-  if (typeof options?.leaderModel === 'string') LEAD.model = options.leaderModel.trim()
-  if (typeof options?.leaderMaxTokens === 'number') LEAD.maxTokens = options.leaderMaxTokens
+  // The options are the defaults; each developer's config.json `leader` section overrides them at load.
+  Object.assign(
+    LEAD_DEFAULTS,
+    leadSettings(LEAD_DEFAULTS, {
+      model: options?.leaderModel,
+      effort: options?.leaderEffort,
+      compactAt: options?.leaderCompactAt,
+      idleMinutes: options?.idleCompactMinutes,
+      idleMinTokens: options?.idleCompactMinTokens,
+    }),
+  )
+  Object.assign(LEAD, LEAD_DEFAULTS)
   if (typeof options?.forkMaxTokens === 'number') FORK.maxTokens = options.forkMaxTokens
   if (typeof options?.toolCacheSeconds === 'number') CACHE.seconds = options.toolCacheSeconds
   if (typeof options?.copilotCommand === 'string' && options.copilotCommand.trim()) COPILOT.command = options.copilotCommand
@@ -1612,11 +1652,12 @@ export const register: Register = (on, options) => {
       if (job.modelNow !== model) await patch($, job.id, j => ({ ...j, modelNow: model }))
       return yield* next(model === e.model ? e : { ...e, model })
     }
-    if (!LEAD.model) return yield* next(e)
+    if (!LEAD.model && !LEAD.effort) return yield* next(e)
     const tokens = (await $.session.usage().catch(() => undefined))?.context?.tokens ?? 0
-    const over = LEAD.maxTokens > 0 && tokens > LEAD.maxTokens
-    await update($, leader, l => ({ ...l, model: over ? e.model : LEAD.model, steps: (l.steps ?? 0) + 1, overSteps: (l.overSteps ?? 0) + (over ? 1 : 0) }))
-    return yield* next(over ? e : { ...e, model: LEAD.model })
+    const over = overCeiling(tokens)
+    const model = LEAD.model && !over ? LEAD.model : e.model
+    await update($, leader, l => ({ ...l, model, steps: (l.steps ?? 0) + 1, overSteps: (l.overSteps ?? 0) + (over ? 1 : 0) }))
+    return yield* next({ ...e, model, ...(LEAD.effort ? { effort: LEAD.effort } : {}) })
   })
 
   // The leader's loop: busy while a main turn runs, active as of its end. Subagents' turns don't count.
@@ -2120,7 +2161,7 @@ export const register: Register = (on, options) => {
           <Text color={C.green}>{count('done')} done</Text>
           {count('failed') + count('cancelled') > 0 && <Text color={C.red}> · {count('failed') + count('cancelled')} stopped</Text>}
         </Text>
-        {IDLE.minutes > 0 && lead.lastActive > 0 && (
+        {LEAD.idleMinutes > 0 && lead.lastActive > 0 && (
           <Text>
             <Text color={C.dim}>leader </Text>
             {lead.isBusy ? (
@@ -2132,8 +2173,9 @@ export const register: Register = (on, options) => {
             )}
             {LEAD.model && <Text color={C.dim}> · </Text>}
             {LEAD.model && <Text color={lead.model && lead.model !== LEAD.model ? C.amber : C.cyan}>{(lead.model ?? LEAD.model).replace(/^claude-/, '')}</Text>}
-            {LEAD.maxTokens > 0 && <Text color={(usage?.context?.tokens ?? 0) > LEAD.maxTokens * 0.8 ? C.amber : C.dim}> · {k(usage?.context?.tokens ?? 0)}/{k(LEAD.maxTokens)} ctx</Text>}
-            <Text color={C.dim}> · stateless · compacts after {IDLE.minutes}m idle</Text>
+            {LEAD.effort && <Text color={C.dim}> · {LEAD.effort} effort</Text>}
+            {LEAD.compactAt > 0 && <Text color={(usage?.context?.tokens ?? 0) > LEAD.compactAt * 0.8 ? C.amber : C.dim}> · {k(usage?.context?.tokens ?? 0)}/{k(LEAD.compactAt)} ctx</Text>}
+            <Text color={C.dim}> · stateless · compacts after {LEAD.idleMinutes}m idle</Text>
           </Text>
         )}
         {stands.length > 0 && (

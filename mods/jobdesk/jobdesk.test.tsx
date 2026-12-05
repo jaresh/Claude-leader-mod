@@ -650,10 +650,45 @@ test('the leader runs on a small model under a context ceiling', async ($, on) =
   for await (const _ of $.turn.step({ turnId: 't1', index: 0, model: 'claude-opus-5-5', messageCount: 3 } as never));
   for await (const _ of $.turn.step({ turnId: 't2', index: 0, model: 'claude-opus-5-5', messageCount: 3, agentId: 'w1' } as never));
   expect(sent).toEqual([{ model: 'claude-haiku-5-5', agentId: undefined }, { model: 'claude-opus-5-5', agentId: 'w1' }])
-  // Over the ceiling, a request goes to the session's model.
-  context.tokens = 120_000
+  // Far over the auto-compact point (140k by default), a request goes to the session's model.
+  context.tokens = 150_000
   for await (const _ of $.turn.step({ turnId: 't3', index: 0, model: 'claude-opus-5-5', messageCount: 9 } as never));
+  expect(sent.at(-1)!.model).toBe('claude-haiku-5-5')
+  context.tokens = 180_000
+  for await (const _ of $.turn.step({ turnId: 't4', index: 0, model: 'claude-opus-5-5', messageCount: 9 } as never));
   expect(sent.at(-1)!.model).toBe('claude-opus-5-5')
+})
+
+test('each developer sets the leader: model, effort, auto-compact and idle compaction', async ($, on) => {
+  const config = { leader: { model: 'claude-sonnet-5-5', effort: 'low', compactAt: 60_000, idleMinutes: 0 } }
+  const context = { tokens: 30_000 }
+  world(on, { '/home/me/.claude/jobdesk/config.json': JSON.stringify(config) }, { context })
+  const sent: { model: string; effort?: unknown }[] = []
+  on('turn.step', async function* (_, e) {
+    sent.push({ model: e.model, effort: e.effort })
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'end_turn', usage: null } as never
+  })
+  on('turn.start', () => ({ turnId: 't1' }))
+  on('turn.complete', () => ({ text: 'ok' }))
+  const compactions: string[] = []
+  on('session.compact', (_, e) => {
+    compactions.push(String(e.instructions))
+    return { skip: 'the test compacts nothing' }
+  })
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  for await (const _ of $.turn.step({ turnId: 't1', index: 0, model: 'claude-opus-5-5', messageCount: 3 } as never));
+  expect(sent).toEqual([{ model: 'claude-sonnet-5-5', effort: 'low' }])
+  // A turn that leaves less than compactAt: no compaction; at compactAt or more: compacted right away.
+  await $.turn.start({ text: 'hi', turnId: 't1' } as never)
+  await $.turn.complete({ answer: 'ok', durationMs: 1, isAborted: false, reason: 'answer' } as never)
+  expect(compactions).toHaveLength(0)
+  context.tokens = 61_000
+  await $.turn.start({ text: 'more', turnId: 't2' } as never)
+  await $.turn.complete({ answer: 'ok', durationMs: 1, isAborted: false, reason: 'answer' } as never)
+  for (let i = 0; i < 20 && compactions.length === 0; i++) await new Promise(r => setTimeout(r, 5))
+  expect(compactions).toHaveLength(1)
+  const doc = String((await $.command.run({ command: 'jobdesk', args: 'doctor' })).text)
+  expect(doc).toContain('leader: claude-sonnet-5-5, low effort, compacted at 60k tokens (leader in config.json)')
 })
 
 test('job_status is short: open jobs and the ones that ended since the last look, not the kinds or the toolbox', async ($, on) => {

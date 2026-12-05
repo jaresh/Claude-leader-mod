@@ -16,6 +16,24 @@
       "description": "The model Copilot jobs run on unless the leader names one",
       "default": "claude-sonnet-4.5"
     },
+    "leaderModel": {
+      "type": "string",
+      "title": "Leader model",
+      "description": "The model the lead session's own requests go to; workers keep theirs. Empty uses the session's model. A developer's config.json leader.model overrides it.",
+      "default": "claude-haiku-5-5"
+    },
+    "leaderEffort": {
+      "type": "string",
+      "title": "Leader effort",
+      "description": "How hard the leader thinks: low, medium, high, xhigh or max. Empty leaves the model's default. config.json leader.effort overrides it.",
+      "default": ""
+    },
+    "leaderCompactAt": {
+      "type": "number",
+      "title": "Leader auto-compact (tokens)",
+      "description": "Compact the leader right after a turn that leaves this much context. 0 turns it off. config.json leader.compactAt overrides it.",
+      "default": 140000
+    },
     "idleCompactMinutes": {
       "type": "number",
       "title": "Idle compaction (minutes)",
@@ -27,18 +45,6 @@
       "title": "Idle compaction threshold (tokens)",
       "description": "Only compact when the leader's context holds at least this many tokens",
       "default": 40000
-    },
-    "leaderModel": {
-      "type": "string",
-      "title": "Leader model",
-      "description": "The model the lead session's own requests go to; workers keep theirs. Empty uses the session's model.",
-      "default": "claude-haiku-5-5"
-    },
-    "leaderMaxTokens": {
-      "type": "number",
-      "title": "Leader context ceiling (tokens)",
-      "description": "jobdesk compacts the leader at 80% of this, and a request over it goes to the session's model. 0 turns it off.",
-      "default": 100000
     },
     "forkMaxTokens": {
       "type": "number",
