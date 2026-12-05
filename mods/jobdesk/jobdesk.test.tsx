@@ -863,7 +863,20 @@ test('a read tool called again with the same arguments answers from a short cach
 
 test('/jobdesk init writes a config to fill in; /jobdesk doctor checks the setup, Copilot flags included', async ($, on) => {
   // Every command answers with Copilot's help text: the flags jobdesk passes are all there.
-  const help = 'Usage: copilot [options]\n  -p, --prompt <text>\n  --model <model>\n  --resume [id]\n  --allow-all-tools\n  --deny-tool <tool>\n  --additional-mcp-config <json>'
+  // Lines from Copilot CLI 1.0.61's own help.
+  const help = [
+    'Usage: copilot [options] [command]',
+    '  --additional-mcp-config <json>        Additional MCP servers configuration as',
+    '  --allow-all-tools                     Allow all tools to run automatically',
+    '  --deny-tool[=tools...]                Tools the CLI does not have permission',
+    '  --disable-builtin-mcps                Disable all built-in MCP servers',
+    '  --model <model>                       Set the AI model to use (use \'auto\' to',
+    '  --no-ask-user                         Disable the ask_user tool (agent works',
+    '  --no-auto-update                      Disable downloading CLI update',
+    '  -p, --prompt <text>                   Execute a prompt in non-interactive mode',
+    '  --secret-env-vars[=vars...]           Environment variable names whose values',
+    '  --session-id <id>                     Resume an existing session or task by',
+  ].join('\n')
   const { files } = world(on, {}, { stdout: help })
   await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
   const init = String((await $.command.run({ command: 'jobdesk', args: 'init' })).text)

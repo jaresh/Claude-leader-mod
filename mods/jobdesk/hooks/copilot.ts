@@ -2,22 +2,23 @@
 // what is read back from its output. Kept apart so they can be checked against
 // `copilot --help` and adjusted in one place.
 //
-// NOTE: the flags below follow GitHub Copilot CLI as documented when this was
-// written (`-p` prompt mode, `--model`, `--resume`, `--allow-all-tools`,
-// `--deny-tool`, `--additional-mcp-config`). They have not been run against a real Copilot CLI here;
-// verify them before relying on the permission flags.
+// Checked against GitHub Copilot CLI 1.0.61 (`copilot --help`, `copilot help
+// permissions`, a real `-p` run). /jobdesk doctor checks the flags against the
+// installed CLI's help.
 
 export type CopilotRun = {
   /** The command, split on spaces: `copilot`, or `gh copilot --`. */
   command: string
   model: string
   prompt: string
-  /** A Copilot session to continue, when one was seen in earlier output. */
-  resume?: string
+  /** The job's Copilot session: jobdesk names it at the first run, and the same id resumes it after a gate. */
+  session: string
   /** The run covers read-only phases only: deny file writes. */
   readOnly: boolean
   /** An MCP config file for the jobdesk toolbox bridge, passed as `--additional-mcp-config @file`. */
   mcpConfig?: string
+  /** Variable names Copilot strips from its shell and MCP environments and redacts from its output. */
+  secrets?: readonly string[]
 }
 
 /**
@@ -25,7 +26,17 @@ export type CopilotRun = {
  * that read the credential store (the toolbox reaches credentials through the
  * bridge instead, where jobdesk applies its policy).
  */
-const ALWAYS_DENIED = ['shell(git push)', 'shell(gh pr)', 'shell(gh api)', 'shell(jobdesk-cred)', 'shell(security)', 'shell(secret-tool)']
+const ALWAYS_DENIED = [
+  // `:*` matches the command's stem, so every subcommand and option is covered (`gh pr create`, `git push --force`).
+  'shell(git push:*)',
+  'shell(gh pr:*)',
+  'shell(gh issue:*)',
+  'shell(gh api:*)',
+  'shell(gh release:*)',
+  'shell(jobdesk-cred:*)',
+  'shell(security:*)',
+  'shell(secret-tool:*)',
+]
 
 /** Variables Copilot logs in with: never blanked, even when the store also holds them. */
 const COPILOT_AUTH = new Set(['COPILOT_GITHUB_TOKEN', 'GH_TOKEN', 'GITHUB_TOKEN'])
@@ -50,29 +61,37 @@ export function bridgeConfig(bridge: string, socket: string, tools: string): str
   })
 }
 
+/**
+ * The command line of one run. `--session-id` names a new session or resumes
+ * the job's own; the worker never asks Copilot's own questions (it asks the
+ * owner through its gates); Copilot's built-in GitHub MCP server is off, as it
+ * could comment on PRs: GitHub goes through the toolbox. Lists take the `=`
+ * form, as their values are optional.
+ */
 export function copilotArgv(run: CopilotRun): string[] {
   const argv = run.command.trim().split(/\s+/)
-  if (run.resume) argv.push('--resume', run.resume)
-  argv.push('-p', run.prompt, '--model', run.model)
+  argv.push('--session-id', run.session, '-p', run.prompt, '--model', run.model)
+  argv.push('--allow-all-tools', '--no-ask-user', '--disable-builtin-mcps', '--no-auto-update', '--no-color')
+  if (run.readOnly) argv.push('--deny-tool=write')
+  for (const tool of ALWAYS_DENIED) argv.push(`--deny-tool=${tool}`)
+  if (run.secrets?.length) argv.push(`--secret-env-vars=${run.secrets.join(',')}`)
   if (run.mcpConfig) argv.push('--additional-mcp-config', `@${run.mcpConfig}`)
-  if (run.readOnly) {
-    argv.push('--allow-all-tools', '--deny-tool', 'write')
-  } else {
-    argv.push('--allow-all-tools')
-  }
-  for (const tool of ALWAYS_DENIED) argv.push('--deny-tool', tool)
   return argv
+}
+
+/** A random UUID (v4 form) for a new Copilot session; `rand` gives numbers in [0, 1). */
+export function sessionUuid(rand: () => number): string {
+  const hex = Array.from({ length: 32 }, () => Math.floor(rand() * 16).toString(16))
+  hex[12] = '4'
+  hex[16] = ((parseInt(hex[16]!, 16) & 0x3) | 0x8).toString(16)
+  const h = hex.join('')
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`
 }
 
 /** A progress line the worker prints: `JOB-PHASE: Implement · adding the flag`. */
 export function phaseLine(line: string): { phase: string; note: string } | undefined {
   const m = /^\s*JOB-PHASE:\s*([^·:]+?)\s*(?:[·:-]\s*(.*))?$/.exec(line)
   return m ? { phase: m[1]!.trim(), note: (m[2] ?? '').trim() } : undefined
-}
-
-/** A Copilot session id, if the output names one (used to resume after a gate). */
-export function sessionOf(text: string): string | undefined {
-  return /\bsession(?:\s+id)?\s*[:=]\s*([0-9a-f][0-9a-f-]{7,})/i.exec(text)?.[1]
 }
 
 export const COPILOT_PROTOCOL = `You are a worker of the jobdesk system, run through Copilot CLI. A lead session gives you one job; the owner of the project answers its gates.

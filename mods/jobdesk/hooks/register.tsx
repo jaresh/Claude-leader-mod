@@ -8,7 +8,7 @@ import { hostOf, mayUse, redact, touchesStore } from './credentials'
 import { leadSettings } from './leader'
 import type { LeadSettings } from './leader'
 import { busy, parseSlots, readiness, slotsFor } from './queue'
-import { bridgeConfig, COPILOT_PROTOCOL, copilotArgv, copilotEnv, phaseLine, sessionOf } from './copilot'
+import { bridgeConfig, COPILOT_PROTOCOL, copilotArgv, copilotEnv, phaseLine, sessionUuid } from './copilot'
 import { afterGate, applyProposals, autoGateFor, chain, choices, gateStats, parseProposals, parseReport, phaseNow, pickOf, proposalLine, recordOf, segment, tierDown } from './decide'
 import { countOp, mergeLayers, missingEnv, parseToolFile, repeatedOps, schemaOf, TOOL_PREFIX, toolArgv, upsertTool } from './toolbox'
 
@@ -692,24 +692,28 @@ async function finishRun($: $, job: Job, outcome: 'completed' | 'failed' | 'stop
  * and outward actions are held by Copilot's permission flags instead.
  */
 async function runCopilot($: $, next: Job, prompt: string, handoff: string, wf: Workflows): Promise<string> {
-  const resume = next.session
+  // The job's Copilot session: named at its first run, resumed by the same id after each gate.
+  const resume = next.session !== undefined
+  const session = next.session ?? sessionUuid(Math.random)
   const tb = await read($, toolbox)
   const bridge = await openBridge($, next, tb)
   const text = resume
     ? prompt
     : `${COPILOT_PROTOCOL}\n${OPTIONS_RULE}\n\n${firstPrompt(next, wf, bridge ? tb : undefined, n => n)}${handoff ? `\n\nEarlier runs of this job, in short:${handoff}\n\n${prompt}` : ''}`
   const model = next.model ?? COPILOT.model
+  const stored = (await read($, creds)).names
   const argv = copilotArgv({
     command: COPILOT.command,
     model,
     prompt: text,
-    resume,
+    session,
     readOnly: segment(next.phases, next.phase).every(p => p.readOnly),
     mcpConfig: bridge?.config,
+    secrets: [...stored, 'JOBDESK_VAULT_PASSPHRASE'],
   })
-  await patch($, next.id, j => ({ ...j, phase: next.phase, status: 'running', model, agentId: undefined, ask: undefined, note: `starting ${argv[0]}…` }))
+  await patch($, next.id, j => ({ ...j, phase: next.phase, status: 'running', model, session, agentId: undefined, ask: undefined, note: `starting ${argv[0]}…` }))
   // Stored credentials and the vault passphrase are blanked in Copilot's environment: it reaches them only through the bridge.
-  const stream = $.process.spawn({ argv, cwd: next.worktree?.path ?? (await $.session.cwd()), env: copilotEnv((await read($, creds)).names) })
+  const stream = $.process.spawn({ argv, cwd: next.worktree?.path ?? (await $.session.cwd()), env: copilotEnv(stored) })
   let isStopped = false
   live.set(next.id, () => {
     isStopped = true
@@ -746,8 +750,6 @@ async function runCopilot($: $, next: Job, prompt: string, handoff: string, wf: 
     // The bridge removes its socket as it ends; the run's tool list and config go with the run.
     if (bridge) await $.process.run(['rm', '-f', bridge.config, bridge.tools], { timeoutMs: 10_000 }).catch(() => undefined)
     if (isStopped) return
-    const session = sessionOf(out + err)
-    if (session) await patch($, next.id, j => ({ ...j, session }))
     // What the run cost, from Copilot's usage summary: on the job and in the ledger.
     const cost = copilotCost(`${out}\n${err}`, (await read($, settings)).cfg?.copilot)
     const at = await $.clock.now()
@@ -1361,7 +1363,7 @@ async function maybeDigest($: $): Promise<void> {
 // ---- /jobdesk doctor and init
 
 /** The Copilot CLI flags jobdesk passes: doctor checks each against the installed `copilot --help`. */
-const COPILOT_FLAGS = ['-p', '--model', '--resume', '--allow-all-tools', '--deny-tool', '--additional-mcp-config']
+const COPILOT_FLAGS = ['-p', '--model', '--session-id', '--allow-all-tools', '--no-ask-user', '--disable-builtin-mcps', '--no-auto-update', '--deny-tool', '--secret-env-vars', '--additional-mcp-config']
 
 /**
  * Checks this developer's setup, one line each: ✓ works, ! works partly or
