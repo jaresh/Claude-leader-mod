@@ -1560,7 +1560,7 @@ export const register: Register = (on, options) => {
     await $.command.register({ name: 'budget', description: 'Spend limits for Claude and Copilot: /budget, /budget spent claude|copilot today|month USD, /budget reload' })
     await $.command.register({
       name: 'job',
-      description: `Start a job: /job [claude|copilot] <${Object.keys(kindsOf(await read($, workflows))).join('|')}> <task>`,
+      description: `Start a job: /job [claude|copilot[:model]] <${Object.keys(kindsOf(await read($, workflows))).join('|')}> <task>`,
     })
     await $.command.register({ name: 'retro', description: 'Run a retro over the finished jobs: /retro, or /retro queue to list them' })
     await $.command.register({ name: 'tools', description: 'The jobdesk toolbox: core, project and personal tools. /tools reload re-reads the files' })
@@ -1808,12 +1808,15 @@ export const register: Register = (on, options) => {
   on('command.run', { command: 'job' }, async ($, e) => {
     const kinds = Object.keys(kindsOf(await read($, workflows)))
     const words = String(e.args ?? '').trim().split(/\s+/)
-    // A runner the owner names runs there, whatever the limits; without one, the limits pick.
-    const named = words[0] === 'copilot' || words[0] === 'claude' ? (words.shift() as Runner) : undefined
+    // A runner the owner names runs there, whatever the limits; without one, the limits pick. copilot:<model> picks Copilot's model.
+    const runnerWord = /^(claude|copilot)(?::(\S+))?$/.exec(words[0] ?? '')
+    if (runnerWord) words.shift()
+    const named = runnerWord?.[1] as Runner | undefined
+    const model = named === 'copilot' ? runnerWord?.[2] : undefined
     const [kind, ...rest] = words
     const task = rest.join(' ')
-    if (!kind || !kinds.includes(kind) || !task) return { text: `Usage: /job [claude|copilot] <${kinds.join('|')}> <task>` }
-    return { text: await startJob($, kind, task.slice(0, 60), task, named ?? 'auto', undefined, undefined, named !== undefined) }
+    if (!kind || !kinds.includes(kind) || !task) return { text: `Usage: /job [claude|copilot[:model]] <${kinds.join('|')}> <task>` }
+    return { text: await startJob($, kind, task.slice(0, 60), task, named ?? 'auto', model, undefined, named !== undefined) }
   })
 
   on('tool.run', own('job_start'), async ($, e) => ({
