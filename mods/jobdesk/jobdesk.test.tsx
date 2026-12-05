@@ -417,7 +417,9 @@ test('the leader is stateless: jobs outlive the session, and an idle leader is c
     { id: 5, kind: 'investigation', title: 'Slow CI', task: 'Why?', phases: [{ name: 'Findings', gate: 'review' }], phase: 0, status: 'done', result: 'cache miss', startedAt: 1, updatedAt: 1 },
   ]
   // The store as the earlier session left it.
-  const { spawns } = world(on, {}, { store: { 'jobs:/repo': earlier }, ownClock: true })
+  // A one-minute idle time, set as a developer would, keeps the clock's walk short.
+  const config = { leader: { idleMinutes: 1 } }
+  const { spawns } = world(on, { '/home/me/.claude/jobdesk/config.json': JSON.stringify(config) }, { store: { 'jobs:/repo': earlier }, ownClock: true })
   const clock = mock.clock(on, { now: 1_000 })
   on('turn.start', () => ({ turnId: 't1' }))
   on('turn.complete', () => ({ text: 'ok' }))
@@ -438,15 +440,15 @@ test('the leader is stateless: jobs outlive the session, and an idle leader is c
   expect(spawns[0]!.prompt).toContain('Run now: Implement')
   expect(spawns[0]!.prompt).toContain('The owner chose: "Resume"')
 
-  // Idle: a main turn ends, five minutes pass, the leader is compacted once.
+  // Idle: a main turn ends, the idle time passes, the leader is compacted once.
   await $.turn.start({ text: 'hi', turnId: 't1' } as never)
   await $.turn.complete({ answer: 'ok', durationMs: 1, isAborted: false, reason: 'answer' } as never)
-  await clock.advance(4 * 60_000)
+  await clock.advance(50_000)
   expect(compactions).toHaveLength(0)
-  await clock.advance(2 * 60_000)
+  await clock.advance(15_000)
   expect(compactions).toHaveLength(1)
   // Once per idle stretch.
-  await clock.advance(10 * 60_000)
+  await clock.advance(60_000)
   expect(compactions).toHaveLength(1)
   expect(compactions[0]!.instructions).toContain('job_status')
 })
@@ -882,17 +884,17 @@ test('the daily digest: once, at the time the owner set, with what finished, wha
   const evening = new Date(2026, 4, 20, 18, 30).getTime()
   const config = { digest: '18:00', budgets: { claude: { daily: 30 } } }
   const { notes } = world(on, { '/home/me/.claude/jobdesk/config.json': JSON.stringify(config) }, { ownClock: true, store: {} })
-  const clock = mock.clock(on, { now: evening - 32 * 60_000 })
+  const clock = mock.clock(on, { now: evening - 30 * 60_000 - 30_000 })
   await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
   await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'investigation', title: 'Why slow', task: 'x', runner: 'claude' })
   await $.agent.report(report('a1', '<job-done>cache misses</job-done>'))
   await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'investigation', title: 'Flaky test', task: 'y', runner: 'claude' })
   await $.agent.report(report('a2', '<job-input type="plan-approval">Plan\n<option recommended approve>Go</option></job-input>'))
   // Before 18:00 nothing is sent; after, once.
-  await clock.advance(60_000)
+  await clock.advance(20_000)
   expect(notes.filter(n => n.startsWith('jobdesk today'))).toHaveLength(0)
-  await clock.advance(2 * 60_000)
-  await clock.advance(60_000)
+  await clock.advance(20_000)
+  await clock.advance(20_000)
   const sent = notes.filter(n => n.startsWith('jobdesk today'))
   expect(sent).toHaveLength(1)
   expect(sent[0]).toContain('jobdesk today: 1 done, 0 stopped, 1 wait for you, 0 queued')
