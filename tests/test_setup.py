@@ -86,8 +86,15 @@ class Setup(Base):
         c = self.read('local', 'config.json')
         self.assertEqual(c['budgets']['copilot'], {'monthly': 0, 'creditUsd': 0.01})
         self.assertEqual(c['parallel'], {'claude': 3, 'copilot': 2})
-        # --yes asks nothing: no model is set, so every difficulty runs on auto.
-        self.assertEqual(c['copilot'], {'models': {}})
+        # --yes asks nothing: each difficulty gets the Claude model a Claude job of it runs on.
+        self.assertEqual(c['copilot'], {'models': {'simple': 'claude-haiku-5.5', 'normal': 'claude-sonnet-5.5', 'hard': 'claude-opus-5.5'}})
+        self.assertEqual(load_setup().COPILOT_MODELS, c['copilot']['models'])
+
+    def test_setup_and_jobdesk_give_copilot_the_same_model_per_difficulty(self):
+        with open(os.path.join(REPO, 'mods', 'jobdesk', 'hooks', 'register.tsx')) as f:
+            line = next(l for l in f if l.startswith('export const COPILOT_DIFFICULTY_MODEL'))
+        for difficulty, model in load_setup().COPILOT_MODELS.items():
+            self.assertIn(f"{difficulty}: '{model}'", line)
 
     def test_without_copilot_no_copilot_section_is_written(self):
         self.assertEqual(self.setup_sh('--yes').returncode, 0)
@@ -102,11 +109,12 @@ class Setup(Base):
             with open(s.config_path, 'w') as f:
                 json.dump({'copilot': {'enabled': False, 'models': {'hard': 'claude-opus-4.5'}}}, f)
             # Claude daily, Claude monthly, Copilot monthly; then simple, normal, hard (Enter keeps the one set); then the leader's model.
-            answers = iter(['30', '500', '400', 'claude-haiku-4.5', ' claude-sonnet-4.5 ', '', ''])
+            answers = iter(['30', '500', '400', 'auto', '', '', ''])
             with mock.patch('builtins.input', lambda prompt='': next(answers)):
                 s.write_config()
             c = self.read('local', 'config.json')
-            self.assertEqual(c['copilot'], {'enabled': False, 'models': {'simple': 'claude-haiku-4.5', 'normal': 'claude-sonnet-4.5', 'hard': 'claude-opus-4.5'}})
+            # simple: typed auto; normal: Enter takes the default; hard: Enter keeps the one already set.
+            self.assertEqual(c['copilot'], {'enabled': False, 'models': {'simple': 'auto', 'normal': 'claude-sonnet-5.5', 'hard': 'claude-opus-4.5'}})
             self.assertEqual(c['budgets']['copilot']['monthly'], 400)
 
     def test_a_second_run_keeps_the_config_and_reconfigure_keeps_your_values(self):

@@ -80,6 +80,11 @@ const LEAD_DEFAULTS: LeadSettings = { model: 'claude-haiku-5-5', compactAt: 90_0
 /** A Claude worker's model by the job's difficulty, which the leader judges. Per MTok in/out: haiku $0.10/$0.50, sonnet $2/$10, opus $4/$20. */
 export const DIFFICULTY_MODEL = { simple: 'haiku', normal: 'sonnet', hard: 'opus' } as const
 export type Difficulty = keyof typeof DIFFICULTY_MODEL
+/**
+ * A Copilot job's model by its difficulty: the same Claude models as a Claude worker, under Copilot's names.
+ * local/config.json "copilot": { "models" } changes one; the copilotModel option, when set, puts every Copilot job on one.
+ */
+export const COPILOT_DIFFICULTY_MODEL = { simple: 'claude-haiku-5.5', normal: 'claude-sonnet-5.5', hard: 'claude-opus-5.5' } as const
 /** How a worker names its model in a commit trailer. */
 const MODEL_NAME: Record<string, string> = { haiku: 'Claude Haiku 5.5', sonnet: 'Claude Sonnet 5.5', opus: 'Claude Opus 5.5' }
 const difficultyOf = (v: unknown): Difficulty | undefined => (v === 'simple' || v === 'normal' || v === 'hard' ? v : undefined)
@@ -936,7 +941,14 @@ let runs = 0
 
 // Copilot settings from the plugin's options (userConfig), set at register.
 // auto: Copilot picks a model the plan offers. A named default (claude-sonnet-4.5) was refused on the free plan, so every job failed.
-const COPILOT = { command: 'copilot', model: 'auto' }
+// model: the copilotModel option; '' (the default) schedules each job by its difficulty.
+const COPILOT = { command: 'copilot', model: '' }
+
+/** The model a Copilot job runs on: one the leader named, else the option's, else its difficulty's (the config's, else the default). */
+function copilotModelFor(job: Job, cfg: DevSettings['copilot']): string {
+  const d = job.difficulty ?? 'normal'
+  return job.model ?? (COPILOT.model || cfg?.models[d] || COPILOT_DIFFICULTY_MODEL[d])
+}
 // Copilot children running now, by job: stopping one kills the process.
 const live = new Map<number, () => void>()
 
@@ -1072,7 +1084,7 @@ async function runCopilot($: $, next: Job, prompt: string, handoff: string, wf: 
   const text = resume
     ? prompt
     : `${COPILOT_PROTOCOL}\n${OPTIONS_RULE}\n\n${firstPrompt(next, wf, bridge ? tb : undefined, n => n, project, await othersOn($, next))}${handoff ? `\n\nEarlier runs of this job, in short:${handoff}\n\n${prompt}` : ''}`
-  const model = next.model ?? (await read($, settings)).copilot?.models[next.difficulty ?? 'normal'] ?? COPILOT.model
+  const model = copilotModelFor(next, (await read($, settings)).copilot)
   const stored = (await read($, creds)).names
   const argv = copilotArgv({
     command: COPILOT.command,
@@ -1499,7 +1511,7 @@ async function pumpOnce($: $, id?: number): Promise<string | undefined> {
       await noteQueued($, queued, `waits for a free ${runner} slot (${slotsFor(runner, b.slots)} running)`)
       continue
     }
-    const next = (await patch($, queued.id, j => ({ ...j, runner, model: runner === 'copilot' ? j.model : undefined, status: 'running', note: undefined })))!
+    const next = (await patch($, queued.id, j => ({ ...j, runner, model: runner === 'copilot' ? copilotModelFor(j, b.copilot) : undefined, status: 'running', note: undefined })))!
     if (routed.note) await addLog($, 'leader', `$ ${routed.note}`.slice(0, 120), next.id)
     await addLog($, 'start', `started ${next.kind}${runner === 'copilot' ? ' on Copilot' : ''}: ${next.title}`, next.id)
     const started = await spawnRun($, next, '')
@@ -2115,9 +2127,10 @@ async function doctor($: $): Promise<string> {
   const copilotCfg = (await read($, settings)).copilot
   const cmd = COPILOT.command.trim().split(/\s+/)
   const help = copilotCfg?.enabled === false ? undefined : await run([...cmd, '--help'])
-  const models = Object.entries(copilotCfg?.models ?? {}).map(([d, m]) => `${d} → ${m}`)
+  // What each difficulty runs on, as a job would get it.
+  const models = (['simple', 'normal', 'hard'] as const).map(d => `${d} → ${copilotModelFor({ difficulty: d } as Job, copilotCfg)}`)
   if (copilotCfg?.enabled === false) {
-    ok(`Copilot: turned off in local/config.json ("copilot": { "enabled": false }); every job runs on Claude${models.length ? `. Its models when on: ${models.join(', ')}` : ''}`)
+    ok(`Copilot: turned off in local/config.json ("copilot": { "enabled": false }); every job runs on Claude. Its models when on: ${models.join(', ')}`)
   } else if (!help || help.exitCode !== 0) {
     warn(`Copilot CLI (${COPILOT.command}) not found: jobs go to Claude only. Leave copilot out of "budgets" so it is not a fallback.`)
   } else {
@@ -2125,7 +2138,7 @@ async function doctor($: $): Promise<string> {
     const missing = COPILOT_FLAGS.filter(f => !new RegExp(`(^|[\\s,])${f.replace(/-/g, '\\-')}(?=[\\s,=<\\[]|$)`, 'm').test(text))
     if (missing.length === 0) ok(`Copilot CLI: every flag jobdesk passes is in its help (${COPILOT_FLAGS.join(' ')})`)
     else bad(`Copilot CLI lacks ${missing.join(', ')} in its help: Copilot jobs may fail or run without jobdesk's limits. Check hooks/copilot.ts against copilot --help.`)
-    ok(`Copilot models: ${models.length ? models.join(', ') : 'none set'}${models.length < 3 ? `; ${models.length ? 'the rest run' : 'jobs run'} on ${COPILOT.model}` : ''}`)
+    ok(`Copilot models by job difficulty: ${models.join(', ')}${COPILOT.model ? ` (the copilotModel option puts every Copilot job on ${COPILOT.model})` : ''}`)
     if (/premium request|AI credit|AIC/i.test(text)) ok('Copilot help mentions its usage units')
     // Copilot CLI runs every shell command through /bin/bash, whatever $SHELL or PATH say. Started, not
     // looked up: under NixOS's envfs the path answers only a process that has bash on its PATH.
