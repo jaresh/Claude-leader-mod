@@ -2094,7 +2094,7 @@ export const register: Register = (on, options) => {
       prompt: WORKER_PROMPT,
     })
     await $.agent.register({
-      name: 'foreman-retro',
+      name: 'retro',
       description: 'The jobdesk retro agent. Started by the jobdesk tools, not directly.',
       prompt: RETRO_PROMPT,
     })
