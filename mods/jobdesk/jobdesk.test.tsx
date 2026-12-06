@@ -1496,10 +1496,13 @@ test("an execution or a concluding phase that reports without a marker is done; 
   expect(String(said.text)).toContain('The nightly is green')
   const status = String((await $.tool.call({ tool: 'mcp__jobdesk__job_status' })).result)
   expect(status).not.toContain('waits for question')
-  // A run that stops before a gate still asks: an unmarked Plan is a question for the owner, not a result.
+  // A run that stops at a gate without the block is still that gate, not a result and not a question (day 4, job #14).
   await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'investigation', title: 'Why', task: 'Find out', runner: 'claude' })
-  await $.agent.report(report('a2', 'I looked around and I am not sure.'))
-  expect(String((await $.tool.call({ tool: 'mcp__jobdesk__job_status' })).result)).toContain('waits for question')
+  await $.agent.report(report('a2', 'Plan: read the log, then rerun the failing test.'))
+  const waiting = String((await $.tool.call({ tool: 'mcp__jobdesk__job_status' })).result)
+  expect(waiting).toContain('waits for plan-approval: Plan: read the log, then rerun the failing test.')
+  expect(waiting).toContain('1. Approve ★ recommended (approves)')
+  expect(waiting).toContain('2. Request changes')
 })
 
 test("an operation runs in the owner's checkout after they confirm its commands; an execution changes nothing there", async ($, on) => {

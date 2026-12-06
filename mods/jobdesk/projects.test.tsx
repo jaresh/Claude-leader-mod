@@ -94,9 +94,9 @@ test('accepted facts go under a Learned heading in knowledge.md: made when missi
   expect(one).toBe('# app\nInvoices live in billing/.\n\n## Learned\n- Prices are in billing/prices.go\n')
   const two = applyKnowledge(one, { add: ['Tests run with make test', 'Prices are in billing/prices.go'], remove: [] }).md
   expect(two).toBe('# app\nInvoices live in billing/.\n\n## Learned\n- Prices are in billing/prices.go\n- Tests run with make test\n')
-  // Only a bullet under Learned is dropped: the same words elsewhere stay.
+  // A fact is a bullet: plain prose is not dropped, and is reported as not found rather than counted.
   const three = applyKnowledge(two, { add: [], remove: ['Prices are in billing/prices.go', 'Invoices live in billing/.'] })
-  expect(three).toEqual({ md: '# app\nInvoices live in billing/.\n\n## Learned\n- Tests run with make test\n', dropped: [] })
+  expect(three).toEqual({ md: '# app\nInvoices live in billing/.\n\n## Learned\n- Tests run with make test\n', dropped: [], missing: ['Invoices live in billing/.'] })
   // A section after Learned is kept as it is, and a new fact goes in before it.
   const more = applyKnowledge('# app\n\n## Learned\n- old fact\n\n## Commands\n- make test\n', { add: ['new fact'], remove: ['old fact'] }).md
   expect(more).toBe('# app\n\n## Learned\n- new fact\n\n## Commands\n- make test\n')
@@ -111,7 +111,7 @@ test('Learned keeps a budget: past it the oldest facts make room, and are report
   // Dropping a weak fact in the same retro leaves room: nothing old goes.
   expect(applyKnowledge(full, { add: ['new one'], remove: ['fact 7'] }).dropped).toEqual([])
   // A smaller budget, as a caller may set.
-  expect(applyKnowledge('## Learned\n- a\n- b\n', { add: ['c'], remove: [] }, 2)).toEqual({ md: '## Learned\n- b\n- c\n', dropped: ['a'] })
+  expect(applyKnowledge('## Learned\n- a\n- b\n', { add: ['c'], remove: [] }, 2)).toEqual({ md: '## Learned\n- b\n- c\n', dropped: ['a'], missing: [] })
 })
 
 test("a long knowledge file is cut before its Learned facts, which workers always see whole", () => {
@@ -209,4 +209,25 @@ test("onboarding asks for the project's remotes, and keeps the day's state out o
   }
   expect(onboardingTask(p)).toContain('its git remotes (`git remote -v`; say plainly when it has none)')
   expect(onboardingTask(p)).toContain('Put first what the owner should act on today')
+})
+
+test("a retro drops a stale fact wherever the onboarding wrote it, with its sub-points and an emptied section; one not found is reported", () => {
+  // Day 4: the retro dropped the "State found at onboarding" notes, and the file kept them while the retro said applied.
+  const md = [
+    '# app',
+    '',
+    '## State found at onboarding (HEAD c69de05)',
+    '- Known failure: gpudemo calls pci_enable_msi().',
+    '  - The fix is probably a version guard.',
+    '- The rebuild test is fragile.',
+    '',
+    '## Easy to break',
+    '- Version comparison.',
+    '',
+    '## Learned',
+    '- No git remote.',
+  ].join('\n')
+  const got = applyKnowledge(md, { add: [], remove: ['Known failure: gpudemo calls pci_enable_msi().', 'The rebuild test is fragile.', 'Something never written.'] })
+  expect(got.md).toBe('# app\n\n## Easy to break\n- Version comparison.\n\n## Learned\n- No git remote.\n')
+  expect(got.missing).toEqual(['Something never written.'])
 })

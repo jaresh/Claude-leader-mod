@@ -78,7 +78,7 @@ test("a job's chain: done, running, waiting, the phases to come, and where a fai
   expect(chain({ ...job, status: 'needs-input' })).toBe('Plan ⏸ → Build ○ → Review ○')
   expect(chain({ ...job, phase: 1, status: 'failed' })).toBe('Plan ✓ → Build ✗ → Review ○')
   expect(chain({ ...job, phase: 1, status: 'cancelled' })).toBe('Plan ✓ → Build ✗ → Review ○')
-  expect(chain({ ...job, status: 'queued' })).toBe('Plan ✗ → Build ○ → Review ○')
+  expect(chain({ ...job, status: 'queued' })).toBe('Plan ○ → Build ○ → Review ○')
 })
 
 test('an auto-gate answers only the gate it names, of its kind, and never a question or a retro', () => {
@@ -284,4 +284,11 @@ test('a long bare report kept as a question starts at a line, never mid-word', (
   expect(cut.startsWith('…\n- ')).toBe(true)
   expect(cut.endsWith('only project.json.')).toBe(true)
   expect(cut.length).toBeLessThanOrEqual(72)
+})
+
+test('a queued job waits for a slot: its first phase is not marked failed', () => {
+  const phases = [{ name: 'Prepare', gate: 'plan-approval' as const, readOnly: true }, { name: 'Run' }]
+  const job = { id: 15, kind: 'operation', title: 't', task: 't', phases, phase: 0, createdAt: 0, updatedAt: 0 }
+  expect(chain({ ...job, status: 'queued' } as never)).toBe('Prepare ○ → Run ○')
+  expect(chain({ ...job, status: 'failed' } as never)).toBe('Prepare ✗ → Run ○')
 })

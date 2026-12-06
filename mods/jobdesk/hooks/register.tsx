@@ -1002,9 +1002,21 @@ async function finishRun($: $, job: Job, outcome: 'completed' | 'failed' | 'stop
   }
   // A gate, a question, or a report with no marker: the owner decides.
   const before = parsed.ask ? beforeGate(text) : ''
+  // A run that reached its gate but forgot the block still is that gate: the owner approves or sends it back, not answers a question.
+  const gateNow = job.kind !== 'retro' && !lastRun ? run[run.length - 1]?.gate : undefined
   const asked: Ask = parsed.ask
     ? { ...parsed.ask, at: now, ...(before ? { before } : {}) }
-    : { type: job.kind === 'retro' ? 'review' : 'question', text: tailLines(text.trim(), 1500), at: now }
+    : gateNow
+      ? {
+          type: gateNow,
+          text: tailLines(text.trim(), 1500),
+          at: now,
+          options: [
+            { label: 'Approve', detail: 'the worker gave no options; this passes the gate', recommended: true, approve: true },
+            { label: 'Request changes', detail: 'say what to change' },
+          ],
+        }
+      : { type: job.kind === 'retro' ? 'review' : 'question', text: tailLines(text.trim(), 1500), at: now }
   // A review shows what the job changed, from its worktree, not only what the worker says it did.
   const ask: Ask = asked.type === 'review' && changes ? { ...asked, text: `${asked.text}\n\n${changes}` } : asked
   const proposals = job.kind === 'retro' ? (parseProposals(text) ?? []) : undefined
@@ -1531,6 +1543,8 @@ async function applyRetro($: $, job: Job, note: string): Promise<string> {
     if (added.length) leaderNext = { ...leaderWf, guidance: { ...leaderWf.guidance, leader: [...(leaderWf.guidance?.leader ?? []), ...added] } }
   }
   const written: string[] = []
+  // Facts a proposal drops that the knowledge file doesn't hold (as written): told, not counted as applied.
+  const notFound: string[] = []
   if (applied.length > 0) {
     try {
       // New tools go to their layer's file: the repo's, or the owner's own.
@@ -1554,11 +1568,12 @@ async function applyRetro($: $, job: Job, note: string): Promise<string> {
       const facts = applied.filter(x => x.type === 'knowledge' && x.text)
       // A project never onboarded has no file yet: the facts start one, rather than being dropped while the retro says applied.
       if (p && facts.length) {
-        const { md, dropped } = applyKnowledge(p.knowledge ?? `# ${p.name}\n`, { add: facts.filter(f => !f.remove).map(f => f.text!), remove: facts.filter(f => f.remove).map(f => f.text!) })
+        const { md, dropped, missing } = applyKnowledge(p.knowledge ?? `# ${p.name}\n`, { add: facts.filter(f => !f.remove).map(f => f.text!), remove: facts.filter(f => f.remove).map(f => f.text!) })
         await $.fs.write(`${await projectDir($, p.name)}/knowledge.md`, md)
         await update($, projects, all => ({ ...all, [p.name]: { ...all[p.name]!, knowledge: md } }))
         written.push(`projects/${p.name}/knowledge.md`)
         if (dropped.length) await addLog($, 'retro', `↻ ${p.name}: Learned is full (${LEARNED_MAX}); the oldest made room: ${dropped.join(' · ')}`, job.id)
+        notFound.push(...missing)
       }
       if (p) {
         await $.fs.write(`${await projectDir($, p.name)}/workflows.json`, `${JSON.stringify(next, null, 2)}\n`)
@@ -1581,8 +1596,9 @@ async function applyRetro($: $, job: Job, note: string): Promise<string> {
   const covered = new Set(job.retroOf ?? [])
   await update($, queue, list => list.filter(r => !covered.has(r.job)))
   await saveQueue($)
+  const unfound = notFound.length ? `; not in the knowledge file, so nothing dropped: ${notFound.map(f => `"${f.slice(0, 80)}"`).join(', ')}` : ''
   const result = applied.length
-    ? `applied ${applied.length} of ${applied.length + rejected.length}: ${applied.map(p => p.title).join('; ')}`
+    ? `applied ${applied.length} of ${applied.length + rejected.length}: ${applied.map(p => p.title).join('; ')}${unfound}`
     : `nothing applied (${rejected.length} rejected)`
   await update($, jobs, list => list.map(j => (j.id === job.id ? { ...j, answers: [...(j.answers ?? []), answerOf(j, now, 'apply', undefined, note)] } : j)))
   await patch($, job.id, j => ({ ...j, status: 'done', phase: j.phases.length, ask: undefined, result }))
@@ -1856,6 +1872,9 @@ function showJob(j: Job | undefined, id: number): string {
     j.ask?.before ? `\nWhat the worker wrote before the gate:\n${j.ask.before}` : '',
     j.ask ? `\nWaits for ${j.ask.type}:\n${j.ask.text}` : '',
     ...opts.map((o, i) => `  ${i + 1}. ${o.label}${o.recommended ? ' ★ recommended' : ''}${o.approve ? ' (approves)' : ''}${o.detail ? ` — ${o.detail}` : ''}`),
+    ...(j.status === 'needs-input' && j.proposals
+      ? ['\nProposals ([x] = accepted as things stand):', ...j.proposals.map(p => `  [${(j.picks?.[p.id] ?? p.recommended) ? 'x' : ' '}] ${p.id} ${p.title}${p.recommended ? ' ★' : ''}: ${proposalLine(p)}\n      why: ${p.why} (jobs ${p.evidence.join(', ')})`)]
+      : []),
     j.knowledgeDraft && j.status === 'needs-input' ? `\nThe knowledge file it drafted:\n${j.knowledgeDraft}` : '',
     j.result ? `\nResult:\n${j.result}` : '',
     j.worktree ? `\nBranch ${j.worktree.branch} (worktree ${j.worktree.path})` : '',
