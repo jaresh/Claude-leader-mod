@@ -1485,3 +1485,42 @@ test("a developer's own session in the repo is not the leader: it adds no spend,
   expect((await $.tool.call({ tool: 'Bash', command: 'ls' })).deny).toBeUndefined()
   expect(String((await $.tool.call({ tool: 'mcp__jobdesk__job_status' })).text ?? '')).not.toContain('Budget')
 })
+
+test("an execution or a concluding phase that reports without a marker is done; it does not wait on the owner", async ($, on) => {
+  world(on)
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'execution', title: 'Is the nightly green?', task: 'Run it', runner: 'claude', difficulty: 'simple' })
+  // What day 3's Haiku workers sent: the result, with no <job-done> around it.
+  const said = await $.agent.report(report('a1', 'Job #1 is done. The nightly is green: tests exit 0, matrix exit 0.'))
+  expect(String(said.text)).toContain('"Is the nightly green?" is done')
+  expect(String(said.text)).toContain('The nightly is green')
+  const status = String((await $.tool.call({ tool: 'mcp__jobdesk__job_status' })).result)
+  expect(status).not.toContain('waits for question')
+  // A run that stops before a gate still asks: an unmarked Plan is a question for the owner, not a result.
+  await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'investigation', title: 'Why', task: 'Find out', runner: 'claude' })
+  await $.agent.report(report('a2', 'I looked around and I am not sure.'))
+  expect(String((await $.tool.call({ tool: 'mcp__jobdesk__job_status' })).result)).toContain('waits for question')
+})
+
+test("an operation runs in the owner's checkout after they confirm its commands; an execution changes nothing there", async ($, on) => {
+  const { spawns, runs } = world(on)
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  const started = await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'operation', title: 'Merge job 4', task: 'Merge jobdesk/job-4-x into main', runner: 'claude', difficulty: 'simple' })
+  expect(String(started.result)).toContain('Job #1 (operation')
+  // No worktree: the change is to the checkout itself.
+  expect(runs.filter(r => r.argv.includes('worktree'))).toHaveLength(0)
+  expect(spawns[0]!.prompt).toContain('Prepare')
+  // Prepare is read-only: the merge waits for the owner.
+  const early = await $.tool.call({ tool: 'Bash', agentId: 'a1', command: 'cd /repo && git merge --no-ff jobdesk/job-4-x' })
+  expect(String(early.deny ?? early.text)).toContain('read-only phases (Prepare)')
+  await $.agent.report(report('a1', '<job-input type="plan-approval">1. git -C /repo merge --no-ff jobdesk/job-4-x\n<option recommended approve>Run it</option><option>Change it</option></job-input>'))
+  await $.tool.call({ tool: 'mcp__jobdesk__job_answer', job: 1, option: 1 })
+  const run = await $.tool.call({ tool: 'Bash', agentId: 'a2', command: 'cd /repo && git merge --no-ff jobdesk/job-4-x' })
+  expect(run.deny).toBeUndefined()
+  // An execution job asked to merge is refused, and told how it gets done.
+  await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'execution', title: 'Merge again', task: 'Merge', runner: 'claude', difficulty: 'simple' })
+  const merge = await $.tool.call({ tool: 'Bash', agentId: 'a3', command: 'cd /repo && git merge jobdesk/job-7-y' })
+  expect(String(merge.deny ?? merge.text)).toContain('the leader starts an operation job')
+  const tests = await $.tool.call({ tool: 'Bash', agentId: 'a3', command: 'cd /repo && python3 -m unittest discover -s tests 2>&1 | tail -5' })
+  expect(tests.deny).toBeUndefined()
+})
