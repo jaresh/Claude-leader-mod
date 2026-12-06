@@ -175,6 +175,8 @@ export type Job = {
    * model tier down (the playbook is proven).
    */
   playbook?: { name: string; of?: string; lowered?: boolean }
+  /** A routine's job: its check (with the status it reported), or the debug job a red check started. */
+  routine?: { name: string; status?: 'green' | 'red' | 'unknown' | 'failed'; debugOf?: number; debug?: number }
   /** Facts a worker reported about the project (<knowledge-note>), for the retro to propose into knowledge.md. */
   learned?: string[]
   result?: string
@@ -257,6 +259,8 @@ export type RetroRecord = {
   notes: string[]
   /** The playbook the job was offered, and whether it ran a tier down. */
   playbook?: { name: string; of?: string; lowered?: boolean }
+  /** A routine's job: its check (with the status it reported), or the debug job a red check started. */
+  routine?: { name: string; status?: 'green' | 'red' | 'unknown' | 'failed'; debugOf?: number; debug?: number }
   /** Facts the workers reported about the project, for the retro. */
   learned?: string[]
   fallbacks: number
@@ -279,7 +283,15 @@ export type Workflows = {
   autoGates?: AutoGate[]
   /** Recipes retros saw work, offered to workers on jobs they fit. */
   playbooks?: Playbook[]
+  /** A project's daily checks, which jobdesk runs by itself (see hooks/routines.ts). */
+  routines?: unknown
 }
+
+/**
+ * A daily check on a project: at `at` (local "HH:MM") jobdesk starts an execution job with `task`, offering
+ * `playbook`. Green is logged; red starts a debug job (an investigation with `debug.playbook`), unless debug is false.
+ */
+export type Routine = { name: string; at: string; task: string; playbook?: string; difficulty?: 'simple' | 'normal' | 'hard'; debug?: { playbook?: string; difficulty?: 'simple' | 'normal' | 'hard' } | false }
 
 /**
  * A procedure that settled but still needs judgement: the steps, the

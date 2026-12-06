@@ -222,6 +222,26 @@ The leader plans once and jobdesk runs the plan, so no leader turn is spent per 
 - **Broken dependencies.** A job whose dependency failed or was cancelled is cancelled too, with the reason (`not started: #2 cancelled`).
 - **Where you see it.** The pane and status line show the queued count. Each queued job says what it waits for: `waits for #1`, `waits for a free claude slot (3 running)`, or `waits: no runner has budget left`.
 
+### Routines: daily checks
+
+A routine is a check jobdesk runs by itself each day on a project: the tests, the nightly, a service's health. It lives in the project's `projects/<name>/workflows.json`, next to its playbooks:
+
+```json
+"routines": [{
+  "name": "nightly-check", "at": "08:30",
+  "task": "Run the nightly (bash ci/nightly.sh) and report whether it is green.",
+  "playbook": "nightly-check", "difficulty": "simple",
+  "debug": { "playbook": "nightly-triage" }
+}]
+```
+
+- At `at` (local time), or as soon as the leader starts if that time has passed, jobdesk starts an `execution` job with the task, offering the playbook. It runs once a day, and no leader turn is spent starting it.
+- The worker reports `STATUS: green` or `STATUS: red` with the evidence.
+  - **Green:** a line in the session log and a toast; the leader isn't woken.
+  - **Red, no status, or a check that couldn't run:** you get a notification, the leader is told, and a debug job starts. It's an investigation, read-only, with the check's report and the `debug` playbook. Its findings wait for you at the usual gate. `"debug": false` only reports.
+- The check's playbook counts like any other: once proven, the check runs a tier down, and a proven debug playbook skips its plan approval.
+- `/foreman-routines` lists them and how each last went; `/foreman-routines run <name>` runs one now. `job_status` shows them to the leader.
+
 ### Spend limits: Claude and Copilot
 
 Each developer sets their own limits, and the leader delegates by them: when one runner nears a limit, jobs go to the other.

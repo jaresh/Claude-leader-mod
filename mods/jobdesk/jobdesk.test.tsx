@@ -161,7 +161,7 @@ test('workers may not push, and the leader can relay a cancel', async ($, on) =>
 })
 
 /** The engine beneath the mod, shared by the tests below: spawns and file writes are recorded. */
-function world(on: Parameters<Parameters<typeof test>[1]>[1], seed: Record<string, string> = {}, opts: { store?: Record<string, unknown>; ownStore?: boolean; dev?: boolean; ownClock?: boolean; creds?: Record<string, string>; stdout?: string; spend?: { usd: number }; context?: { tokens: number }; agentTokens?: number; cwd?: string; run?: (argv: readonly string[]) => { exitCode: number; stdout: string } | undefined; limits?: () => { kind: string; percentUsed: number }[]; toasts?: string[] } = {}) {
+function world(on: Parameters<Parameters<typeof test>[1]>[1], seed: Record<string, string> = {}, opts: { store?: Record<string, unknown>; ownStore?: boolean; dev?: boolean; ownClock?: boolean; creds?: Record<string, string>; stdout?: string; spend?: { usd: number }; context?: { tokens: number }; agentTokens?: number; cwd?: string; run?: (argv: readonly string[]) => { exitCode: number; stdout: string } | undefined; agentStatus?: (id: string) => string | undefined; limits?: () => { kind: string; percentUsed: number }[]; toasts?: string[] } = {}) {
   const spawns: { prompt: string; subagent_type?: string; parentAgentId?: string; description?: string }[] = []
   const writes: { path: string; text: string }[] = []
   const tools: string[] = []
@@ -216,7 +216,7 @@ function world(on: Parameters<Parameters<typeof test>[1]>[1], seed: Record<strin
     spawns.push({ ...e })
     return { model: 'test' }
   })
-  on('agent.list', () => ({ value: spawns.map((s, i) => ({ id: `a${i + 1}`, description: String(s.description), tokenCount: opts.agentTokens ?? 1_000 })) }))
+  on('agent.list', () => ({ value: spawns.map((s, i) => ({ id: `a${i + 1}`, description: String(s.description), tokenCount: opts.agentTokens ?? 1_000, ...(opts.agentStatus?.(`a${i + 1}`) ? { status: opts.agentStatus(`a${i + 1}`) } : {}) })) }))
   on('tool.run', (_, e) =>
     e.tool === 'Agent'
       ? { result: { status: 'async_launched', agentId: `a${spawns.length}`, description: '', prompt: '', outputFile: '' } }
@@ -1742,4 +1742,47 @@ test("jobdesk itself warns as a subscription window crosses 80% and 95%, once ea
   used = 85
   await turn()
   expect(warned()).toHaveLength(3)
+})
+
+test("a routine's check runs by itself: green is a log line that wakes no one, red starts a read-only debug job", async ($, on) => {
+  const routines = [{ name: 'nightly-check', at: '08:30', task: 'Read the newest nightly report and say whether it is green.', debug: { playbook: 'nightly-triage' } }]
+  const triage = { name: 'nightly-triage', about: 'find why the nightly went red', when: 'red nightly', steps: ['read the report'] }
+  const seed = { ...appProject(), '/repo/projects/app/workflows.json': JSON.stringify({ routines, playbooks: [triage] }) }
+  const { spawns } = world(on, seed)
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  expect(String((await $.command.run({ command: 'foreman-routines', args: '' })).text)).toContain('app/nightly-check daily at 08:30: not run yet')
+  // Green: done, logged, and nothing for the leader.
+  await $.command.run({ command: 'foreman-routines', args: 'run nightly-check' })
+  expect(spawns[0]!.prompt).toContain('Job #1 (execution): Routine nightly-check')
+  expect(spawns[0]!.prompt).toContain('STATUS: green: <one line')
+  // As day 8's worker did: the status with no <job-done> around it.
+  const green = await $.agent.report(report('a1', 'STATUS: green: 14 tests OK, matrix exit 0'))
+  expect(green.text).toBeUndefined()
+  expect(String((green as { consumed?: string }).consumed)).toBe('job #1 done')
+  expect(spawns).toHaveLength(1)
+  // Red: the leader is told, and a debug job starts with the check's report and the triage playbook.
+  await $.command.run({ command: 'foreman-routines', args: 'run nightly-check' })
+  const red = await $.agent.report(report('a2', '<job-done>STATUS: red: test_kernels_newest_first fails (build.py:32)</job-done>'))
+  expect(String(red.text)).toContain('routine nightly-check on app is red (job #2): STATUS: red: test_kernels_newest_first fails')
+  expect(String(red.text)).toContain('jobdesk started debug job #3 (read-only)')
+  expect(spawns[2]!.prompt).toContain('Job #3 (investigation): Debug routine nightly-check')
+  expect(spawns[2]!.prompt).toContain('test_kernels_newest_first fails (build.py:32)')
+  expect(spawns[2]!.prompt).toContain('nightly-triage')
+  expect(String((await $.command.run({ command: 'foreman-routines', args: '' })).text)).toContain('last red (job #2')
+})
+
+test("a worker that ended without its report reaching jobdesk doesn't leave its job running for ever: the job asks the owner", async ($, on) => {
+  let status: string | undefined = 'running'
+  const { spawns } = world(on, {}, { agentStatus: () => status, ownClock: true })
+  const clock = mock.clock(on, { now: 1_000 })
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'execution', title: 'Check', task: 'x', runner: 'claude' })
+  expect(spawns).toHaveLength(1)
+  await clock.advance(10_000)
+  expect(String((await $.tool.call({ tool: 'mcp__jobdesk__job_status' })).result)).toContain('"Check": running')
+  // Day 8: the worker handed its result back to the leader and ended; jobdesk never heard.
+  status = 'completed'
+  await clock.advance(30_000)
+  const said = String((await $.tool.call({ tool: 'mcp__jobdesk__job_status' })).result)
+  expect(said).toContain('waits for question: The worker of this run ended (completed), but its report never reached jobdesk. Resume it?')
 })
