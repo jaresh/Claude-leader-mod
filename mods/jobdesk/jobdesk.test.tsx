@@ -1678,3 +1678,23 @@ test("a proven playbook's worker is told the lower model; job_status names the p
   expect(status).toContain('"Triage": failed')
   expect(status).toContain('app/nightly-triage 3 worked, 1 failed, streak 0')
 })
+
+test("a proven playbook's job skips its plan approval and keeps its review; an operation still confirms its commands", async ($, on) => {
+  const triage = { name: 'nightly-triage', about: 'find why the nightly went red', when: 'red nightly', steps: ['read the report'] }
+  const merge = { name: 'merge-job-branch', about: 'merge a job branch', when: 'asked to merge', steps: ['git merge --no-ff'] }
+  const seed = { ...appProject(), '/repo/projects/app/workflows.json': JSON.stringify({ playbooks: [triage, merge] }) }
+  const proven = { worked: 3, failed: 0, streak: 3 }
+  const { spawns } = world(on, seed, { store: { 'playbooks:/repo': { 'app/nightly-triage': proven, 'app/merge-job-branch': proven } } })
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  const said = await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'investigation', title: 'Triage', task: 'why red', project: 'app', runner: 'claude', playbook: 'nightly-triage' })
+  expect(String(said.result)).toContain('Playbook nightly-triage is proven: no plan approval, a model tier down; its review still waits for the owner.')
+  // One run from Plan to the Findings review: no stop to approve a plan that worked three times.
+  expect(spawns[0]!.prompt).toContain('Run now: Plan (read-only) → Reproduce (read-only) → Analyse (read-only) → Findings (read-only).')
+  expect(spawns[0]!.prompt).toContain('End this run with <job-input type="review">')
+  // Without the playbook, the same kind stops at its plan.
+  await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'investigation', title: 'Other', task: 'why slow', project: 'app', runner: 'claude' })
+  expect(spawns[1]!.prompt).toContain('End this run with <job-input type="plan-approval">')
+  // An operation's confirmation is a safety check on the owner's checkout, not a plan review: it stays.
+  await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'operation', title: 'Merge', task: 'merge it', project: 'app', runner: 'claude', playbook: 'merge-job-branch' })
+  expect(spawns[2]!.prompt).toContain('End this run with <job-input type="plan-approval">')
+})

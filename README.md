@@ -340,7 +340,10 @@ A retro can also start on its own if you set `"retro": { "after": 8, "atDigest":
   - a playbook job that finishes without a send-back counts as worked, as does one whose branch is merged and not reverted;
   - a failed, cancelled or sent-back job counts as failed, as does one whose branch is reverted;
   - an unmerged branch counts as neither.
-- After 3 successes in a row, the playbook's jobs run on Claude one model tier down (Opus to Sonnet to Haiku). This applies to Claude workers only, not Copilot.
+- After 3 successes in a row a playbook is proven. Its jobs then:
+  - skip the plan approval and run from Plan straight on to their review (Findings, Review), which still waits for you. An `operation` still stops at Prepare for you to confirm its commands: that's a check on your checkout, not a plan review;
+  - run on Claude one model tier down (Opus to Sonnet to Haiku). This applies to Claude workers only, not Copilot.
+- A playbook job that fails ends the streak, and the next job asks for its plan again.
 - If such a job is sent back, the rework runs at the job's own tier again.
 - A failure ends the streak, and the next retro sees the playbook's record so it can fix or drop it. A playbook that a retro changes starts its record over.
 - At the Proposals gate you accept or reject each proposal. The recommended ones start accepted. You can also type a comment to have the agent rework them.

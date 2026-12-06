@@ -1470,10 +1470,16 @@ async function queueJob($: $, o: NewJob): Promise<{ id?: number; text: string }>
     void $.ui.open({ id: PANE, title: 'Jobs' })
     return { id: job.id, text: await spawnRun($, job, '') }
   }
-  const job = await addJob($, { kind, title, task, phases: def.phases, runner: requested === 'auto' ? 'claude' : requested, model, ...(o.difficulty ? { difficulty: o.difficulty } : {}), status: 'queued', after, request: { runner: requested, force }, ...where, ...playbook }, now)
+  // A proven playbook's job skips its plan approval: the plan is the recipe that worked three times in a row.
+  // Its review gates stay, and so does an operation's confirmation of the commands it runs in the owner's checkout.
+  const skipsPlan = 'playbook' in playbook && playbook.playbook.lowered === true && !IN_CHECKOUT.has(kind)
+  const phases = skipsPlan ? def.phases.map(p => (p.gate === 'plan-approval' ? (({ gate: _g, ...rest }) => rest)(p) : p)) : def.phases
+  const job = await addJob($, { kind, title, task, phases, runner: requested === 'auto' ? 'claude' : requested, model, ...(o.difficulty ? { difficulty: o.difficulty } : {}), status: 'queued', after, request: { runner: requested, force }, ...where, ...playbook }, now)
   void $.ui.open({ id: PANE, title: 'Jobs' })
+  const provenNote = skipsPlan ? ` Playbook ${pb!.name} is proven: no plan approval, a model tier down; its review still waits for the owner.` : ''
+  if (skipsPlan) await addLog($, 'retro', `▤ playbook ${pb!.name} is proven: job #${job.id} skips its plan approval`, job.id)
   const said = await pump($, job.id)
-  return { id: job.id, text: said ?? `Job #${job.id} (${kind}${project ? ` on ${project}` : ''}) is queued: ${(await read($, jobs)).find(j => j.id === job.id)?.note ?? 'waiting'}.` }
+  return { id: job.id, text: `${said ?? `Job #${job.id} (${kind}${project ? ` on ${project}` : ''}) is queued: ${(await read($, jobs)).find(j => j.id === job.id)?.note ?? 'waiting'}.`}${provenNote}` }
 }
 
 async function addJob($: $, fields: Omit<Job, 'id' | 'phase' | 'startedAt' | 'updatedAt' | 'history'>, now: number): Promise<Job> {
