@@ -12,7 +12,7 @@ import { describeOutcome, firstPr, outcomeOf, WATCH_FOR } from './outcome'
 import type { BranchFacts } from './outcome'
 import { busy, parseSlots, readiness, slotsFor } from './queue'
 import { bridgeConfig, COPILOT_PROTOCOL, copilotArgv, copilotEnv, modelRefused, phaseLine, sessionUuid, shellFailedReport, shellFailures } from './copilot'
-import { counted, endVerdict, outcomeVerdict, playbookLine, playbookSection, proven, statsKey } from './playbooks'
+import { counted, endVerdict, outcomeVerdict, playbookLine, playbookSection, proven, PROVEN, statsKey } from './playbooks'
 import { afterGate, applyProposals, autoGateFor, chain, choices, gateStats, parseProposals, parseReport, parseSchedule, phaseNow, pickOf, proposalLine, recordOf, retrosDue, segment, tailLines, tierDown } from './decide'
 import { countOp, mergeLayers, missingEnv, parseToolFile, repeatedOps, schemaOf, TOOL_PREFIX, toolArgv, upsertTool } from './toolbox'
 
@@ -269,7 +269,14 @@ function toolList(tb: Toolbox, named: (tool: string) => string = T, project?: st
     .join('\n')}`
 }
 
-function firstPrompt(job: Job, wf: Workflows, tb?: Toolbox, named?: (tool: string) => string, project?: Project): string {
+/** The other open jobs on a job's project: their work is not this worker's, and they may change the same files. */
+async function othersOn($: $, job: Job): Promise<string> {
+  const open = (await read($, jobs)).filter(j => j.id !== job.id && j.project === job.project && !isEnded(j.status) && j.kind !== 'retro' && j.kind !== 'onboarding')
+  if (open.length === 0) return ''
+  return `\nOther open jobs on ${job.project ?? 'this repo'}: ${open.map(j => `#${j.id} ${j.kind} "${j.title}"${j.worktree ? ` (branch ${j.worktree.branch})` : ''}`).join('; ')}. Their work is not yours: don't do it, and don't offer to. They may change the same files, so say so when you see an overlap.\n`
+}
+
+function firstPrompt(job: Job, wf: Workflows, tb?: Toolbox, named?: (tool: string) => string, project?: Project, others = ''): string {
   // The parts every job of a kind on a project shares come first and the job's own last, so the prompt cache serves the start.
   const shared = `${tb ? toolList(tb, named, job.project) : ''}${lessons(job, wf)}${project ? `\n\n${projectSection(project)}` : ''}`.trim()
   const pb = job.playbook ? (wf.playbooks ?? []).find(p => p.name === job.playbook!.name) : undefined
@@ -279,7 +286,7 @@ function firstPrompt(job: Job, wf: Workflows, tb?: Toolbox, named?: (tool: strin
     : ''
   const runsOn = job.runner === 'copilot' ? '' : `You run on ${MODEL_NAME[phaseNow(job)?.model ?? DIFFICULTY_MODEL[job.difficulty ?? 'normal']] ?? 'Claude'}.\n`
   return `${shared ? `${shared}\n\n` : ''}Job #${job.id} (${job.kind}): ${job.title}
-${runsOn}${where}
+${runsOn}${where}${others}
 Task:
 ${job.task}
 ${pb ? `\n${playbookSection(pb, undefined)}\n` : ''}
@@ -455,7 +462,9 @@ async function saveProject($: $, p: Project): Promise<void> {
   const dir = await projectDir($, p.name)
   await $.process.run(['mkdir', '-p', dir], { timeoutMs: 10_000 })
   await $.fs.write(`${dir}/project.json`, projectJson(p))
-  await update($, projects, all => ({ ...all, [p.name]: { ...all[p.name], ...p } }))
+  // Only what p sets: a field left undefined (knowledge, workflows: kept in files of their own) never wipes what is loaded.
+  const set = Object.fromEntries(Object.entries(p).filter(([, v]) => v !== undefined)) as Partial<Project>
+  await update($, projects, all => ({ ...all, [p.name]: { ...all[p.name], ...set } as Project }))
 }
 
 /** A quick look at the project's top folder and its git: language, commands, default branch, what it is. */
@@ -942,13 +951,13 @@ async function spawnRun($: $, next: Job, prompt: string, forkOf?: string, handof
   const description = `job #${next.id} ${next.kind} run ${++runs}`
   let spawned = forkOf
     ? await $.agent.spawn({ prompt, description, subagentType: 'fork', parentAgentId: forkOf })
-    : await $.agent.spawn({ prompt: firstPrompt(next, wf, tb, undefined, project) + handoff, description, subagentType: type, ...(cwd ? { cwd } : {}) })
+    : await $.agent.spawn({ prompt: firstPrompt(next, wf, tb, undefined, project, await othersOn($, next)) + handoff, description, subagentType: type, ...(cwd ? { cwd } : {}) })
   let fellBack = false
   if (forkOf && spawned.deny !== undefined) {
     fellBack = true
     spawned = await $.agent.spawn({
       ...(cwd ? { cwd } : {}),
-      prompt: `${firstPrompt(next, wf, tb, undefined, project)}\n\nEarlier runs of this job, in short:${handoff}\n\n${prompt}`,
+      prompt: `${firstPrompt(next, wf, tb, undefined, project, await othersOn($, next))}\n\nEarlier runs of this job, in short:${handoff}\n\n${prompt}`,
       description,
       subagentType: type,
     })
@@ -1054,7 +1063,7 @@ async function runCopilot($: $, next: Job, prompt: string, handoff: string, wf: 
   const bridge = await openBridge($, next, tb)
   const text = resume
     ? prompt
-    : `${COPILOT_PROTOCOL}\n${OPTIONS_RULE}\n\n${firstPrompt(next, wf, bridge ? tb : undefined, n => n, project)}${handoff ? `\n\nEarlier runs of this job, in short:${handoff}\n\n${prompt}` : ''}`
+    : `${COPILOT_PROTOCOL}\n${OPTIONS_RULE}\n\n${firstPrompt(next, wf, bridge ? tb : undefined, n => n, project, await othersOn($, next))}${handoff ? `\n\nEarlier runs of this job, in short:${handoff}\n\n${prompt}` : ''}`
   const model = next.model ?? COPILOT.model
   const stored = (await read($, creds)).names
   const argv = copilotArgv({
@@ -1619,7 +1628,7 @@ async function acceptKnowledge($: $, job: Job, picked: Option | undefined, text:
   await $.fs.write(`${await projectDir($, p.name)}/knowledge.md`, knowledge)
   // The commit it was written against: the next check measures how far the code has moved from it.
   const knowledgeAt = (await headOf($, p.path)) ?? p.knowledgeAt
-  await saveProject($, { ...p, knowledge: undefined, workflows: undefined, onboarding: 'done', knowledgeAt })
+  await saveProject($, { ...p, onboarding: 'done', knowledgeAt })
   await update($, projects, all => ({ ...all, [p.name]: { ...all[p.name]!, knowledge, onboarding: 'done' as const, knowledgeAt, stale: undefined } }))
   const lines = knowledge.split('\n').length
   await update($, jobs, list => list.map(j => (j.id === job.id ? { ...j, answers: [...(j.answers ?? []), answerOf(j, now, 'approve', picked, text)] } : j)))
@@ -1891,6 +1900,22 @@ async function windowsLine($: $): Promise<string> {
   return `Subscription windows: ${limits.map(l => `${l.kind} ${Math.round(l.percentUsed)}% used`).join(' · ')}${high ? ' (near the limit: tell the owner once, and keep Claude jobs and your own turns few)' : ''}`
 }
 const WINDOW_WARN = 80
+
+/** Each playbook's record, so the owner and the leader can tell whether it is proven yet. */
+async function playbooksLine($: $): Promise<string> {
+  const stats = await playbookStats($)
+  const books = [
+    ...((await read($, workflows)).playbooks ?? []).map(b => statsKey(undefined, b.name)),
+    ...Object.entries(await read($, projects)).flatMap(([name, p]) => (p.workflows?.playbooks ?? []).map(b => statsKey(name, b.name))),
+  ]
+  if (books.length === 0) return ''
+  return `Playbooks (${PROVEN} successes in a row run a model tier down): ${books
+    .map(k => {
+      const s = stats[k]
+      return `${k} ${s ? `${s.worked} worked, ${s.failed} failed, streak ${s.streak}${proven(s) ? ', proven' : ''}` : 'not run yet'}`
+    })
+    .join(' · ')}`
+}
 
 function statusText(list: Job[]): string {
   // Finished jobs beyond the last few are summed up: the retro queue keeps their detail.
@@ -2688,6 +2713,7 @@ export const register: Register = (on, options) => {
         queuedN ? `Retro queue: ${queuedN} finished job${queuedN === 1 ? '' : 's'} (retro_run starts a retro)` : '',
         money,
         await windowsLine($),
+        await playbooksLine($),
       ]
       return { result: lines.filter(Boolean).join('\n') }
     }

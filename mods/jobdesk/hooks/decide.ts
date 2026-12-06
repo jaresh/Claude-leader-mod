@@ -361,7 +361,10 @@ export function parseReport(text: string): { ask?: { type: AskType; text: string
   const input = /<job-input(?:\s+type="([a-z-]+)")?\s*>([\s\S]*?)<\/job-input>/.exec(text)
   if (input) {
     const type = (['plan-approval', 'review', 'question'] as const).find(t => t === input[1]) ?? 'question'
-    return { ask: { type, ...parseAsk(input[2] ?? '') }, learned }
+    const asked = parseAsk(input[2] ?? '')
+    // At a gate, an option the worker labelled "Approve…" approves, marked or not: Copilot's "Approve JSON work only" sent the plan back.
+    if (type !== 'question' && asked.options) asked.options = asked.options.map(o => (/^approve\b/i.test(o.label) && !o.approve ? { ...o, approve: true } : o))
+    return { ask: { type, ...asked }, learned }
   }
   const done = /<job-done>([\s\S]*?)<\/job-done>/.exec(text)
   if (done) return { done: (done[1] ?? '').trim(), learned }
