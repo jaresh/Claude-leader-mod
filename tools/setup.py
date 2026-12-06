@@ -303,7 +303,7 @@ def main(argv=None):
     s.add_projects()
     print(f'\n{"Done" if not s.problems else f"Done, with {s.problems} problem(s) above"}. Start the leader from this folder, each morning:')
     print('  ./foreman')
-    print('Then: /foreman-doctor checks everything from inside; "add the project ~/work/app" or /project add <path or URL> adds one;')
+    print('Then: /foreman-doctor checks everything from inside; "add the project ~/work/app" or /foreman-projects add <path or URL> adds one;')
     print('"on app, find out why invoices are slow" delegates a job.')
     return 0 if not s.problems else 1
 
