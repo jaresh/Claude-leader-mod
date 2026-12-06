@@ -2305,7 +2305,7 @@ export const register: Register = (on, options) => {
     }
     return {
       text: rules.length
-        ? `Auto-gates (approved with the worker's recommended option, without asking you):\n${rules.map((g, i) => `${i + 1}. ${g.kind} at ${g.phase} · from retro #${g.retro}: ${g.why}`).join('\n')}\n\n/gates off N asks you again at that gate.`
+        ? `Auto-gates (approved with the worker's recommended option, without asking you):\n${rules.map((g, i) => `${i + 1}. ${g.kind} at ${g.phase} · from retro #${g.retro}: ${g.why}`).join('\n')}\n\n/foreman-gates off N asks you again at that gate.`
         : 'No auto-gates. A retro proposes one for a gate you always approve as recommended.',
     }
   })
@@ -2325,7 +2325,7 @@ export const register: Register = (on, options) => {
     }
     const b = await read($, settings)
     const help = b.cfg
-      ? '\n\n/budget spent claude|copilot today|month AMOUNT [aic] sets a figure from the real dashboard (Copilot shows AI credits: add aic, e.g. /foreman-budget spent copilot month 8500 aic). Limits: budgets in local/config.json; /foreman-budget reload re-reads it.'
+      ? '\n\n/foreman-budget spent claude|copilot today|month AMOUNT [aic] sets a figure from the real dashboard (Copilot shows AI credits: add aic, e.g. /foreman-budget spent copilot month 8500 aic). Limits: budgets in local/config.json; /foreman-budget reload re-reads it.'
       : '\n\nSet your own limits in local/config.json, in dollars, e.g.\n  "budgets": { "claude": { "daily": 25, "monthly": 400 }, "copilot": { "monthly": 300 }, "switchAt": 0.7 }\nCopilot counts AI credits at $0.01 each (creditUsd), so 30,000 AIC is "monthly": 300. Then /foreman-budget reload.'
     return { text: `${await budgetText($)}\n\nClaude spend is what Claude Code estimates for the sessions jobdesk runs in, not the bill; Copilot's is counted from the premium requests its runs report.${help}` }
   })
