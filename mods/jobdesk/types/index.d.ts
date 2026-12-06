@@ -357,7 +357,8 @@ export type Slots = { claude: number; copilot: number }
  * The developer's settings from ~/.claude/jobdesk/config.json (spend limits,
  * parallel slots, worktrees, the digest time) and the spend ledger.
  */
-export type DevSettings = { cfg?: BudgetConfig; ledger: Ledger; slots?: Partial<Slots>; worktrees?: boolean; digest?: string; retro?: RetroSchedule }
+/** `copilot`: off with enabled: false (a setup where Copilot can't be used); `models`: a Copilot model per difficulty. */
+export type DevSettings = { cfg?: BudgetConfig; ledger: Ledger; slots?: Partial<Slots>; worktrees?: boolean; digest?: string; retro?: RetroSchedule; copilot?: { enabled: boolean; models: Partial<Record<'simple' | 'normal' | 'hard', string>> } }
 
 /**
  * When a retro starts by itself (local/config.json `retro`): once a project has

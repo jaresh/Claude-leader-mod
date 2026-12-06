@@ -1594,3 +1594,39 @@ test('a worker is told the other open jobs on its project, so it leaves their wo
   expect(spawns[1]!.prompt).toContain('Other open jobs on app: #1 implementation "usbdemo fix"')
   expect(spawns[1]!.prompt).toContain("Their work is not yours: don't do it, and don't offer to.")
 })
+
+test("Copilot turned off takes no job; turned on, its jobs run on the model set for their difficulty", async ($, on) => {
+  const config = (copilot: unknown) => ({ '/repo/local/config.json': JSON.stringify({ copilot }) })
+  world(on, config({ enabled: false, models: { normal: 'claude-sonnet-4.5' } }))
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  const asked = await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'investigation', title: 'Smoke', task: 'x', runner: 'copilot' })
+  expect(String(asked.result)).toBe('Copilot is turned off in local/config.json ("copilot": { "enabled": false }). Start the job with runner auto.')
+  const auto = await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'investigation', title: 'Smoke', task: 'x' })
+  expect(String(auto.result)).toContain('Job #1 (investigation, normal → sonnet) started')
+  expect(String((await $.command.run({ command: 'foreman-doctor', args: '' })).text)).toContain('Copilot: turned off in local/config.json')
+})
+
+test('a Copilot job runs on the model the config sets for its difficulty, else on auto', async ($, on) => {
+  world(on, { '/repo/local/config.json': JSON.stringify({ copilot: { models: { hard: 'claude-opus-4.5' } } }) })
+  on('prompt.submit', () => ({ drop: 'the test has no leader turn' }))
+  on('http.fetch', () => ({ value: { status: 204, ok: true, headers: {}, text: '' } }))
+  on('clock.sleep', () => ({ value: undefined }))
+  const argvs: (readonly string[])[] = []
+  on('process.spawn', async function* (_, e) {
+    argvs.push(e.argv)
+    yield { stream: 'stdout' as const, text: '<job-done>done</job-done>\n' }
+    return { value: { code: 0, signal: null } }
+  })
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'execution', title: 'Hard', task: 'x', runner: 'copilot', difficulty: 'hard' })
+  await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'execution', title: 'Plain', task: 'y', runner: 'copilot' })
+  // Both runs end before the test does.
+  let status = ''
+  for (let i = 0; i < 100 && (status.match(/": done/g) ?? []).length < 2; i++) {
+    await new Promise(r => setTimeout(r, 10))
+    status = String((await $.tool.call({ tool: 'mcp__jobdesk__job_status', full: true })).result)
+  }
+  expect((status.match(/": done/g) ?? []).length).toBe(2)
+  const model = (argv: readonly string[]) => argv[argv.indexOf('--model') + 1]
+  expect(argvs.map(model).sort()).toEqual(['auto', 'claude-opus-4.5'])
+})

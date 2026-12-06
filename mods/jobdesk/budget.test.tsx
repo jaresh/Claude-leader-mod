@@ -2,7 +2,7 @@ import { expect, test } from 'claude-code/testing'
 
 import { autoGateFor, gateStats } from './hooks/decide'
 
-import { addSpend, brief, copilotCost, dayKey, describe, emptyLedger, newSpend, parseBudgets, route, setSpent, spent, standing, toUsd } from './hooks/budget'
+import { addSpend, brief, copilotCost, dayKey, describe, emptyLedger, newSpend, parseBudgets, parseCopilot, route, routeOn, setSpent, spent, standing, toUsd } from './hooks/budget'
 import { DEFAULT_SLOTS, parseSlots, slotsFor } from './hooks/queue'
 
 const NOW = new Date(2026, 4, 20, 15, 0).getTime()
@@ -149,4 +149,27 @@ test("a developer's settings: only sensible values are kept", () => {
   expect(parseSlots({ claude: 2.7, copilot: 0 })).toEqual({ claude: 2, copilot: undefined })
   expect(parseSlots({ claude: 1, copilot: '3' })).toEqual({ claude: 1, copilot: undefined })
   expect([DEFAULT_SLOTS, slotsFor('claude', undefined), slotsFor('copilot', {}), slotsFor('copilot', { copilot: 5 })]).toEqual([{ claude: 3, copilot: 2 }, 3, 2, 5])
+})
+
+test('copilot settings: on unless enabled is false; a model per difficulty, blanks and other keys ignored', () => {
+  expect(parseCopilot(undefined)).toEqual({ enabled: true, models: {} })
+  expect(parseCopilot({ enabled: false })).toEqual({ enabled: false, models: {} })
+  expect(parseCopilot({ models: { simple: 'claude-haiku-4.5', normal: ' claude-sonnet-4.5 ', hard: '', fast: 'x' } })).toEqual({ enabled: true, models: { simple: 'claude-haiku-4.5', normal: 'claude-sonnet-4.5' } })
+})
+
+test('a runner turned off takes no job: asked by name it is refused, auto never lands on it, and a job waits rather than go there', () => {
+  const cfg = parseBudgets({ claude: { daily: 10 }, copilot: { monthly: 400 }, switchAt: 0.7 })!
+  const now = Date.UTC(2026, 11, 6, 12)
+  const fresh = emptyLedger()
+  expect(routeOn('copilot', false, cfg, fresh, now, ['copilot']).refused).toContain('copilot is turned off in local/config.json')
+  expect(routeOn('auto', false, cfg, fresh, now, ['copilot']).runner).toBe('claude')
+  // Claude at its limit: with Copilot on the job would go there; turned off, it waits for the owner.
+  const spentOut = addSpend(fresh, 'claude', 10, now)
+  expect(route('auto', false, cfg, spentOut, now).runner).toBe('copilot')
+  const off = routeOn('auto', false, cfg, spentOut, now, ['copilot'])
+  expect(off.runner).toBeUndefined()
+  expect(off.refused).toContain('copilot is turned off')
+  // One that prefers Copilot runs on Claude while Copilot is off.
+  expect(routeOn('auto', false, { ...cfg, prefer: 'copilot' }, fresh, now, ['copilot']).runner).toBe('claude')
+  expect(routeOn('auto', false, cfg, fresh, now, []).runner).toBe('claude')
 })

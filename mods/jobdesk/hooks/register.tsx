@@ -2,7 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
 import type { Answer, Ask, CredPolicy, Creds, DevSettings, Job, Kind, KindName, Layer, Leader, LogEntry, Option, PlaybookStats, Project, RetroRecord, Toolbox, ToolDef, ToolFile, Workflows } from '../types'
-import { addSpend, brief, copilotCost, dayKey, describe, emptyLedger, newSpend, parseBudgets, route, RUNNERS, setSpent, standing, toUsd } from './budget'
+import { addSpend, brief, copilotCost, dayKey, describe, emptyLedger, newSpend, parseBudgets, parseCopilot, routeOn, RUNNERS, setSpent, standing, toUsd } from './budget'
 import type { Ledger, Runner } from './budget'
 import { hostOf, mayUse, redact, touchesStore } from './credentials'
 import { leadSettings } from './leader'
@@ -835,6 +835,11 @@ async function runToolNow($: $, tool: ToolDef, input: Record<string, unknown>, c
 // ---- spend limits
 
 /** Reads the developer's settings from their config and the spend ledger from the store. */
+/** The runners the owner turned off: Copilot with "copilot": { "enabled": false }. */
+const offRunners = (b: DevSettings): Runner[] => (b.copilot?.enabled === false ? ['copilot'] : [])
+/** Whether Copilot takes jobs, as last read from the config: the leader's rules say so. */
+let copilotOn = true
+
 async function loadSettings($: $): Promise<void> {
   let cfg: DevSettings['cfg']
   let slots: DevSettings['slots']
@@ -842,10 +847,12 @@ async function loadSettings($: $): Promise<void> {
   let digest: string | undefined
   let retro: DevSettings['retro']
   let leaderRaw: unknown
+  let copilot: DevSettings['copilot']
   try {
     const path = `${await dataDir($)}/config.json`
     if (await $.fs.exists(path)) {
-      const raw = JSON.parse(String(await $.fs.read(path))) as { budgets?: unknown; parallel?: unknown; worktrees?: unknown; digest?: unknown; leader?: unknown; retro?: unknown }
+      const raw = JSON.parse(String(await $.fs.read(path))) as { budgets?: unknown; parallel?: unknown; worktrees?: unknown; digest?: unknown; leader?: unknown; retro?: unknown; copilot?: unknown }
+      copilot = parseCopilot(raw.copilot)
       leaderRaw = raw.leader
       retro = parseSchedule(raw.retro)
       digest = typeof raw.digest === 'string' && /^\d{1,2}:\d{2}$/.test(raw.digest) ? raw.digest : undefined
@@ -857,7 +864,8 @@ async function loadSettings($: $): Promise<void> {
     // A broken config sets no limits; /foreman-tools shows the file was skipped.
   }
   const ledger = ((await $.store.get(SPEND_KEY).catch(() => undefined)) as Ledger | undefined) ?? emptyLedger()
-  await update($, settings, b => ({ ...b, cfg, ledger, slots, worktrees, digest, retro }))
+  await update($, settings, b => ({ ...b, cfg, ledger, slots, worktrees, digest, retro, copilot }))
+  copilotOn = copilot?.enabled !== false
   Object.assign(LEAD, leadSettings(LEAD_DEFAULTS, leaderRaw))
   await refreshStatus($)
 }
@@ -905,7 +913,7 @@ async function budgetText($: $): Promise<string> {
   if (!b.cfg) {
     return `Spend limits: none set (budgets in local/config.json); jobs go where asked.\n${RUNNERS.map(r => `  ${describe(standing({}, b.ledger, r, now))}`).join('\n')}`
   }
-  const next = route('auto', false, b.cfg, b.ledger, now)
+  const next = routeOn('auto', false, b.cfg, b.ledger, now, offRunners(b))
   return `Spend limits (estimates):\n${RUNNERS.map(r => `  ${describe(standing(b.cfg!, b.ledger, r, now))}`).join('\n')}\n  → a job with runner auto goes to ${next.runner ?? 'none: no runner has budget left'}`
 }
 
@@ -1064,7 +1072,7 @@ async function runCopilot($: $, next: Job, prompt: string, handoff: string, wf: 
   const text = resume
     ? prompt
     : `${COPILOT_PROTOCOL}\n${OPTIONS_RULE}\n\n${firstPrompt(next, wf, bridge ? tb : undefined, n => n, project, await othersOn($, next))}${handoff ? `\n\nEarlier runs of this job, in short:${handoff}\n\n${prompt}` : ''}`
-  const model = next.model ?? COPILOT.model
+  const model = next.model ?? (await read($, settings)).copilot?.models[next.difficulty ?? 'normal'] ?? COPILOT.model
   const stored = (await read($, creds)).names
   const argv = copilotArgv({
     command: COPILOT.command,
@@ -1406,6 +1414,10 @@ async function queueJob($: $, o: NewJob): Promise<{ id?: number; text: string }>
     return { text: `There is no project ${project}. Projects: ${Object.keys(all).join(', ') || 'none yet (project_add adds one)'}.` }
   }
   if (project && all[project]!.missing) return { text: `The project ${project}'s folder ${all[project]!.path} is not there.` }
+  // A runner the owner turned off takes no job, even one asked of it by name.
+  if (requested !== 'auto' && offRunners(await read($, settings)).includes(requested)) {
+    return { text: `${requested === 'copilot' ? 'Copilot' : 'Claude'} is turned off in local/config.json ("${requested}": { "enabled": false }). Start the job with runner auto.` }
+  }
   const wfNow = await workflowsFor($, project)
   const kinds = kindsOf(wfNow)
   const def = kind === 'retro' ? RETRO_KIND : kind === 'onboarding' ? ONBOARD_KIND : kinds[kind]
@@ -1475,7 +1487,7 @@ async function pumpOnce($: $, id?: number): Promise<string | undefined> {
     const now = await $.clock.now()
     const b = await read($, settings)
     const req = queued.request ?? { runner: queued.runner ?? 'claude' }
-    const routed = route(req.runner, req.force === true, b.cfg, b.ledger, now)
+    const routed = routeOn(req.runner, req.force === true, b.cfg, b.ledger, now, offRunners(b))
     if (!routed.runner) {
       await noteQueued($, queued, 'waits: no runner has budget left')
       if (queued.id === id) said = `Job #${queued.id} is queued: ${routed.refused}`
@@ -1856,7 +1868,7 @@ function leaderSection(wf: Workflows): string {
 - Say only what a job reported or ${T('job_status')} shows. A guess of yours is marked as one ("my guess: …") and is never put as a finding or relayed to a worker as fact.
 - When the owner asks about a job that waits, show its options from ${T('job_status')} (★ marks the worker's recommendation) the same way, and pass the pick to ${T('job_answer')} as \`option\`, with any words of their own as \`text\`. The pick is the owner's: a plain "go", "yes" or "approve" means the ★ option; any other option only when the owner names it. If you think another option is better, say why and ask; do not answer with it. Relay the pick as the owner made it: never turn it into another decision, and never add conditions they did not give. A question from the owner ("what is #3 asking?") is answered to them, never relayed to the job. When the owner is done with a waiting job (a report they have read, a conclusion), use decision close: it ends without another worker run.
 - Never ask the owner to paste a secret into the chat, and never read one out. Toolbox tools get credentials from the jobdesk credential store by themselves; ${T('cred_status')} lists what is stored and what is missing. To add one, the owner runs, in a terminal of their own: python3 <jobdesk>/bin/jobdesk-cred set NAME (the exact command is in /foreman-cred).
-- The owner has spend limits for Claude and for Copilot. Start jobs with runner auto (the default) and jobdesk picks the runner by them: when one is near its limit, jobs go to the other. Pass runner and force: true only when the owner asks for a runner in spite of its limit. When job_start says no runner has budget left, ask the owner. ${T('job_status')} shows where each stands; keep your own turns short when Claude is near its limit. On a subscription, ${T('job_status')} also shows its 5-hour and 7-day windows: past 80%, tell the owner once with [warn], and suggest Copilot or fewer Claude jobs.
+${copilotOn ? '' : '- Copilot is turned off in this setup (local/config.json "copilot": { "enabled": false }): every job runs on Claude. Never pass runner copilot, and never offer Copilot as a way around a limit.\n'}- The owner has spend limits for Claude and for Copilot. Start jobs with runner auto (the default) and jobdesk picks the runner by them: when one is near its limit, jobs go to the other. Pass runner and force: true only when the owner asks for a runner in spite of its limit. When job_start says no runner has budget left, ask the owner. ${T('job_status')} shows where each stands; keep your own turns short when Claude is near its limit. On a subscription, ${T('job_status')} also shows its 5-hour and 7-day windows: past 80%, tell the owner once with [warn], and suggest Copilot or fewer Claude jobs.
 - Jobs that change code run in a git worktree and branch of their own (jobdesk/job-N-…); their results name the branch. Merging is the owner's call: tell them the branch, and merge it only when they ask, with an operation job.
 - Plan several jobs in one ${T('jobs_start')} call, with afterItems for the order; jobdesk queues them and starts each when it can, so you need not wait or poll.
 - You lead work on the owner's projects on disk; ${T('job_status')} lists them. Give every job its project: its worker runs in that project's folder (or a worktree of it) and starts with the project's facts and knowledge. To add a project the owner names, call ${T('project_add')}: an onboarding job then studies it. When the owner asks for a new project, call it with create: true, a name and what it is for.
@@ -2099,16 +2111,21 @@ async function doctor($: $): Promise<string> {
     else warn('gh is not logged in: run gh auth login')
   }
 
-  // Copilot: the command, and each flag jobdesk passes, against its own help.
+  // Copilot: the command, and each flag jobdesk passes, against its own help. Turned off, it is not checked.
+  const copilotCfg = (await read($, settings)).copilot
   const cmd = COPILOT.command.trim().split(/\s+/)
-  const help = await run([...cmd, '--help'])
-  if (!help || help.exitCode !== 0) {
+  const help = copilotCfg?.enabled === false ? undefined : await run([...cmd, '--help'])
+  const models = Object.entries(copilotCfg?.models ?? {}).map(([d, m]) => `${d} → ${m}`)
+  if (copilotCfg?.enabled === false) {
+    ok(`Copilot: turned off in local/config.json ("copilot": { "enabled": false }); every job runs on Claude${models.length ? `. Its models when on: ${models.join(', ')}` : ''}`)
+  } else if (!help || help.exitCode !== 0) {
     warn(`Copilot CLI (${COPILOT.command}) not found: jobs go to Claude only. Leave copilot out of "budgets" so it is not a fallback.`)
   } else {
     const text = `${help.stdout}\n${help.stderr}`
     const missing = COPILOT_FLAGS.filter(f => !new RegExp(`(^|[\\s,])${f.replace(/-/g, '\\-')}(?=[\\s,=<\\[]|$)`, 'm').test(text))
     if (missing.length === 0) ok(`Copilot CLI: every flag jobdesk passes is in its help (${COPILOT_FLAGS.join(' ')})`)
     else bad(`Copilot CLI lacks ${missing.join(', ')} in its help: Copilot jobs may fail or run without jobdesk's limits. Check hooks/copilot.ts against copilot --help.`)
+    ok(`Copilot models: ${models.length ? models.join(', ') : 'none set'}${models.length < 3 ? `; ${models.length ? 'the rest run' : 'jobs run'} on ${COPILOT.model}` : ''}`)
     if (/premium request|AI credit|AIC/i.test(text)) ok('Copilot help mentions its usage units')
     // Copilot CLI runs every shell command through /bin/bash, whatever $SHELL or PATH say. Started, not
     // looked up: under NixOS's envfs the path answers only a process that has bash on its PATH.
@@ -2705,7 +2722,7 @@ export const register: Register = (on, options) => {
       const queuedN = (await read($, queue)).length
       const b = await read($, settings)
       const now = await $.clock.now()
-      const money = b.cfg ? `Budget: ${RUNNERS.map(r => brief(standing(b.cfg!, b.ledger, r, now))).join(' · ')} → next job: ${route('auto', false, b.cfg, b.ledger, now).runner ?? 'none (ask the owner)'}` : ''
+      const money = b.cfg ? `Budget: ${RUNNERS.map(r => brief(standing(b.cfg!, b.ledger, r, now))).join(' · ')} → next job: ${routeOn('auto', false, b.cfg, b.ledger, now, offRunners(b)).runner ?? 'none (ask the owner)'}${offRunners(b).length ? ` · ${offRunners(b).join(', ')} turned off` : ''}` : offRunners(b).length ? `Runners: ${offRunners(b).join(', ')} turned off in local/config.json; every job runs on ${RUNNERS.filter(r => !offRunners(b).includes(r)).join(', ')}.` : ''
       const lines = [
         await projectsLine($),
         shown.length ? statusText(shown) : all.length ? 'Nothing open, and nothing ended since your last look.' : 'No jobs yet.',
@@ -2897,7 +2914,7 @@ export const register: Register = (on, options) => {
     const credUses = Object.values(cr.uses).reduce((a, b) => a + b, 0)
     const bud = await read($, settings)
     const stands = bud.cfg ? RUNNERS.map(r => standing(bud.cfg!, bud.ledger, r, now)) : []
-    const nextRunner = bud.cfg ? route('auto', false, bud.cfg, bud.ledger, now).runner : undefined
+    const nextRunner = bud.cfg ? routeOn('auto', false, bud.cfg, bud.ledger, now, offRunners(bud)).runner : undefined
     const money = (n: number) => `$${n < 100 ? n.toFixed(2) : Math.round(n)}`
     const calls = Object.values(tb.uses).reduce((a, b) => a + b, 0)
     const inLayer = (layer: Layer) => tb.tools.filter(t => t.layer === layer).length
