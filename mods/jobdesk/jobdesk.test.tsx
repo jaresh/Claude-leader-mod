@@ -1524,3 +1524,44 @@ test("an operation runs in the owner's checkout after they confirm its commands;
   const tests = await $.tool.call({ tool: 'Bash', agentId: 'a3', command: 'cd /repo && python3 -m unittest discover -s tests 2>&1 | tail -5' })
   expect(tests.deny).toBeUndefined()
 })
+
+test("the owner's own words reach the worker; a question of theirs is not relayed as an answer; close ends a job with no worker run", async ($, on) => {
+  const { spawns } = world(on)
+  on('turn.start', () => ({ turnId: 't1' }))
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'investigation', title: 'Why red', task: 'Find out', runner: 'claude' })
+  await $.agent.report(report('a1', 'Plan: read the git log first, then the report.\n\n<job-input type="plan-approval">Approve the plan?\n<option recommended approve>Approve, no nightly re-run</option><option approve>Approve, and re-run the nightly</option><option>Change the plan</option></job-input>'))
+  // Day 3: the owner picked option 2, and the leader relayed "changes" with the opposite condition.
+  await $.turn.start({ text: '#1: 2: re-running the nightly IS allowed', turnId: 't1' } as never)
+  await $.tool.call({ tool: 'mcp__jobdesk__job_answer', job: 1, decision: 'changes', text: 'Do not re-run nightly.sh.' })
+  expect(spawns.at(-1)!.prompt).toContain(`The owner's own message, as they typed it: "#1: 2: re-running the nightly IS allowed". Where the leader's relay above differs from it, the owner's words win.`)
+  // The plan the worker wrote before its gate is kept for the owner, in full.
+  await $.agent.report(report(`a${spawns.length}`, 'Plan, revised: re-run the nightly 20 times, then read the report.\n<job-input type="plan-approval">Approve?\n<option recommended approve>Approve</option><option>Change</option></job-input>'))
+  const shown = String((await $.command.run({ command: 'foreman-show', args: '1' })).text)
+  expect(shown).toContain('What the worker wrote before the gate:\nPlan, revised: re-run the nightly 20 times')
+  expect(String((await $.tool.call({ tool: 'mcp__jobdesk__job_status', job: 1 })).result)).toBe(shown)
+  // "what is #1 asking?" is the owner's question: the leader answers it, the job gets nothing.
+  const before = spawns.length
+  await $.turn.start({ text: 'what is #1 asking?', turnId: 't2' } as never)
+  const relayed = await $.tool.call({ tool: 'mcp__jobdesk__job_answer', job: 1, decision: 'answer', text: 'Go ahead.' })
+  expect(String(relayed.result)).toContain("the owner's last message is a question")
+  expect(spawns.length).toBe(before)
+  // Done with it: the job closes on what it reported, and no worker runs again to say so.
+  await $.turn.start({ text: 'close #1, I have what I need', turnId: 't3' } as never)
+  const closed = await $.tool.call({ tool: 'mcp__jobdesk__job_answer', job: 1, decision: 'close' })
+  expect(String(closed.result)).toBe('Job #1 closed: no worker ran again.')
+  expect(spawns.length).toBe(before)
+  expect(String((await $.tool.call({ tool: 'mcp__jobdesk__job_status', job: 1 })).result)).toContain('": done')
+  // A late report from a run no job holds any more is not news for the leader.
+  const late = await $.agent.report(report('a-old', 'Job #1: my earlier findings, again.'))
+  expect(String((late as { consumed?: string }).consumed)).toContain('an earlier run')
+})
+
+test("a worker is told which model it runs on, for its commits' trailer", async ($, on) => {
+  const { spawns } = world(on)
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'investigation', title: 'Why', task: 'x', runner: 'claude' })
+  await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'execution', title: 'Check', task: 'y', runner: 'claude', difficulty: 'simple' })
+  expect(spawns[0]!.prompt).toContain('You run on Claude Sonnet 5.5.')
+  expect(spawns[1]!.prompt).toContain('You run on Claude Haiku 5.5.')
+})

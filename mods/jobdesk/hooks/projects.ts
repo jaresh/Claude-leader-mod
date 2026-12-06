@@ -168,6 +168,9 @@ export function fitKnowledge(knowledge: string, limit: number): string {
   return `${rest.slice(0, Math.max(0, limit - learned.length))}\n…(cut)\n\n${learned}`
 }
 
+/** What a knowledge file holds, for onboarding and refresh: lasting facts, not the state of the day. */
+const KNOWLEDGE_IS_FACTS = `The file holds what stays true. Today's state (the nightly is red, test X fails, the fix is probably Y) goes in your review block for the owner, not in the file: within a day it is false, and later workers would take it as fact.`
+
 /**
  * The onboarding job's task: study the project and write its knowledge file.
  * A refresh (the knowledge went stale) starts from the file as it stands.
@@ -177,6 +180,8 @@ export function onboardingTask(p: Project, refresh = false): string {
     return `Refresh what the leader knows about the project ${p.name} at ${p.path}. Read only: change nothing.
 
 Its knowledge file was written at commit ${p.knowledgeAt ?? '(unknown)'}, and the code has moved on since: ${p.stale ?? 'it may be out of date'}. Check its claims against the code now (git log and git diff from that commit show what changed). Keep what still holds, correct what does not, add what a new developer now needs, and drop what is gone. Keep the facts under "## Learned" that still hold: workers found them.
+
+${KNOWLEDGE_IS_FACTS}
 
 The knowledge file now:
 ${p.knowledge}
@@ -190,14 +195,16 @@ In the review block, say in two or three lines what changed in it, with options 
   }
   return `Learn the project ${p.name} at ${p.path} so that every later job on it starts with what it needs to know. Read only: change nothing.
 
-Study the code: what it is for, how it is laid out, how to build, test and run it (check the commands below, and correct them if they are wrong), its conventions (style, naming, tests, commits), the parts that are tricky or easy to break, and where the important things are.
+Study the code: what it is for, how it is laid out, how to build, test and run it (check the commands below, and correct them if they are wrong), its conventions (style, naming, tests, commits), the parts that are tricky or easy to break, and where the important things are. Also how it reaches others: its git remotes (\`git remote -v\`; say plainly when it has none), where CI or a nightly runs and from which checkout.
+
+${KNOWLEDGE_IS_FACTS}
 
 Then, in your final message, before the <job-input type="review"> block, write the knowledge file in one block:
 <project-knowledge>
 # ${p.name}
 (markdown, at most about 150 lines: plain facts a new developer needs, no filler)
 </project-knowledge>
-In the review block, say in two or three lines what you found, with options to accept the knowledge file or to ask for changes.`
+In the review block, say in two or three lines what you found, with options to accept the knowledge file or to ask for changes. Put first what the owner should act on today: a failing or flaky test, a red build, a risk.`
 }
 
 /** The knowledge file a worker wrote, if its text holds one. */
