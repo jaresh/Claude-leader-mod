@@ -58,7 +58,8 @@ Inside the leader, `/foreman-doctor` checks everything again; `/foreman-projects
 - **Leader tools:**
   - `job_start` starts a job.
   - `job_status` lists the jobs.
-  - `job_answer` relays a decision you stated in the chat, for example "option 2 for job 1", with your own words as a note.
+  - `job_answer` relays a decision you stated in the chat, for example "option 2 for job 1", with your own words as a note. The worker also gets your message as you typed it, and your words win over the leader's relay. A question of yours ("what is #3 asking?") is never relayed as an answer. `decision: close` ends a waiting job you're done with, without another worker run.
+  - `job_status` with `job: N` returns one job in full: what its worker wrote before the gate (the whole plan, its findings), the options, and an onboarding's draft. It also shows the subscription's 5-hour and 7-day windows.
   - The leader is told (in its system prompt) to ask you with `AskUserQuestion`: options, the recommended one first, and room for your own answer.
 - **Workers:**
   - Each job runs as a background `jobdesk:worker` subagent.
@@ -69,7 +70,7 @@ Inside the leader, `/foreman-doctor` checks everything again; `/foreman-projects
   - Read-only phases can't Edit or Write.
   - Workers can't `git push`, `gh pr` or `gh api`.
   - Cancelled jobs are refused any further tool calls.
-- **Commands:** `/foreman-jobs` opens the pane. `/foreman-job <kind> <task>` starts a job without asking the leader. `/foreman-retro` runs a retro, and `/foreman-retro queue` lists the queue.
+- **Commands:** `/foreman-jobs` opens the pane. `/foreman-show N` shows one job in full, straight to you, with no leader turn. `/foreman-job <kind> <task>` starts a job without asking the leader. `/foreman-retro` runs a retro, and `/foreman-retro queue` lists the queue.
 
 ### Copilot CLI jobs
 

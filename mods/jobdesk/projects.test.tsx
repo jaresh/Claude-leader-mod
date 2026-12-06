@@ -201,3 +201,12 @@ test("a read-only phase changes no git state and deletes nothing in the owner's 
   // A read-only phase of a job with a worktree leaves the worktree alone too, but a path there is not the checkout.
   expect(at('cd /lead/local/worktrees/app-job-1 && git status', '/lead/local/worktrees/app-job-1')).toBe(false)
 })
+
+test("onboarding asks for the project's remotes, and keeps the day's state out of the knowledge file", () => {
+  const p = parseProject('app', JSON.stringify({ path: '/work/app' }))!
+  for (const task of [onboardingTask(p), onboardingTask({ ...p, knowledge: '# app\n- facts' }, true)]) {
+    expect(task).toContain("Today's state (the nightly is red, test X fails, the fix is probably Y) goes in your review block")
+  }
+  expect(onboardingTask(p)).toContain('its git remotes (`git remote -v`; say plainly when it has none)')
+  expect(onboardingTask(p)).toContain('Put first what the owner should act on today')
+})

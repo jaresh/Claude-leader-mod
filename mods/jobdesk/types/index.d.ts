@@ -15,7 +15,8 @@ export type AskType = 'plan-approval' | 'review' | 'question'
  */
 export type Option = { label: string; detail?: string; recommended?: boolean; approve?: boolean }
 
-export type Ask = { type: AskType; text: string; at: number; options?: Option[] }
+/** `before`: what the worker wrote ahead of its <job-input> block (findings, the plan in full), for the owner to read. */
+export type Ask = { type: AskType; text: string; at: number; options?: Option[]; before?: string }
 
 /** How the owner answered one gate or question, kept for the retro. */
 export type Answer = {
@@ -204,7 +205,8 @@ export type Job = {
   phaseNow?: string
   modelNow?: string
   /** The git worktree a job that changes code runs in: its own folder and branch, from `base`. */
-  worktree?: { path: string; branch: string; base: string }
+  /** `tip`: the branch's last commit when the job ended, so its outcome is found after the branch is deleted. */
+  worktree?: { path: string; branch: string; base: string; tip?: string }
   /** What became of the branch after the job ended: merged, CI, reverted. */
   outcome?: Outcome
   /** Jobs that must be done before this one starts. */

@@ -80,6 +80,8 @@ const LEAD_DEFAULTS: LeadSettings = { model: 'claude-haiku-5-5', compactAt: 90_0
 /** A Claude worker's model by the job's difficulty, which the leader judges. Per MTok in/out: haiku $0.10/$0.50, sonnet $2/$10, opus $4/$20. */
 export const DIFFICULTY_MODEL = { simple: 'haiku', normal: 'sonnet', hard: 'opus' } as const
 export type Difficulty = keyof typeof DIFFICULTY_MODEL
+/** How a worker names its model in a commit trailer. */
+const MODEL_NAME: Record<string, string> = { haiku: 'Claude Haiku 5.5', sonnet: 'Claude Sonnet 5.5', opus: 'Claude Opus 5.5' }
 const difficultyOf = (v: unknown): Difficulty | undefined => (v === 'simple' || v === 'normal' || v === 'hard' ? v : undefined)
 
 /** The tools that do the work: the leader leaves them to workers. */
@@ -180,7 +182,8 @@ const OUTWARD = /\bgit\s+push\b|\bgh\s+(pr|issue|release|api)\b|\bcurl\b.*\s-X\s
 /** How workers offer the owner a choice: the same for Claude and Copilot workers. */
 const OPTIONS_RULE = `- Inside every <job-input> block, after the short text, offer 2-4 options, one per line:
     <option recommended approve>Label — one-line trade-off</option>
-  Mark exactly one option you recommend with \`recommended\`. At a plan-approval or review gate, mark the options that accept the plan or the work as it stands with \`approve\`: picking one passes the gate; any other option sends the job back to you with that choice. For a question, the options are the likely answers. The owner may also skip the options and write their own answer.`
+  Mark exactly one option you recommend with \`recommended\`. At a plan-approval or review gate, mark the options that accept the plan or the work as it stands with \`approve\`: picking one passes the gate; any other option sends the job back to you with that choice. For a question, the options are the likely answers. The owner may also skip the options and write their own answer.
+  An option is something this job does next, or a decision that is the owner's. You can't start other jobs: an option that needs one says so ("close this; the leader can start a fix job").`
 
 const WORKER_PROMPT = `You are a worker of the jobdesk system. A lead session gives you one job; the owner of the project answers its gates.
 
@@ -195,6 +198,7 @@ ${OPTIONS_RULE}
 - When the last phase of the job is finished, end with <job-done>a short summary of the outcome</job-done>.
 - Never push, open PRs, comment on GitHub or contact any outside service. Those need the owner.
 - In read-only phases you may read, search and run read-only commands, but not edit files.
+- A Co-Authored-By trailer on your commits names the model you run on, which the job's prompt states, not another.
 - Credentials: never print, ask for or look up a secret. Toolbox tools get the credentials they may use by themselves. If one is missing, say which in your next <job-input>, with an option for the owner to add it.`
 
 const RETRO_PROMPT = `You are the jobdesk retro agent. You read the records of finished jobs a lead session delegated, and propose changes that make the job workflows and the leader better. You change nothing yourself: the owner accepts or rejects each proposal and jobdesk applies the accepted ones.
@@ -273,8 +277,9 @@ function firstPrompt(job: Job, wf: Workflows, tb?: Toolbox, named?: (tool: strin
   const where = job.worktree
     ? `\nWhere you work: ${job.worktree.path}, a git worktree on your own branch ${job.worktree.branch}. Read, edit, build, test and commit there.${project ? ` ${project.path} is the owner's own checkout: read in it what the worktree lacks (files git ignores, such as reports), but never change it, switch its branch or commit in it.` : ''}\n`
     : ''
+  const runsOn = job.runner === 'copilot' ? '' : `You run on ${MODEL_NAME[phaseNow(job)?.model ?? DIFFICULTY_MODEL[job.difficulty ?? 'normal']] ?? 'Claude'}.\n`
   return `${shared ? `${shared}\n\n` : ''}Job #${job.id} (${job.kind}): ${job.title}
-${where}
+${runsOn}${where}
 Task:
 ${job.task}
 ${pb ? `\n${playbookSection(pb, undefined)}\n` : ''}
@@ -975,8 +980,10 @@ async function finishRun($: $, job: Job, outcome: 'completed' | 'failed' | 'stop
   // The facts a worker reported wait on the job for the next retro of its project.
   if (parsed.learned.length) await patch($, job.id, j => ({ ...j, learned: [...new Set([...(j.learned ?? []), ...parsed.learned])].slice(-12) }))
   const changes = job.worktree ? await changesIn($, job.worktree) : ''
+  const tip = job.worktree ? await tipOf($, job.worktree) : undefined
+  const ended = (j: Job): Job => (tip && j.worktree ? { ...j, worktree: { ...j.worktree, tip } } : j)
   if (parsed.done !== undefined && job.kind !== 'retro') {
-    await patch($, job.id, j => ({ ...j, status: 'done', result: parsed.done, phase: j.phases.length }))
+    await patch($, job.id, j => ({ ...ended(j), status: 'done', result: parsed.done, phase: j.phases.length }))
     $.ui.toast(`✓ job #${job.id} done: ${job.title}`)
     return `jobdesk: job #${job.id} (${job.project ? `${job.project}, ` : ''}${job.kind}${job.runner === 'copilot' ? ', Copilot' : ''}) "${job.title}" is done.\n${parsed.done}${changes ? `\n${changes}\nThe owner merges the branch; jobdesk doesn't.` : ''}`
   }
@@ -985,7 +992,7 @@ async function finishRun($: $, job: Job, outcome: 'completed' | 'failed' | 'stop
   const lastRun = run.length > 0 && run[run.length - 1] === job.phases[job.phases.length - 1] && !run[run.length - 1]!.gate
   if (outcome === 'completed' && !parsed.ask && parsed.done === undefined && lastRun && job.kind !== 'retro' && job.kind !== 'onboarding' && text.trim()) {
     const result = text.trim()
-    await patch($, job.id, j => ({ ...j, status: 'done', result, phase: j.phases.length }))
+    await patch($, job.id, j => ({ ...ended(j), status: 'done', result, phase: j.phases.length }))
     $.ui.toast(`✓ job #${job.id} done: ${job.title}`)
     return `jobdesk: job #${job.id} (${job.project ? `${job.project}, ` : ''}${job.kind}${job.runner === 'copilot' ? ', Copilot' : ''}) "${job.title}" is done.\n${result}${changes ? `\n${changes}\nThe owner merges the branch; jobdesk doesn't.` : ''}`
   }
@@ -994,11 +1001,19 @@ async function finishRun($: $, job: Job, outcome: 'completed' | 'failed' | 'stop
     return `jobdesk: job #${job.id} (${job.kind}) ${outcome}.\n${text.trim().slice(-1500)}`
   }
   // A gate, a question, or a report with no marker: the owner decides.
-  const asked: Ask = parsed.ask ? { ...parsed.ask, at: now } : { type: job.kind === 'retro' ? 'review' : 'question', text: tailLines(text.trim(), 1500), at: now }
+  const before = parsed.ask ? beforeGate(text) : ''
+  const asked: Ask = parsed.ask
+    ? { ...parsed.ask, at: now, ...(before ? { before } : {}) }
+    : { type: job.kind === 'retro' ? 'review' : 'question', text: tailLines(text.trim(), 1500), at: now }
   // A review shows what the job changed, from its worktree, not only what the worker says it did.
   const ask: Ask = asked.type === 'review' && changes ? { ...asked, text: `${asked.text}\n\n${changes}` } : asked
   const proposals = job.kind === 'retro' ? (parseProposals(text) ?? []) : undefined
   const draft = job.kind === 'onboarding' ? knowledgeOf(text) : undefined
+  // An onboarding's gate shows what it found, and where the draft is: the owner reviews a file they can open.
+  if (draft) {
+    const found = before ? `\n\n${before.length > 600 ? `${before.slice(0, 600).replace(/\s+\S*$/, '')}…` : before}` : ''
+    ask.text = `${ask.text}${found}\n\nThe draft: ${draft.split('\n').length} lines. /foreman-show ${job.id} shows it in full.`
+  }
   const waiting = await patch($, job.id, j => ({ ...j, status: 'needs-input', ask, ...(proposals ? { proposals, picks: {} } : {}), ...(draft ? { knowledgeDraft: draft } : {}) }))
   // A gate the owner accepted an auto-gate for: approved with the worker's recommendation, without asking.
   const rule = waiting ? autoGateFor(waiting, (await read($, workflows)).autoGates) : undefined
@@ -1137,7 +1152,7 @@ async function branchFacts($: $, job: Job): Promise<BranchFacts | undefined> {
     return r?.exitCode === 0 ? r.stdout : undefined
   }
   // The tip is remembered: the branch may be deleted once its PR is merged.
-  const tip = (await git(['rev-parse', '--verify', '--quiet', `refs/heads/${tree.branch}`]))?.trim() || job.outcome?.tip || undefined
+  const tip = (await git(['rev-parse', '--verify', '--quiet', `refs/heads/${tree.branch}`]))?.trim() || job.outcome?.tip || tree.tip || undefined
   let commits: string[] = []
   if (tip) {
     const log = await git(['rev-list', `${tree.base}..${tip}`])
@@ -1190,6 +1205,24 @@ async function checkOutcomes($: $): Promise<void> {
   } finally {
     checkingOutcomes = false
   }
+}
+
+/** The last commit of a job's branch, read when it ends: a worker or the owner may delete the branch before the next outcome check. */
+async function tipOf($: $, tree: NonNullable<Job['worktree']>): Promise<string | undefined> {
+  const r = await $.process.run(['git', '-C', tree.path, 'rev-parse', 'HEAD'], { timeoutMs: 30_000 }).catch(() => undefined)
+  const sha = r?.exitCode === 0 ? r.stdout.trim() : ''
+  return COMMIT.test(sha) && sha !== tree.base ? sha : undefined
+}
+
+/** What a worker wrote ahead of its <job-input> block, without the blocks jobdesk reads apart: findings, a plan in full. */
+function beforeGate(text: string): string {
+  const at = text.lastIndexOf('<job-input')
+  const head = (at >= 0 ? text.slice(0, at) : '')
+    .replace(/<project-knowledge>[\s\S]*?<\/project-knowledge>/g, '')
+    .replace(/<knowledge-note>[\s\S]*?<\/knowledge-note>/g, '')
+    .replace(/<retro-proposals>[\s\S]*?<\/retro-proposals>/g, '')
+    .trim()
+  return head.length > 4000 ? `${head.slice(0, 4000)}…` : head
 }
 
 /** What a job changed in its worktree since its base: commits and files, short. */
@@ -1558,7 +1591,7 @@ async function applyRetro($: $, job: Job, note: string): Promise<string> {
   return `Retro job #${job.id}: ${result}.${written.length ? ` Written to ${written.join(', ')} in the leader's repo.` : ''}`
 }
 
-type Decision = 'approve' | 'changes' | 'answer' | 'cancel'
+type Decision = 'approve' | 'changes' | 'answer' | 'close' | 'cancel'
 
 /** The owner accepted an onboarding job's draft: it becomes the project's knowledge.md, and the job is done. */
 async function acceptKnowledge($: $, job: Job, picked: Option | undefined, text: string): Promise<string> {
@@ -1595,6 +1628,17 @@ function answerOf(job: Job, at: number, decision: string, option?: Option, text?
  * leader. `option` (1-based) picks one of the job's options: it decides
  * approve or not by itself, and `text` rides along as a note.
  */
+/** The owner's last message in the chat, as typed: what the leader relays a decision from. */
+let ownerSaid = ''
+
+/** The owner's own words for a job: their last message, when it names the job or only this one waits. */
+function ownerWordsFor(job: Job, waiting: number): string {
+  const said = ownerSaid.trim()
+  if (!said) return ''
+  const names = new RegExp(`(#|\\bjob\\s*)${job.id}\\b`, 'i').test(said)
+  return names || waiting <= 1 ? said.slice(0, 600) : ''
+}
+
 async function answerJob($: $, id: number, decision: Decision, text = '', option?: number, auto = false): Promise<string> {
   const job = (await read($, jobs)).find(j => j.id === id)
   if (!job) return `There is no job #${id}.`
@@ -1610,6 +1654,16 @@ async function answerJob($: $, id: number, decision: Decision, text = '', option
   }
   if (job.status !== 'needs-input' || !job.ask || (!job.agentId && job.runner !== 'copilot' && !job.restored)) return `Job #${id} is not waiting for input (it is ${job.status}).`
   if (job.kind === 'retro' && decision === 'approve') return applyRetro($, job, text)
+  if (decision === 'close') {
+    // The owner is done with it: no worker runs again to say so. What it last reported is the result.
+    const result = (job.ask.before ? `${job.ask.before}\n` : '') + job.ask.text
+    const now = await $.clock.now()
+    await patch($, id, j => ({ ...j, status: 'done', ask: undefined, result: result.slice(0, 1500), answers: [...(j.answers ?? []), answerOf(j, now, decision, undefined, text, false)] }))
+    await addLog($, 'answer', `owner: closed${text.trim() ? ` · ${text.trim().slice(0, 60)}` : ''}`, id)
+    $.ui.toast(`✓ job #${id} closed`)
+    await pump($)
+    return `Job #${id} closed: no worker ran again.`
+  }
 
   let picked: Option | undefined
   if (option !== undefined && job.kind !== 'retro') {
@@ -1619,9 +1673,11 @@ async function answerJob($: $, id: number, decision: Decision, text = '', option
     decision = picked.approve ? 'approve' : job.ask.type === 'question' ? 'answer' : 'changes'
   }
   if (job.kind === 'onboarding' && decision === 'approve') return acceptKnowledge($, job, picked, text)
+  const own = auto ? '' : ownerWordsFor(job, (await read($, jobs)).filter(j => j.status === 'needs-input').length)
   const said = [
     picked ? `The owner chose: "${picked.label}"${picked.detail ? ` (${picked.detail})` : ''}.` : '',
     text.trim() ? `${picked ? "Owner's note" : 'The owner wrote'}: ${text.trim()}` : '',
+    own && own !== text.trim() ? `The owner's own message, as they typed it: "${own}". Where the leader's relay above differs from it, the owner's words win.` : '',
   ]
     .filter(Boolean)
     .join('\n')
@@ -1771,9 +1827,11 @@ function leaderSection(wf: Workflows): string {
 - You only delegate: every look into code, logs or files, every command, check and fix is a job for a worker, however small${LEAD.delegateOnly !== false ? ' (Read, Bash, Edit and the like are refused to you)' : ''}. A check, a run or a lookup ("is the nightly green?") is an execution job: it runs at once and reports, with no plan to approve, and it changes nothing. A change the owner asks for in their own checkout (merge a job's branch, tag, delete merged branches or worktrees, clean build output, bump a version) is an operation job: its worker lists the exact commands, the owner confirms them, and it runs them there. Give each job its difficulty, which picks the worker's model: simple (haiku, by far the cheapest) for a check, a lookup or a clear small fix; normal (sonnet) for a usual fix or feature; hard (opus) only for unclear causes, design choices or wide changes.
 - You are a stateless leader: jobdesk keeps every job, decision and the queue, and ${T('job_status')} reads it all back at any time. Do not carry job details in your answers or memory; after an idle compaction, call ${T('job_status')} to pick up where things stand. What you remember of a job goes stale within minutes: call ${T('job_status')} in the same turn before you tell the owner what a job is doing or waits for.
 - When the owner must decide something, ask with the AskUserQuestion tool rather than in prose: 2-4 options, the one you recommend first with "(Recommended)" in its label, each with a one-line trade-off. The owner can always type their own answer.
-- When the owner asks about a job that waits, show its options from ${T('job_status')} (★ marks the worker's recommendation) the same way, and pass the pick to ${T('job_answer')} as \`option\`, with any words of their own as \`text\`. The pick is the owner's: a plain "go", "yes" or "approve" means the ★ option; any other option only when the owner names it. If you think another option is better, say why and ask; do not answer with it.
+- When the owner asks what a waiting job is about (its plan, findings, a draft it wrote), call ${T('job_status')} with job: N, which returns all of it, and answer from that. Never start a job to find what jobdesk holds; the owner can also type /foreman-show N.
+- Say only what a job reported or ${T('job_status')} shows. A guess of yours is marked as one ("my guess: …") and is never put as a finding or relayed to a worker as fact.
+- When the owner asks about a job that waits, show its options from ${T('job_status')} (★ marks the worker's recommendation) the same way, and pass the pick to ${T('job_answer')} as \`option\`, with any words of their own as \`text\`. The pick is the owner's: a plain "go", "yes" or "approve" means the ★ option; any other option only when the owner names it. If you think another option is better, say why and ask; do not answer with it. Relay the pick as the owner made it: never turn it into another decision, and never add conditions they did not give. A question from the owner ("what is #3 asking?") is answered to them, never relayed to the job. When the owner is done with a waiting job (a report they have read, a conclusion), use decision close: it ends without another worker run.
 - Never ask the owner to paste a secret into the chat, and never read one out. Toolbox tools get credentials from the jobdesk credential store by themselves; ${T('cred_status')} lists what is stored and what is missing. To add one, the owner runs, in a terminal of their own: python3 <jobdesk>/bin/jobdesk-cred set NAME (the exact command is in /foreman-cred).
-- The owner has spend limits for Claude and for Copilot. Start jobs with runner auto (the default) and jobdesk picks the runner by them: when one is near its limit, jobs go to the other. Pass runner and force: true only when the owner asks for a runner in spite of its limit. When job_start says no runner has budget left, ask the owner. ${T('job_status')} shows where each stands; keep your own turns short when Claude is near its limit.
+- The owner has spend limits for Claude and for Copilot. Start jobs with runner auto (the default) and jobdesk picks the runner by them: when one is near its limit, jobs go to the other. Pass runner and force: true only when the owner asks for a runner in spite of its limit. When job_start says no runner has budget left, ask the owner. ${T('job_status')} shows where each stands; keep your own turns short when Claude is near its limit. On a subscription, ${T('job_status')} also shows its 5-hour and 7-day windows: past 80%, tell the owner once with [warn], and suggest Copilot or fewer Claude jobs.
 - Jobs that change code run in a git worktree and branch of their own (jobdesk/job-N-…); their results name the branch. Merging is the owner's call: tell them the branch, and merge it only when they ask, with an operation job.
 - Plan several jobs in one ${T('jobs_start')} call, with afterItems for the order; jobdesk queues them and starts each when it can, so you need not wait or poll.
 - You lead work on the owner's projects on disk; ${T('job_status')} lists them. Give every job its project: its worker runs in that project's folder (or a worktree of it) and starts with the project's facts and knowledge. To add a project the owner names, call ${T('project_add')}: an onboarding job then studies it. When the owner asks for a new project, call it with create: true, a name and what it is for.
@@ -1787,6 +1845,33 @@ function ago(ms: number): string {
   if (s < 3600) return `${Math.round(s / 60)}m`
   return `${Math.round(s / 360) / 10}h`
 }
+
+/** One job in full, for the owner (/foreman-show) and the leader (job_status job): nothing cut, nothing a worker must look up. */
+function showJob(j: Job | undefined, id: number): string {
+  if (!j) return `There is no job #${id}.`
+  const opts = j.ask && j.kind !== 'retro' ? choices(j.ask) : []
+  return [
+    `#${j.id} ${j.project ? `[${j.project}] ` : ''}${j.kind} "${j.title}": ${j.status}`,
+    `  ${chain(j)}`,
+    j.ask?.before ? `\nWhat the worker wrote before the gate:\n${j.ask.before}` : '',
+    j.ask ? `\nWaits for ${j.ask.type}:\n${j.ask.text}` : '',
+    ...opts.map((o, i) => `  ${i + 1}. ${o.label}${o.recommended ? ' ★ recommended' : ''}${o.approve ? ' (approves)' : ''}${o.detail ? ` — ${o.detail}` : ''}`),
+    j.knowledgeDraft && j.status === 'needs-input' ? `\nThe knowledge file it drafted:\n${j.knowledgeDraft}` : '',
+    j.result ? `\nResult:\n${j.result}` : '',
+    j.worktree ? `\nBranch ${j.worktree.branch} (worktree ${j.worktree.path})` : '',
+  ]
+    .filter(Boolean)
+    .join('\n')
+}
+
+/** The subscription's rate-limit windows, when the session reports them: what actually stops Claude jobs. */
+async function windowsLine($: $): Promise<string> {
+  const limits = (await $.session.usage().catch(() => undefined))?.rateLimits ?? []
+  if (limits.length === 0) return ''
+  const high = limits.some(l => l.percentUsed >= WINDOW_WARN)
+  return `Subscription windows: ${limits.map(l => `${l.kind} ${Math.round(l.percentUsed)}% used`).join(' · ')}${high ? ' (near the limit: tell the owner once, and keep Claude jobs and your own turns few)' : ''}`
+}
+const WINDOW_WARN = 80
 
 function statusText(list: Job[]): string {
   // Finished jobs beyond the last few are summed up: the retro queue keeps their detail.
@@ -2127,7 +2212,13 @@ export const register: Register = (on, options) => {
       isDeferred: false,
       description:
         "jobdesk's state, always current. By default, short: the open jobs (status, what each waits for with its options, ★ = recommended), jobs that ended since your last call, the retro queue and where Claude and Copilot stand against their spend limits. full: true adds every earlier job, the job kinds and the toolbox. jobdesk keeps this state, not your conversation: call this instead of relying on memory, which compaction trims.",
-      inputSchema: { type: 'object', properties: { full: { type: 'boolean', description: 'Everything: earlier jobs, job kinds, the toolbox' } } },
+      inputSchema: {
+        type: 'object',
+        properties: {
+          full: { type: 'boolean', description: 'Everything: earlier jobs, job kinds, the toolbox' },
+          job: { type: 'number', description: 'One job in full: what it waits for, what its worker wrote before the gate (a plan, findings), an onboarding draft, its result' },
+        },
+      },
     })
     await $.tool.register({
       name: 'job_answer',
@@ -2138,7 +2229,7 @@ export const register: Register = (on, options) => {
         type: 'object',
         properties: {
           job: { type: 'number' },
-          decision: { type: 'string', enum: ['approve', 'changes', 'answer', 'cancel'] },
+          decision: { type: 'string', enum: ['approve', 'changes', 'answer', 'close', 'cancel'], description: 'close: the owner is done with a waiting job (a report they have read, a conclusion): it ends without another worker run' },
           option: { type: 'number', description: "The number of the option the owner picked; it sets approve or not by itself" },
           text: { type: 'string', description: "The owner's own words: requested changes, answer or a note" },
           accept: { type: 'array', items: { type: 'string' }, description: 'Retro only: the proposal ids the owner accepts' },
@@ -2182,6 +2273,7 @@ export const register: Register = (on, options) => {
     await $.command.register({ name: 'foreman-doctor', description: 'Foreman: check the setup: tools, Copilot, credentials and spend limits' })
     await $.command.register({ name: 'foreman-digest', description: 'Foreman: the day so far: what finished, what waits, the spend' })
     await $.command.register({ name: 'foreman-jobs', description: 'Open the Jobs pane; /foreman-jobs clean removes the worktrees of ended jobs (their branches stay)' })
+    await $.command.register({ name: 'foreman-show', description: 'One job in full: /foreman-show N shows what it waits for, the plan or findings its worker wrote, an onboarding draft, its result' })
     await $.command.register({ name: 'foreman-gates', description: 'Auto-gates: gates jobdesk approves by itself. /foreman-gates lists them, /foreman-gates off N removes one' })
     await $.command.register({ name: 'foreman-budget', description: 'Spend limits for Claude and Copilot: /foreman-budget, /foreman-budget spent claude|copilot today|month USD, /foreman-budget reload' })
     await $.command.register({
@@ -2246,6 +2338,8 @@ export const register: Register = (on, options) => {
   // The leader's loop: busy while a main turn runs, active as of its end. Subagents' turns don't count.
   on('turn.start', async ($, e, next) => {
     const started = await next(e)
+    // The owner's own words, for job_answer: not a continuation, and not a message jobdesk sent the leader.
+    if (e.agentId === undefined && e.text.trim() && !e.text.trimStart().startsWith('jobdesk:')) ownerSaid = e.text
     if (ACTIVE && e.agentId === undefined) await update($, leader, l => ({ ...l, isBusy: true }))
     return started
   })
@@ -2309,6 +2403,12 @@ export const register: Register = (on, options) => {
     if (typeof a.path !== 'string' || !a.path.trim()) return { result: 'Give the project\'s path or git URL, or create: true with a name for a new one.' }
     return { result: await addProject($, a.path, typeof a.name === 'string' ? a.name : undefined, a.onboard !== false) }
   }).catch((_$, _e, next) => ({ result: `jobdesk: project_add failed: ${String(next.error ?? 'unknown error').slice(0, 300)}` }))
+
+  on('command.run', { command: 'foreman-show' }, async ($, e) => {
+    const id = Number(String(e.args ?? '').trim().replace(/^#/, ''))
+    if (!Number.isInteger(id) || id < 1) return { text: 'Which job? /foreman-show N' }
+    return { text: showJob((await read($, jobs)).find(j => j.id === id), id) }
+  })
 
   on('command.run', { command: 'foreman-gates' }, async ($, e) => {
     const [sub, n] = String(e.args ?? '').trim().split(/\s+/)
@@ -2540,11 +2640,16 @@ export const register: Register = (on, options) => {
     }
     const option = typeof a.option === 'number' ? a.option : undefined
     const decision = (typeof a.decision === 'string' ? a.decision : option !== undefined ? 'approve' : 'answer') as Decision
+    // The owner asked about a job: that is a question for the leader to answer, not a decision to relay.
+    if (option === undefined && (decision === 'answer' || decision === 'changes') && /\?\s*$/.test(ownerSaid.trim())) {
+      return { result: `jobdesk: the owner's last message is a question ("${ownerSaid.trim().slice(0, 120)}"), not an answer for job #${id}. Answer the owner; relay a decision only when they state one.` }
+    }
     return { result: await answerJob($, id, decision, String(a.text ?? ''), option) }
   }).catch((_$, _e, next) => ({ result: `jobdesk: job_answer failed: ${String(next.error ?? 'unknown error').slice(0, 300)}` }))
 
   on('tool.run', own('job_status'), async ($, e) => {
     const all = await read($, jobs)
+    if (typeof args(e).job === 'number') return { result: showJob(all.find(j => j.id === args(e).job), Number(args(e).job)) }
     const full = args(e).full === true
     const seen = new Set((await read($, leader)).seenEnded ?? [])
     const ended = all.filter(j => isEnded(j.status)).map(j => j.id)
@@ -2563,6 +2668,7 @@ export const register: Register = (on, options) => {
         older ? `(${older} earlier job${older === 1 ? '' : 's'} ended; full: true lists them)` : '',
         queuedN ? `Retro queue: ${queuedN} finished job${queuedN === 1 ? '' : 's'} (retro_run starts a retro)` : '',
         money,
+        await windowsLine($),
       ]
       return { result: lines.filter(Boolean).join('\n') }
     }
@@ -2669,6 +2775,8 @@ export const register: Register = (on, options) => {
   // A worker's report: a gate or question goes to the owner, a finished job to the leader.
   on('agent.report', async ($, e, next) => {
     const job = (await read($, jobs)).find(j => j.agentId === e.agentId)
+    // A worker no job holds any more (an earlier run, the job ended or moved on): the leader has nothing to act on.
+    if (!job && (e.subagentType === WORKER || e.subagentType === RETRO)) return { consumed: 'a report from an earlier run of a jobdesk job' }
     if (!job) return next(e)
     if (job.status === 'cancelled') return { consumed: `job #${job.id} was cancelled` }
     // The run's cost goes on the job; the ledger already has it, in the session's total.
@@ -2823,8 +2931,8 @@ export const register: Register = (on, options) => {
       <Box flexDirection="column" borderStyle="round" borderColor={C.accent} paddingX={1}>
         <Box justifyContent="space-between">
           <Text>
-            <Text color={C.accent} bold>{model}</Text>
-            <Text color={C.dim}> · leader</Text>
+            <Text color={C.accent} bold>{lead.model ?? (LEAD.model || model)}</Text>
+            <Text color={C.dim}> · leader{(lead.model ?? LEAD.model) && (lead.model ?? LEAD.model) !== model ? ` · session ${model}` : ''}</Text>
           </Text>
           <Text color={running.length > 0 ? C.accent : C.dim}>{running.length > 0 ? `${spin} working` : '○ idle'}</Text>
         </Box>

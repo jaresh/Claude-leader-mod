@@ -236,23 +236,29 @@ ten. The leader was also killed during its first job.
      Run → Report, read-only, no gate and no worktree. The leader's rules point checks, runs and lookups
      at it.
 
-26. **The owner can't see what a review gate is about.** *Open.*
+26. **The owner can't see what a review gate is about.** *Fixed (day 3, later).* Below is what was seen;
+    the fix is at the end.
    - The onboarding gate says "Review the knowledge file above". The file is stored on the job, but neither
      the pane nor `job_status` shows it, and a long plan is cut at six lines in the pane.
    - The leader, which only delegates, started an execution job to find the draft. It searched transcripts
      for some 50 Haiku turns and failed.
-   - A candidate: `job_status` (or `/foreman-show N`) returns a gate's full text, and an onboarding gate
-     includes the draft.
-27. **An onboarding's findings never reached the owner.** *Open.* It noted the flaky test, but only the gate
-    line was kept, and the next investigation missed it.
+   - *Fixed:* jobdesk keeps what a worker writes before its gate (the plan in full, its findings).
+     `/foreman-show N`, for the owner at no leader cost, and `job_status` with `job: N`, for the leader,
+     return it with the options and an onboarding's draft. The leader's rules say to read it there, never
+     to start a job to find it. An onboarding gate names the draft's size and `/foreman-show`. Tested.
+27. **An onboarding's findings never reached the owner.** *Fixed (day 3, later).* It noted the flaky test,
+    but only the gate line was kept, and the next investigation missed it. Now the onboarding gate shows
+    the start of what the worker found, and the task asks it to put what to act on today first.
 28. **Execution jobs always stopped at a question.** *Fixed (day 3).* Haiku workers end without
     `<job-done>`, and an unmarked report became a question with no options. Now a run through a job's last
     phases, with no gate after them, is done with what it said as its result. This also covers an
     investigation's Conclusion. Tested.
 29. **A question made of a bare report started mid-word** ("re is no onboarding worktree"). *Fixed (day 3).* It
     keeps the last 1500 characters cut at a line start, marked with `…`. Tested.
-30. **The leader answered a question the owner never decided.** *Open.* "What is #3 asking?" became a
-    `job_answer` on #3. Finding 3's rule covers gate options, not open questions.
+30. **The leader answered a question the owner never decided.** *Fixed (day 3, later).* "What is #3
+    asking?" became a `job_answer` on #3. Now jobdesk remembers the owner's last message. `job_answer`
+    refuses an answer or change with no option picked when that message is a question, and the rules say
+    a question is answered to the owner. Tested.
 31. **A read-only job merged into the owner's checkout.** *Fixed (day 3): the `operation` kind and a
     read-only shell guard.*
    - Asked to "merge #4 into main and rerun the nightly", the leader started an `execution` job, and its
@@ -263,33 +269,47 @@ ten. The leader was also killed during its first job.
      read-only phases the guard now refuses shell commands that change git state or delete or move files in
      the checkout, and git changes that name no place. The leader's rules send merges, tags and clean-ups to
      `operation`. Unit and test-world tests.
-32. **A worker's commits name the session's model.** *Open.* Its commits say "Co-Authored-By: Claude Opus
-    5.5" when it ran on Sonnet.
-33. **The pane names two models for the leader.** *Open.* Its header says Haiku leads and its card says Opus.
-    The status line shows `5h ?` while the pane shows the 5-hour window at 80%.
-34. **"Accept and follow up" promised what a worker can't do.** *Open.* An investigation can't start the
-    follow-up job, so its Conclusion asked again. The follow-up waited for the owner's word to the leader.
-35. **A worker's report that arrives after its job was answered costs the leader a turn.** *Open.*
-36. **The knowledge file kept the state of the day.** *Open.* A "State found at onboarding" section said the
+32. **A worker's commits name the session's model.** *Fixed (day 3, later).* Its commits said
+    "Co-Authored-By: Claude Opus 5.5" when it ran on Sonnet. A Claude worker's prompt now names its model
+    ("You run on Claude Sonnet 5.5"), and its rules say the trailer names that one. Tested.
+33. **The pane names two models for the leader.** *Fixed (day 3, later).* Its header said Haiku leads and
+    its card said Opus. Now the card names the leader's model, then the session's ("· session …"). The
+    `5h ? · 7d ?` status line doesn't come from this repo. For finding 11, `job_status` shows the
+    subscription's windows, and past 80% the leader's rules have it warn the owner once and suggest
+    Copilot or fewer Claude jobs.
+34. **"Accept and follow up" promised what a worker can't do.** *Fixed (day 3, later).* An investigation
+    can't start the follow-up job, so its Conclusion asked again. The worker rules now say an option that
+    needs another job says "the leader can start …". A Conclusion ends as done (finding 28).
+35. **A worker's report that arrives after its job was answered costs the leader a turn.** *Fixed (day 3,
+    later), for reports from a run no job holds any more:* they are consumed, not passed to the leader.
+    Most of day 3's cases came from finding 40 and from Conclusions, which are fixed there and in 28.
+36. **The knowledge file kept the state of the day.** *Fixed (day 3, later): onboarding and refresh now
+    say the file holds what stays true, and today's state goes in the review block.* A "State found at onboarding" section said the
     nightly was red and named the failing test. An hour later it was false, and the next investigation's
     plan checked for a guard the section had suggested. Knowledge should hold facts, not the day's state.
-37. **The leader changed the owner's pick.** *Open.* The owner picked "allow a nightly re-run", and the
-    leader sent the worker "changes" with "do not re-run nightly.sh". That cost two more plan rounds. A
-    candidate: a picked option goes to the worker as the owner's own words, and the leader adds only a
-    note, never a decision.
+37. **The leader changed the owner's pick.** *Fixed (day 3, later).* The owner picked "allow a nightly
+    re-run", and the leader sent the worker "changes" with "do not re-run nightly.sh", which cost two more
+    plan rounds. Now the worker also gets the owner's own message, as typed, when it names the job or only
+    one job waits, and is told the owner's words win. The rules say to relay a pick as made, with no added
+    conditions. Tested with day 3's words.
 38. **The onboarding didn't record that the project has no remote,** so the next plan led with
-    "origin/main lacks the fix". *Open.*
-39. **The leader repeated guesses as findings.** *Open.* It twice said job #5 had overwritten the red report,
-    which no one had checked. Finding 19's candidate rule applies.
-40. **Closing a question restarts its worker** just to finish the job, at the cost of a whole run. *Open.*
+    "origin/main lacks the fix". *Fixed (day 3, later): onboarding asks for the remotes
+    (`git remote -v`, "say plainly when it has none") and where CI or a nightly runs.*
+39. **The leader repeated guesses as findings.** *Fixed in its rules (day 3, later).* It twice said job #5
+    had overwritten the red report, which no one had checked. It now says only what a job reported or
+    `job_status` shows, marks a guess as one, and never relays a guess to a worker as fact.
+40. **Closing a question restarted its worker** just to finish the job, at the cost of a whole run. *Fixed
+    (day 3, later):* `job_answer` takes `decision: close`. The job ends on what it last reported, and no
+    worker runs. Tested.
 41. **Every change the leader read as simple went to execution.** *Fixed with 31.* That meant two merges
     and a clean-up. One worker held to read-only by itself; the others didn't.
 42. **A warning arrived after the action.** *Fixed with 31.* "The job-7 worktree has reports/: say if you
     want them kept" came while the worker was already deleting it. An operation's Prepare gate lists what
     each command deletes, before anything runs.
-43. **A worker deleted worktrees jobdesk made, not `/foreman-jobs clean`.** *Open, to check.* The jobs still
-    point at them, and the merged branches are gone, so outcome tracking for #4 and #7 may have lost its
-    evidence.
+43. **A worker deleted worktrees jobdesk made, not `/foreman-jobs clean`.** *Fixed (day 3, later).* The
+    jobs still pointed at them, and the merged branches were gone. Outcome checks remembered a branch's
+    tip only from their first hourly run, so the evidence for #4 and #7 was lost. Now the tip is read when
+    the job ends and kept with its worktree.
 44. **Retros could not start.** *Bug, fixed (day 3).* The Foreman rename registered the retro agent as
     `foreman-retro`, and jobs start `jobdesk:retro`. The test world started any agent type, so the tests
     passed. *Fixed:* the agent is `retro` again, and the test world refuses an agent no mod registered, as
