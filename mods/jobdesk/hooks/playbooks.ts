@@ -60,7 +60,11 @@ export function sentBack(job: Job): boolean {
  */
 export function endVerdict(job: Job): 'worked' | 'failed' | undefined {
   if (!job.playbook) return undefined
-  if (job.status !== 'done' || sentBack(job)) return 'failed'
+  // Sent back is a failure, cancelled or not. Cancelled before that says nothing about the recipe (day 7: the
+  // leader cancelled a triage it took for a duplicate, and the playbook lost its streak): neither.
+  if (sentBack(job)) return 'failed'
+  if (job.status === 'cancelled') return undefined
+  if (job.status !== 'done') return 'failed'
   return job.worktree ? undefined : 'worked'
 }
 

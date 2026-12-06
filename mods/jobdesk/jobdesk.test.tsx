@@ -161,7 +161,7 @@ test('workers may not push, and the leader can relay a cancel', async ($, on) =>
 })
 
 /** The engine beneath the mod, shared by the tests below: spawns and file writes are recorded. */
-function world(on: Parameters<Parameters<typeof test>[1]>[1], seed: Record<string, string> = {}, opts: { store?: Record<string, unknown>; ownStore?: boolean; dev?: boolean; ownClock?: boolean; creds?: Record<string, string>; stdout?: string; spend?: { usd: number }; context?: { tokens: number }; agentTokens?: number; cwd?: string; run?: (argv: readonly string[]) => { exitCode: number; stdout: string } | undefined } = {}) {
+function world(on: Parameters<Parameters<typeof test>[1]>[1], seed: Record<string, string> = {}, opts: { store?: Record<string, unknown>; ownStore?: boolean; dev?: boolean; ownClock?: boolean; creds?: Record<string, string>; stdout?: string; spend?: { usd: number }; context?: { tokens: number }; agentTokens?: number; cwd?: string; run?: (argv: readonly string[]) => { exitCode: number; stdout: string } | undefined; limits?: () => { kind: string; percentUsed: number }[]; toasts?: string[] } = {}) {
   const spawns: { prompt: string; subagent_type?: string; parentAgentId?: string; description?: string }[] = []
   const writes: { path: string; text: string }[] = []
   const tools: string[] = []
@@ -229,10 +229,13 @@ function world(on: Parameters<Parameters<typeof test>[1]>[1], seed: Record<strin
     statuses.push(e.text)
     return { value: undefined }
   })
-  on('ui.toast', () => ({ value: undefined }))
+  on('ui.toast', (_, e) => {
+    opts.toasts?.push(String((e as { text?: string }).text ?? e))
+    return { value: undefined }
+  })
   on('ui.invalidate', () => ({ value: undefined }))
   on('session.model', () => ({ value: 'opus' }))
-  on('session.usage', () => ({ value: { startedAt: 0, context: { tokens: opts.context?.tokens ?? 50_000, window: 200_000 }, rateLimits: [], ...(opts.spend ? { cost: { usd: opts.spend.usd } } : {}) } }))
+  on('session.usage', () => ({ value: { startedAt: 0, context: { tokens: opts.context?.tokens ?? 50_000, window: 200_000 }, rateLimits: opts.limits?.() ?? [], ...(opts.spend ? { cost: { usd: opts.spend.usd } } : {}) } }))
   const runs: { argv: readonly string[]; env?: Record<string, string>; cwd?: string }[] = []
   const helper: string[][] = []
   on('process.run', (_, e) => {
@@ -1697,4 +1700,46 @@ test("a proven playbook's job skips its plan approval and keeps its review; an o
   // An operation's confirmation is a safety check on the owner's checkout, not a plan review: it stays.
   await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'operation', title: 'Merge', task: 'merge it', project: 'app', runner: 'claude', playbook: 'merge-job-branch' })
   expect(spawns[2]!.prompt).toContain('End this run with <job-input type="plan-approval">')
+})
+
+test("a cancel is the owner's: the leader can't cancel a job the owner did not ask to stop", async ($, on) => {
+  world(on)
+  on('turn.start', () => ({ turnId: 't1' }))
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  // Day 7: asked to triage, the leader started the job, took it for a duplicate and cancelled it.
+  await $.turn.start({ text: 'morning. nightly is red, triage it', turnId: 't1' } as never)
+  await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'investigation', title: 'Triage', task: 'why red', runner: 'claude' })
+  const refused = await $.tool.call({ tool: 'mcp__jobdesk__job_answer', job: 1, decision: 'cancel' })
+  expect(String(refused.result)).toContain('the owner did not ask to cancel job #1')
+  expect(String((await $.tool.call({ tool: 'mcp__jobdesk__job_status' })).result)).not.toContain('cancelled')
+  await $.turn.start({ text: 'actually forget the triage, cancel it', turnId: 't2' } as never)
+  expect(String((await $.tool.call({ tool: 'mcp__jobdesk__job_answer', job: 1, decision: 'cancel' })).result)).toBe('Job #1 cancelled.')
+})
+
+test("jobdesk itself warns as a subscription window crosses 80% and 95%, once each", async ($, on) => {
+  let used = 50
+  const toasts: string[] = []
+  world(on, {}, { limits: () => [{ kind: 'five_hour', percentUsed: used }], toasts })
+  on('turn.complete', () => ({ text: 'ok' }))
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  const turn = async () => {
+    await $.turn.complete({ answer: 'ok', durationMs: 1, isAborted: false, reason: 'answer' } as never)
+    await new Promise(r => setTimeout(r, 5))
+  }
+  const warned = () => toasts.filter(t => t.includes('window is'))
+  await turn()
+  expect(warned()).toEqual([])
+  used = 82
+  await turn()
+  await turn()
+  expect(warned()).toEqual(["⚠ Claude's five-hour window is 82% used: keep Claude jobs few, or send them to Copilot"])
+  used = 96
+  await turn()
+  expect(warned()).toHaveLength(2)
+  // A window that reset is told again when it next fills.
+  used = 10
+  await turn()
+  used = 85
+  await turn()
+  expect(warned()).toHaveLength(3)
 })

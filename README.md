@@ -59,6 +59,8 @@ Inside the leader, `/foreman-doctor` checks everything again; `/foreman-projects
   - `job_start` starts a job.
   - `job_status` lists the jobs.
   - `job_answer` relays a decision you stated in the chat, for example "option 2 for job 1", with your own words as a note. The worker also gets your message as you typed it, and your words win over the leader's relay. A question of yours ("what is #3 asking?") is never relayed as an answer. `decision: close` ends a waiting job you're done with, without another worker run.
+  - A cancel is yours: `job_answer` refuses one unless your last message asks for it (cancel, stop, drop, forget…).
+  - On a subscription, jobdesk warns you itself (a toast, a log line and a notification) when the 5-hour or 7-day window crosses 80%, and again at 95%.
   - `job_status` with `job: N` returns one job in full: what its worker wrote before the gate (the whole plan, its findings), the options, and an onboarding's draft. It also shows the subscription's 5-hour and 7-day windows.
   - The leader is told (in its system prompt) to ask you with `AskUserQuestion`: options, the recommended one first, and room for your own answer.
 - **Workers:**
