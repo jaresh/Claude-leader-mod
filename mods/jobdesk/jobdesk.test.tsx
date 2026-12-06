@@ -172,7 +172,12 @@ function world(on: Parameters<Parameters<typeof test>[1]>[1], seed: Record<strin
     tools.push(`${e.name}:${JSON.stringify(e.inputSchema ?? {})}`)
     return { value: { tool: `mcp__jobdesk__${e.name}` } }
   })
-  on('agent.register', (_, e) => ({ value: { agent: `jobdesk:${e.name}` } }))
+  // The engine starts only an agent type it knows: one a mod registered, or a fork.
+  const agents: string[] = []
+  on('agent.register', (_, e) => {
+    agents.push(`jobdesk:${e.name}`)
+    return { value: { agent: `jobdesk:${e.name}` } }
+  })
   on('ui.open', () => ({ value: { isPlaced: true } }))
   const notes: string[] = []
   on('ui.notify', (_, e) => {
@@ -206,6 +211,8 @@ function world(on: Parameters<Parameters<typeof test>[1]>[1], seed: Record<strin
   })
   if (!opts.ownStore) mock.store(on, opts.store)
   on('agent.spawn', (_, e) => {
+    const type = (e as { subagentType?: string; subagent_type?: string }).subagentType ?? e.subagent_type
+    if (type && type !== 'fork' && !agents.includes(type)) return { deny: `Agent type '${type}' not found` }
     spawns.push({ ...e })
     return { model: 'test' }
   })
