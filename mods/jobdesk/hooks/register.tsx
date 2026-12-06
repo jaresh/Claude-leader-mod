@@ -576,7 +576,8 @@ async function dataDir($: $): Promise<string> {
   return `${await $.session.cwd()}/${LOCAL}`
 }
 
-// Whether this session is the leader: Claude Code started in the leader's repo (./foreman). Anywhere else the mod
+// Whether this session is the leader: started by ./foreman (which sets FOREMAN_LEADER=1) in the leader's repo. A
+// developer's own Claude Code session in the repo is not: it once counted its own cost in the leader's spend. Anywhere else the mod
 // stays out of the way: no tools, no pane, no model or compaction changes; the credential guard alone stays on.
 let ACTIVE = false
 
@@ -2070,7 +2071,8 @@ export const register: Register = (on, options) => {
   if (typeof options?.copilotCommand === 'string' && options.copilotCommand.trim()) COPILOT.command = options.copilotCommand
   if (typeof options?.copilotModel === 'string' && options.copilotModel.trim()) COPILOT.model = options.copilotModel
   on('session.start', async ($, e, next) => {
-    ACTIVE = await $.fs.exists(`${await $.session.cwd()}/mods/jobdesk/hooks/register.tsx`)
+    ACTIVE =
+      (await $.env.get('FOREMAN_LEADER').catch(() => undefined)) === '1' && (await $.fs.exists(`${await $.session.cwd()}/mods/jobdesk/hooks/register.tsx`))
     if (!ACTIVE) return next(e)
     await loadState($)
     await loadProjects($)

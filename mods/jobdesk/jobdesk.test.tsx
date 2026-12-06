@@ -161,7 +161,7 @@ test('workers may not push, and the leader can relay a cancel', async ($, on) =>
 })
 
 /** The engine beneath the mod, shared by the tests below: spawns and file writes are recorded. */
-function world(on: Parameters<Parameters<typeof test>[1]>[1], seed: Record<string, string> = {}, opts: { store?: Record<string, unknown>; ownStore?: boolean; ownClock?: boolean; creds?: Record<string, string>; stdout?: string; spend?: { usd: number }; context?: { tokens: number }; agentTokens?: number; cwd?: string; run?: (argv: readonly string[]) => { exitCode: number; stdout: string } | undefined } = {}) {
+function world(on: Parameters<Parameters<typeof test>[1]>[1], seed: Record<string, string> = {}, opts: { store?: Record<string, unknown>; ownStore?: boolean; dev?: boolean; ownClock?: boolean; creds?: Record<string, string>; stdout?: string; spend?: { usd: number }; context?: { tokens: number }; agentTokens?: number; cwd?: string; run?: (argv: readonly string[]) => { exitCode: number; stdout: string } | undefined } = {}) {
   const spawns: { prompt: string; subagent_type?: string; parentAgentId?: string; description?: string }[] = []
   const writes: { path: string; text: string }[] = []
   const tools: string[] = []
@@ -181,7 +181,8 @@ function world(on: Parameters<Parameters<typeof test>[1]>[1], seed: Record<strin
   })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.cwd', () => ({ value: opts.cwd ?? '/repo' }))
-  on('env.get', (_, e) => ({ value: e.name === 'HOME' ? '/home/me' : undefined }))
+  // ./foreman marks the leader's session; opts.dev is a developer's own session in the repo, unmarked.
+  on('env.get', (_, e) => ({ value: e.name === 'HOME' ? '/home/me' : e.name === 'FOREMAN_LEADER' && !opts.dev ? '1' : undefined }))
   // The mod's own core toolbox is read from its root: the tests give it as CORE.
   const at = (path: string) => (path.endsWith('/toolbox/core.json') ? 'CORE' : path)
   on('fs.exists', (_, e) => ({ value: at(e.path) in files || Object.keys(files).some(f => f.startsWith(`${e.path}/`)) }))
@@ -1468,4 +1469,12 @@ test('an execution job runs at once and reports: no plan gate, no worktree, done
   const status = String((await $.tool.call({ tool: 'mcp__jobdesk__job_status', full: true })).result)
   expect(status).toContain('#1 execution "Nightly": done')
   expect(status).not.toContain('needs-input')
+})
+
+test("a developer's own session in the repo is not the leader: it adds no spend, no tools and no guard", async ($, on) => {
+  world(on, {}, { dev: true, spend: { usd: 139 } })
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  // The leader's commands answer only in the leader; the dev session's own Bash is its own business.
+  expect((await $.tool.call({ tool: 'Bash', command: 'ls' })).deny).toBeUndefined()
+  expect(String((await $.tool.call({ tool: 'mcp__jobdesk__job_status' })).text ?? '')).not.toContain('Budget')
 })

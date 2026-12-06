@@ -13,4 +13,6 @@ rules=()
 if [ -f local/leader-guidance.md ]; then
   rules=(--append-system-prompt "$(cat local/leader-guidance.md)")
 fi
+# The mark that makes this session the leader: a Claude Code session of your own in this folder is not one.
+export FOREMAN_LEADER=1
 exec claude --plugin-dir "$here/mods/jobdesk" --plugin-dir "$here/mods/reviewdesk" ${rules[@]+"${rules[@]}"} "$@"
