@@ -56,7 +56,7 @@ test('a job runs to its plan gate, the owner approves in the pane, the job finis
     title: 'Add --version',
     task: 'Add a --version flag to the CLI.',
   })
-  expect(String(started.result)).toContain('Job #1 (implementation) started')
+  expect(String(started.result)).toContain('Job #1 (implementation, normal → sonnet) started')
   expect(spawns[0]?.subagent_type).toBe('jobdesk:worker')
   expect(spawns[0]?.prompt).toContain('Run now: Plan (read-only)')
 
@@ -378,6 +378,8 @@ test('the leader rules are written for the launcher; a jobdesk tool call is one 
   const rules = writes.find(w => w.path.endsWith('/local/leader-guidance.md'))
   expect(rules?.text).toContain('# jobdesk (for the lead session')
   expect(rules?.text).toContain('Start with one label that says what the reply is')
+  expect(rules?.text).toContain('You only delegate: every look into code, logs or files, every command, check and fix is a job for a worker')
+  expect(rules?.text).toContain('simple (haiku, by far the cheapest)')
   const row = await $.ui.mount({
     plugin: 'jobdesk',
     surface: 'terminal',
@@ -846,7 +848,7 @@ test('a plan in one call: jobs queue, wait for each other and for a free slot, a
   )
   // One Claude slot: the first runs, the rest wait for their reason.
   expect(spawns).toHaveLength(1)
-  expect(plan).toContain('1. Job #1 (investigation) started')
+  expect(plan).toContain('1. Job #1 (investigation, normal → sonnet) started')
   expect(plan).toContain('2. Job #2 (implementation) is queued: waits for #1')
   expect(plan).toContain('3. Job #3 (investigation) is queued: waits for a free claude slot (1 running)')
   const status = String((await $.tool.call({ tool: 'mcp__jobdesk__job_status' })).result)
@@ -1107,7 +1109,7 @@ test('a plan links its items by position: same titles are fine, and an item whos
   )
   expect(plan).toContain('1. Unknown kind "nope"')
   expect(plan).toContain('2. Not queued: item 1 it waits for was not made')
-  expect(plan).toContain('3. Job #1 (investigation) started')
+  expect(plan).toContain('3. Job #1 (investigation, normal → sonnet) started')
   expect(plan).toContain('4. Job #2 (investigation) is queued: waits for #1')
   expect(plan).toContain('5. Not queued: item 6 it waits for was not made (or comes later in the list)')
 })
@@ -1271,7 +1273,7 @@ test('a proven playbook is offered to the worker and runs a tier down; sent back
     for await (const _ of $.turn.step({ turnId: 't', index: 0, model: 'claude-opus-5-5', messageCount: 3, agentId } as never));
   }
   await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
-  const start = (playbook: string) => $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'investigation', title: 'Release', task: 'cut 1.2', project: 'app', runner: 'claude', playbook })
+  const start = (playbook: string) => $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'investigation', title: 'Release', task: 'cut 1.2', project: 'app', runner: 'claude', playbook, difficulty: 'hard' })
   expect(String((await start('nope')).result)).toBe('There is no playbook nope for app. Playbooks: release.')
   await start('release')
   expect(spawns[0]!.prompt).toContain('Playbook "release": cut a release.')
@@ -1284,12 +1286,12 @@ test('a proven playbook is offered to the worker and runs a tier down; sent back
   await $.agent.report(report('a1', '<job-input type="plan-approval">Plan\n<option recommended approve>Go</option></job-input>'))
   await $.tool.call({ tool: 'mcp__jobdesk__job_answer', job: 1, decision: 'changes', text: 'also tag it' })
   await step(`a${spawns.length}`)
-  expect(sent).toEqual(['sonnet', 'claude-opus-5-5'])
+  expect(sent).toEqual(['sonnet', 'opus'])
   // It ends without finishing: the failure ends the streak, so the next job on it runs at its own tier too.
   await $.tool.call({ tool: 'mcp__jobdesk__job_answer', job: 1, decision: 'cancel' })
   await start('release')
   await step(`a${spawns.length}`)
-  expect(sent.at(-1)).toBe('claude-opus-5-5')
+  expect(sent.at(-1)).toBe('opus')
 })
 
 test('knowledge accepted before commits were recorded is measured from the commit the leader first sees', async ($, on) => {
@@ -1393,4 +1395,46 @@ test('a fact a retro learns about a project never onboarded starts its knowledge
   await $.tool.call({ tool: 'mcp__jobdesk__job_answer', job: 3, option: 1 })
   expect(knowledge()).toContain('Invoices live in billing/.')
   expect(knowledge()).toContain('- There are no kernel headers here')
+})
+
+test("a worker's model follows the job's difficulty, which the leader sets; sonnet when it gives none", async ($, on) => {
+  const { spawns } = world(on, { '/repo/local/config.json': JSON.stringify({ parallel: { claude: 3 } }) })
+  const sent: string[] = []
+  on('turn.step', async function* (_, e) {
+    sent.push(e.model)
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'end_turn', usage: null } as never
+  })
+  const step = async (agentId: string) => {
+    for await (const _ of $.turn.step({ turnId: 't', index: 0, model: 'claude-opus-5-5', messageCount: 3, agentId } as never));
+  }
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  const said = await $.tool.call({ tool: 'mcp__jobdesk__jobs_start', jobs: [
+    { kind: 'investigation', title: 'Check', task: 'is the nightly green?', difficulty: 'simple', runner: 'claude' },
+    { kind: 'investigation', title: 'Why', task: 'an unclear crash', difficulty: 'hard', runner: 'claude' },
+    { kind: 'investigation', title: 'Plain', task: 'no difficulty given', runner: 'claude' },
+  ] })
+  expect(String(said.result)).toContain('Job #1 (investigation, simple → haiku) started')
+  // The session's own model (opus here) is no longer what a worker inherits.
+  for (const a of spawns.map((_, i) => `a${i + 1}`)) await step(a)
+  expect(spawns).toHaveLength(3)
+  expect(sent).toEqual(['haiku', 'opus', 'sonnet'])
+})
+
+test('the leader only delegates: its own reads, commands and edits are refused, unless the owner turns that off', async ($, on) => {
+  world(on)
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  for (const call of [{ tool: 'Bash', command: 'cat build.py' }, { tool: 'Read', file_path: '/work/app/build.py' }, { tool: 'Edit', file_path: '/x', old_string: 'a', new_string: 'b' }]) {
+    const out = await $.tool.call(call as never)
+    expect(String(out.deny ?? out.text)).toContain('the leader delegates and does not do the work itself')
+  }
+  // Its own tools still work, and a worker's reads are a worker's.
+  expect((await $.tool.call({ tool: 'mcp__jobdesk__job_status' })).deny).toBeUndefined()
+  await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'investigation', title: 'Look', task: 'x', difficulty: 'simple', runner: 'claude' })
+  expect((await $.tool.call({ tool: 'Read', agentId: 'a1', file_path: '/repo/build.py' })).deny).toBeUndefined()
+})
+
+test('an owner who wants a hands-on leader turns the refusal off in config', async ($, on) => {
+  world(on, { '/repo/local/config.json': JSON.stringify({ leader: { delegateOnly: false } }) })
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  expect((await $.tool.call({ tool: 'Bash', command: 'ls' })).deny).toBeUndefined()
 })

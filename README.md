@@ -177,14 +177,15 @@ The leader holds no job state of its own; jobdesk does.
   - the retro queue;
   - one line of spend against the limits.
   Ended jobs it has already seen are counted, not listed again. `full: true` adds every earlier job, the job kinds and the toolbox.
-- **A small leader model, set by each developer.** The leader dispatches and relays; the work happens in workers. So jobdesk sets the model and effort of the leader's own requests, and workers keep theirs. Each developer sets these in `local/config.json`, over the plugin's options:
+- **A small leader model, set by each developer.** The leader dispatches and relays; the work happens in workers. So jobdesk sets the model and effort of the leader's own requests; a worker's model follows its job's difficulty (below). Each developer sets these in `local/config.json`, over the plugin's options:
   ```json
-  "leader": { "model": "claude-haiku-5-5", "effort": "medium", "compactAt": 140000, "idleMinutes": 5 }
+  "leader": { "model": "claude-haiku-5-5", "effort": "medium", "compactAt": 90000, "idleMinutes": 5, "delegateOnly": true }
   ```
   - **`model`:** defaults to Haiku 5.5, which is much cheaper per token. `""` uses the session's model.
   - **`effort`:** `low`, `medium`, `high`, `xhigh` or `max`. Left out, the model's default applies.
-  - **`compactAt`:** 140k tokens by default. Right after a turn that leaves the context at `compactAt` or more, jobdesk compacts the leader; `0` turns that off. A request that still goes past 1.25 × `compactAt`, for example after one huge tool result, goes to the session's own model for that request, and the pane shows that in amber.
+  - **`compactAt`:** 90k tokens by default, under the 100k-token prompt past which Haiku 5.5 charges five times its rate. Right after a turn that leaves the context at `compactAt` or more, jobdesk compacts the leader; `0` turns that off. A request that still goes past 1.25 × `compactAt`, for example after one huge tool result, goes to the session's own model for that request, and the pane shows that in amber.
   - **`idleMinutes`:** idle compaction, described below, with `idleMinTokens`.
+  - **`delegateOnly`:** on by default. The leader only delegates: its own `Bash`, `Read`, `Edit`, `Write`, `Grep` and `Glob` calls are refused, so even a quick check becomes a job. `false` gives it those tools back.
   - The pane shows the leader's model, effort and context: `haiku-5-5 · medium effort · 42k/140k ctx`. `/jobdesk doctor` shows the settings in force.
 - **Jobs outlive the session.** jobdesk saves the jobs per project.
   - A restart brings them back.
@@ -257,6 +258,7 @@ Each developer sets their own limits, and the leader delegates by them: when one
 
 The built-in kinds are data (`KINDS` in `mods/jobdesk/hooks/register.tsx`). A retro can change them or add new ones: for one project in `projects/<name>/workflows.json`, for the leader in `local/workflows.json`.
 
+- **A model by difficulty.** The leader gives each job a difficulty, and a Claude worker runs on its model: `simple` on Haiku (a check, a lookup, a clear small fix), `normal` on Sonnet (the default), `hard` on Opus (unclear causes, design choices, wide changes). Per million tokens, input/output: Haiku 5.5 $0.10/$0.50, Sonnet 5.5 $2/$10, Opus 5.5 $4/$20. Copilot jobs pick their own model (`auto`).
 - **A model per phase.** A phase can name the model Claude workers run it on: `{ "name": "Reproduce", "model": "haiku" }`.
   - Use a cheap model where the work is simple, and a strong one where gates get sent back. A retro can propose this from each job's cost and how many rounds each gate took.
   - jobdesk sets the model on each request, from the phase the worker last reported.

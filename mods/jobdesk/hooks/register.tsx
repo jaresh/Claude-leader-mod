@@ -74,7 +74,16 @@ const projects = atom({ plugin: 'jobdesk', key: 'projects' } as const, {} as Rec
  *   compactAt    compact right after a turn that leaves this much context (0 = never)
  *   idleMinutes  compact after this long idle (0 = never), once it holds idleMinTokens
  */
-const LEAD_DEFAULTS: LeadSettings = { model: 'claude-haiku-5-5', compactAt: 140_000, idleMinutes: 5, idleMinTokens: 40_000 }
+// compactAt stays under 100k: Haiku 5.5 prices a prompt over 100,000 tokens at five times its rate.
+const LEAD_DEFAULTS: LeadSettings = { model: 'claude-haiku-5-5', compactAt: 90_000, idleMinutes: 5, idleMinTokens: 40_000, delegateOnly: true }
+
+/** A Claude worker's model by the job's difficulty, which the leader judges. Per MTok in/out: haiku $0.10/$0.50, sonnet $2/$10, opus $4/$20. */
+export const DIFFICULTY_MODEL = { simple: 'haiku', normal: 'sonnet', hard: 'opus' } as const
+export type Difficulty = keyof typeof DIFFICULTY_MODEL
+const difficultyOf = (v: unknown): Difficulty | undefined => (v === 'simple' || v === 'normal' || v === 'hard' ? v : undefined)
+
+/** The tools that do the work: the leader leaves them to workers. */
+const HANDS_ON = new Set(['Bash', 'Read', 'Edit', 'Write', 'NotebookEdit', 'Grep', 'Glob'])
 const LEAD: LeadSettings = { ...LEAD_DEFAULTS }
 
 /** A request over this much context, which compaction should have prevented, goes to the session's own model. */
@@ -915,7 +924,7 @@ async function spawnRun($: $, next: Job, prompt: string, forkOf?: string, handof
     ask: undefined,
     fallbacks: (j.fallbacks ?? 0) + (fellBack ? 1 : 0),
   }))
-  return `Job #${next.id} (${next.kind}) started: ${chain({ ...next, status: 'running' })}`
+  return `Job #${next.id} (${next.kind}${next.kind === 'retro' ? '' : `, ${next.difficulty ?? 'normal'} → ${DIFFICULTY_MODEL[next.difficulty ?? 'normal']}`}) started: ${chain({ ...next, status: 'running' })}`
 }
 
 /**
@@ -1245,6 +1254,7 @@ type NewJob = {
   task: string
   runner?: Runner | 'auto'
   model?: string
+  difficulty?: Difficulty
   retroOf?: number[]
   force?: boolean
   after?: number[]
@@ -1316,7 +1326,7 @@ async function queueJob($: $, o: NewJob): Promise<{ id?: number; text: string }>
     void $.ui.open({ id: PANE, title: 'Jobs' })
     return { id: job.id, text: await spawnRun($, job, '') }
   }
-  const job = await addJob($, { kind, title, task, phases: def.phases, runner: requested === 'auto' ? 'claude' : requested, model, status: 'queued', after, request: { runner: requested, force }, ...where, ...playbook }, now)
+  const job = await addJob($, { kind, title, task, phases: def.phases, runner: requested === 'auto' ? 'claude' : requested, model, ...(o.difficulty ? { difficulty: o.difficulty } : {}), status: 'queued', after, request: { runner: requested, force }, ...where, ...playbook }, now)
   void $.ui.open({ id: PANE, title: 'Jobs' })
   const said = await pump($, job.id)
   return { id: job.id, text: said ?? `Job #${job.id} (${kind}${project ? ` on ${project}` : ''}) is queued: ${(await read($, jobs)).find(j => j.id === job.id)?.note ?? 'waiting'}.` }
@@ -1615,6 +1625,13 @@ async function toggleProposal($: $, id: number, proposal: string): Promise<void>
   $.ui.invalidate('ui.render')
 }
 
+const DIFFICULTY_PARAM = {
+  type: 'string',
+  enum: ['simple', 'normal', 'hard'],
+  description:
+    "How hard the job is; it picks a Claude worker's model. simple (haiku, cheapest): a check, a lookup, a one-line or clearly specified fix. normal (sonnet): a usual bug fix or feature in known code. hard (opus, about twice sonnet's price): unclear causes, design choices, changes across many files. Pick the lowest that will do the job well.",
+}
+
 async function registerStartTool($: $): Promise<void> {
   const wf = await read($, workflows)
   const all = await read($, projects)
@@ -1653,12 +1670,13 @@ async function registerStartTool($: $): Promise<void> {
           description: "auto (default): jobdesk picks by the owner's spend limits. claude: a subagent of this session. copilot: GitHub Copilot CLI as a separate process. A runner near its limit hands the job to the other.",
         },
         force: { type: 'boolean', description: 'Only when the owner asked for this runner in spite of its spend limit: run it there anyway.' },
+        difficulty: DIFFICULTY_PARAM,
         model: { type: 'string', description: 'For copilot: the model to run on. Leave it out for the default (auto: Copilot picks one the plan offers); name one only when the owner asks' },
         after: { type: 'array', items: { type: 'number' }, description: 'Job numbers that must be done first: the job waits in the queue and starts by itself' },
         ...projectParam,
         ...playbookParam,
       },
-      required: ['kind', 'title', 'task'],
+      required: ['kind', 'title', 'task', 'difficulty'],
     },
   })
   await $.tool.register({
@@ -1677,12 +1695,13 @@ async function registerStartTool($: $): Promise<void> {
               title: { type: 'string' },
               task: { type: 'string' },
               runner: { type: 'string', enum: ['auto', 'claude', 'copilot'] },
+              difficulty: DIFFICULTY_PARAM,
               after: { type: 'array', items: { type: 'number' }, description: 'Existing job numbers to wait for' },
               afterItems: { type: 'array', items: { type: 'number' }, description: 'Positions in this list (1 = the first) to wait for' },
               ...projectParam,
               ...playbookParam,
             },
-            required: ['kind', 'title', 'task'],
+            required: ['kind', 'title', 'task', 'difficulty'],
           },
         },
       },
@@ -1703,6 +1722,7 @@ function leaderSection(wf: Workflows): string {
   const learned = wf.guidance?.leader ?? []
   return `# jobdesk (for the lead session; jobdesk workers ignore this)
 - Keep each reply short and specific: the owner reads your replies in the chat, not a log. Start with one label that says what the reply is: [decide] (a choice the owner must make), [job #N] (a job's state), [done] (finished, with what changed), [warn] (a failure or a risk), or [info]. Then the facts, in one to three lines, one line per job when there are several. No thinking aloud, no account of your own steps, no recap of earlier turns, and no list of what you could do next unless asked. Leave out notices from Claude Code or its plugins unless they stop the owner's work. For example: "[info] Nothing running or waiting. 2 finished jobs wait for a retro. Claude $4 of $20 today."
+- You only delegate: every look into code, logs or files, every command, check and fix is a job for a worker, however small${LEAD.delegateOnly !== false ? ' (Read, Bash, Edit and the like are refused to you)' : ''}. Give each job its difficulty, which picks the worker's model: simple (haiku, by far the cheapest) for a check, a lookup or a clear small fix; normal (sonnet) for a usual fix or feature; hard (opus) only for unclear causes, design choices or wide changes.
 - You are a stateless leader: jobdesk keeps every job, decision and the queue, and ${T('job_status')} reads it all back at any time. Do not carry job details in your answers or memory; after an idle compaction, call ${T('job_status')} to pick up where things stand. What you remember of a job goes stale within minutes: call ${T('job_status')} in the same turn before you tell the owner what a job is doing or waits for.
 - When the owner must decide something, ask with the AskUserQuestion tool rather than in prose: 2-4 options, the one you recommend first with "(Recommended)" in its label, each with a one-line trade-off. The owner can always type their own answer.
 - When the owner asks about a job that waits, show its options from ${T('job_status')} (★ marks the worker's recommendation) the same way, and pass the pick to ${T('job_answer')} as \`option\`, with any words of their own as \`text\`. The pick is the owner's: a plain "go", "yes" or "approve" means the ★ option; any other option only when the owner names it. If you think another option is better, say why and ask; do not answer with it.
@@ -1712,7 +1732,7 @@ function leaderSection(wf: Workflows): string {
 - Plan several jobs in one ${T('jobs_start')} call, with afterItems for the order; jobdesk queues them and starts each when it can, so you need not wait or poll.
 - You lead work on the owner's projects on disk; ${T('job_status')} lists them. Give every job its project: its worker runs in that project's folder (or a worktree of it) and starts with the project's facts and knowledge. To add a project the owner names, call ${T('project_add')}: an onboarding job then studies it. When the owner asks for a new project, call it with create: true, a name and what it is for.
 - Finished jobs go to a retro queue. When the owner asks for a retro, call ${T('retro_run')} with the project; its proposals wait for the owner in the Jobs pane.
-- The jobdesk toolbox (${T(TOOL_PREFIX)}* tools: GitHub, Jira and the project's and owner's own) does common operations in one call: use them before working out commands, and name the useful ones in a job's task. A "write" tool acts outside this machine: ask the owner first.${learned.length ? `\n\nWhat earlier retros taught (advice, not rules: where one does not fit, say so and do what the owner needs):\n${learned.map(r => `- ${r}`).join('\n')}` : ''}`
+- The jobdesk toolbox (${T(TOOL_PREFIX)}* tools: GitHub, Jira and the project's and owner's own) does common operations in one call: workers use them: name the useful ones in a job's task. Use a read tool yourself only to frame a job (a PR or issue the owner names), never to do it. A "write" tool acts outside this machine: ask the owner first.${learned.length ? `\n\nWhat earlier retros taught (advice, not rules: where one does not fit, say so and do what the owner needs):\n${learned.map(r => `- ${r}`).join('\n')}` : ''}`
 }
 
 function ago(ms: number): string {
@@ -2157,7 +2177,8 @@ export const register: Register = (on, options) => {
       const b = await read($, settings)
       const low = b.cfg ? standing(b.cfg, b.ledger, 'claude', await $.clock.now()).state !== 'ok' : false
       // A proven playbook's job runs a tier down: the thinking was done once, and the steps are known.
-      const phaseModel = phaseNow(job)?.model ?? e.model
+      // A phase that names a model wins; else the job's difficulty picks it, normal when the leader gave none.
+      const phaseModel = phaseNow(job)?.model ?? DIFFICULTY_MODEL[job.difficulty ?? 'normal']
       const named = job.playbook?.lowered ? tierDown(phaseModel) : phaseModel
       const model = low && b.cfg?.claude && b.cfg.downgrade !== false ? tierDown(named) : named
       if (job.modelNow !== model) await patch($, job.id, j => ({ ...j, modelNow: model }))
@@ -2431,6 +2452,7 @@ export const register: Register = (on, options) => {
       runner: a.runner === 'copilot' || a.runner === 'claude' ? (a.runner as Runner) : 'auto',
       model: typeof a.model === 'string' ? a.model : undefined,
       force: a.force === true,
+      difficulty: difficultyOf(a.difficulty),
       after: Array.isArray(a.after) ? a.after.map(Number).filter(Number.isFinite) : [],
       project: typeof a.project === 'string' && a.project ? a.project : undefined,
       playbook: typeof a.playbook === 'string' && a.playbook ? a.playbook : undefined,
@@ -2455,7 +2477,7 @@ export const register: Register = (on, options) => {
       const runner = item.runner === 'claude' || item.runner === 'copilot' ? (item.runner as Runner) : 'auto'
       const project = typeof item.project === 'string' && item.project ? item.project : undefined
       const playbook = typeof item.playbook === 'string' && item.playbook ? item.playbook : undefined
-      const made = await queueJob($, { kind: String(item.kind), title: String(item.title ?? `job ${i + 1}`), task: String(item.task ?? ''), runner, after, project, playbook })
+      const made = await queueJob($, { kind: String(item.kind), title: String(item.title ?? `job ${i + 1}`), task: String(item.task ?? ''), runner, after, project, playbook, difficulty: difficultyOf(item.difficulty) })
       // A later item's afterItems names this one by position: a job that was not made leaves a gap, never another job's number.
       ids[i] = made.id ?? NaN
       out.push(`${i + 1}. ${made.text}`)
@@ -2529,7 +2551,16 @@ export const register: Register = (on, options) => {
 
   // Gates: read-only phases, cancelled jobs and outward actions, for workers only.
   on('tool.call', async ($, e, next) => {
-    if (!e.agentId) return next(e)
+    if (!e.agentId) {
+      // The leader only delegates: reading code, running commands and editing files are a worker's.
+      if (ACTIVE && LEAD.delegateOnly !== false && HANDS_ON.has(String(e.tool))) {
+        await addLog($, 'deny', `leader: ${e.tool} refused, the leader delegates`)
+        return {
+          deny: 'jobdesk: the leader delegates and does not do the work itself. Start a job instead (job_start; an investigation with difficulty simple for a quick check). The owner can turn this off with "leader": { "delegateOnly": false } in local/config.json.',
+        }
+      }
+      return next(e)
+    }
     const job = (await read($, jobs)).find(j => j.agentId === e.agentId)
     if (!job) return next(e)
     if (job.status === 'cancelled') {

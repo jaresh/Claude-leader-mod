@@ -183,6 +183,8 @@ export type Job = {
   runner?: 'claude' | 'copilot'
   /** The model a Copilot job runs on. */
   model?: string
+  /** How hard the leader judged the job: it sets a Claude worker's model (simple: haiku, normal: sonnet, hard: opus). */
+  difficulty?: 'simple' | 'normal' | 'hard'
   /** A Copilot session id seen in its output, to resume after a gate. */
   session?: string
   /** Each change of status or phase, for the timeline lanes. */
