@@ -225,7 +225,7 @@ export const LEARNED_MAX = 15
  * bullet is there; each `remove` bullet is dropped from that section only.
  * Past `max` facts the oldest go, and are returned as `dropped`.
  */
-export function applyKnowledge(md: string, ops: { add: string[]; remove: string[] }, max = LEARNED_MAX): { md: string; dropped: string[] } {
+export function applyKnowledge(md: string, ops: { add: string[]; remove: string[] }, max = LEARNED_MAX): { md: string; dropped: string[]; missing: string[] } {
   const out = md.trim() ? md.replace(/\s+$/, '').split('\n') : []
   const isBullet = (l: string) => l.startsWith('- ')
   const sectionEnd = (at: number) => {
@@ -233,11 +233,29 @@ export function applyKnowledge(md: string, ops: { add: string[]; remove: string[
     while (end < out.length && !out[end]!.startsWith('## ')) end++
     return end
   }
-  let at = out.indexOf(LEARNED)
-  if (at >= 0) {
-    const end = sectionEnd(at)
-    for (let i = end - 1; i > at; i--) if (isBullet(out[i]!) && ops.remove.includes(out[i]!.slice(2))) out.splice(i, 1)
+  // A fact to drop may be anywhere: under Learned, or in what the onboarding wrote. Its indented lines go with it,
+  // and a section it leaves empty goes too. A fact not found is reported, never counted as dropped.
+  const norm = (t: string) => t.trim().replace(/\s+/g, ' ')
+  const missing: string[] = []
+  for (const fact of ops.remove) {
+    const hit = (l: string) => isBullet(l) && norm(l.slice(2)) === norm(fact)
+    const learnedAt = out.indexOf(LEARNED)
+    const inLearned = learnedAt >= 0 ? out.findIndex((l, k) => k > learnedAt && k < sectionEnd(learnedAt) && hit(l)) : -1
+    const i = inLearned >= 0 ? inLearned : out.findIndex(hit)
+    if (i < 0) {
+      missing.push(fact)
+      continue
+    }
+    let end = i + 1
+    while (end < out.length && /^\s+\S/.test(out[end]!)) end++
+    out.splice(i, end - i)
   }
+  for (let h = out.length - 1; h >= 0; h--) {
+    if (!out[h]!.startsWith('## ') || out[h] === LEARNED) continue
+    const body = out.slice(h + 1, sectionEnd(h))
+    if (body.every(l => l.trim() === '')) out.splice(h, 1 + body.length)
+  }
+  let at = out.indexOf(LEARNED)
   const have = at >= 0 ? out.slice(at + 1, sectionEnd(at)).filter(isBullet).map(l => l.slice(2)) : []
   const fresh = [...new Set(ops.add.map(t => t.trim()).filter(t => t && !have.includes(t)))]
   if (fresh.length) {
@@ -260,7 +278,7 @@ export function applyKnowledge(md: string, ops: { add: string[]; remove: string[
     }
   }
   while (out.length && out.at(-1) === '') out.pop()
-  return { md: `${out.join('\n')}\n`, dropped }
+  return { md: `${out.join('\n')}\n`, dropped, missing }
 }
 
 /** Past this many commits since it was written, a knowledge file is stale even if none of its paths changed. */

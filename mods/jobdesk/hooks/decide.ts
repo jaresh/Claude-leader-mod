@@ -333,6 +333,8 @@ export function chain(job: Job): string {
       if (job.status === 'needs-input' && i === end - 1) return `${p.name} ⏸`
       if (job.status === 'running') return `${p.name} ◐`
       if (job.status === 'needs-input') return `${p.name} ✓`
+      // Waiting for a slot is not a failure: only a job that failed or was cancelled marks its phase ✗.
+      if (job.status !== 'failed' && job.status !== 'cancelled') return `${p.name} ○`
       return i === job.phase ? `${p.name} ✗` : `${p.name} ○`
     })
     .join(' → ')

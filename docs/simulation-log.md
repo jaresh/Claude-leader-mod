@@ -83,6 +83,19 @@ ten. The leader was also killed during its first job.
 | A retro over eight jobs | ✗ it could not start: finding 44 |
 | Cost | The subscription's 5-hour window went from 73% to 89% in about 45 minutes (9 jobs, mostly on Sonnet, and some 40 leader turns on Haiku). Nothing warned: finding 11 still holds |
 
+## Day 4
+
+A release day, with the day 3 fixes in. The 5-hour window had reset (13%).
+
+| Scenario | Result |
+|---|---|
+| "Is the nightly green?" | ✓ two execution jobs (read the report, then re-run it at the owner's pick), each ended as done with no extra question (finding 28) |
+| The pane | ✓ the card names the leader's model, then the session's (finding 33) |
+| A release: CHANGELOG and `--version` as two jobs | ✓ `/foreman-show N` showed each plan in full, with no leader turn (finding 26); ✓ the owner's non-★ pick and note reached the workers as given (finding 37); ✗ a stale knowledge fact misled a worker: finding 45 |
+| "Merge both and tag v1.0.0" | ✓ one operation job: it listed its commands, the owner confirmed, it merged, tested and tagged, and nothing else changed (finding 31) |
+| A retro over 13 jobs | ✓ it started (finding 44); its proposals were sound: drop the stale state, record "no remote, no CI", a merge playbook; ✗ the drops did nothing while it said applied: finding 51 |
+| Cost | Day 4's work took the 5-hour window from 13% to 19% |
+
 ## Findings
 
 1. **Copilot CLI's shell is hardcoded to `/bin/bash`.** *Environment, now detected.*
@@ -315,6 +328,27 @@ ten. The leader was also killed during its first job.
     passed. *Fixed:* the agent is `retro` again, and the test world refuses an agent no mod registered, as
     the engine does. Seven retro tests fail on the old code.
 
+45. **An accepted knowledge file kept day 3's state.** *Fixed for new files by 36; this file's stale facts
+    are cleared by a retro once finding 51 is fixed.* Its "State found at onboarding" section misled a
+    worker into "the gpudemo test already fails at HEAD".
+46. **A worker's trailer follows Claude Code's attribution, not jobdesk's prompt.** *Open.* Told "you run on
+    Claude Haiku 5.5", the worker still planned an Opus trailer, because Claude Code's own instructions
+    name the session's model. It changed only when the owner said so. This needs a setting in Claude Code,
+    not a prompt rule.
+47. **The leader extended an owner's note to another job** ("use Haiku in the trailer" was meant for #14, and
+    it applied it to #13 too). *Observed.* It said so and asked.
+48. **A run that reached its gate without the block became an option-less question** (#14 at Review).
+    *Fixed (day 4):* such a run is that gate (plan approval or review), with Approve ★ and Request changes.
+    Tested.
+49. **A queued job showed its first phase as ✗,** and the leader called it a failure. *Fixed (day 4):* only a
+    failed or cancelled job marks a phase ✗. An old test had pinned the ✗; it now expects ○.
+50. **`/foreman-show` left out a retro's proposals.** *Fixed (day 4):* it lists them with what is accepted.
+51. **A retro's "drop from knowledge" did nothing, and it said applied.** *Bug, fixed (day 4).* A drop
+    searched only the Learned section, and the stale facts were in what the onboarding wrote. Now a drop
+    looks under Learned first, then anywhere, takes a bullet's indented lines with it, and removes a
+    section it leaves empty. A fact it can't find is named in the retro's result, not counted. Tested on
+    day 4's file.
+
 ## Simulated project work
 
 ### Day 1, done by hand while the Copilot worker was blocked
@@ -339,3 +373,9 @@ ten. The leader was also killed during its first job.
 - Job #7 (Copilot) made the rebuild test ignore the build-stamp line and made the nightly print every test.
   The stamp stays, for tracing modules. Merged; the nightly is green.
 - The merged job branches, their worktrees and `out/` were removed.
+
+### Day 4
+
+- Release 1.0.0: `CHANGELOG.md` (job #13), `build.py --version` (job #14), both merged by operation job #15
+  and tagged `v1.0.0`.
+- The retro (#16) added a merge playbook and the fact that the project has no remote or CI.
