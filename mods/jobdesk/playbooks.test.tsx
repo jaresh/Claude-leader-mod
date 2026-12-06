@@ -47,7 +47,8 @@ test(`a playbook earns a cheaper model after ${PROVEN} successes in a row; one f
 test('a playbook job is counted at its end when nothing more will tell, else when its branch settles', () => {
   const sentBack = { answers: [{ at: 1, phase: 'Plan', type: 'plan-approval' as const, decision: 'changes' as const }] }
   expect(endVerdict(job({ playbook: undefined }))).toBeUndefined()
-  expect(endVerdict(job({ status: 'cancelled' }))).toBe('failed')
+  expect(endVerdict(job({ status: 'cancelled' }))).toBeUndefined()
+  expect(endVerdict(job({ status: 'cancelled', ...sentBack } as Partial<Job>))).toBe('failed')
   expect(endVerdict(job({ status: 'failed' }))).toBe('failed')
   expect(endVerdict(job(sentBack as Partial<Job>))).toBe('failed')
   expect(endVerdict(job())).toBe('worked')

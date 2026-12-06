@@ -1955,6 +1955,29 @@ async function windowsLine($: $): Promise<string> {
 }
 const WINDOW_WARN = 80
 
+/** The highest level each window was warned at, so each crossing is told once; a window that resets is told again. */
+const windowWarned = new Map<string, number>()
+
+/**
+ * Tells the owner itself, not through the leader's rules (day 7: past 80%, the leader said nothing), when a
+ * subscription window crosses 80% and again at 95%: a toast, a line in the session log and a notification.
+ */
+async function warnWindows($: $): Promise<void> {
+  for (const l of (await $.session.usage().catch(() => undefined))?.rateLimits ?? []) {
+    const level = [95, WINDOW_WARN].find(t => l.percentUsed >= t) ?? 0
+    const told = windowWarned.get(l.kind) ?? 0
+    if (level <= told) {
+      if (level < told) windowWarned.set(l.kind, level)
+      continue
+    }
+    windowWarned.set(l.kind, level)
+    const text = `⚠ Claude's ${l.kind.replace('_', '-')} window is ${Math.round(l.percentUsed)}% used: keep Claude jobs few${copilotOn ? ', or send them to Copilot' : ''}`
+    $.ui.toast(text)
+    await addLog($, 'leader', text)
+    void $.ui.notify(text, { title: 'jobdesk' })
+  }
+}
+
 /** Each playbook's record, so the owner and the leader can tell whether it is proven yet. */
 async function playbooksLine($: $): Promise<string> {
   const stats = await playbookStats($)
@@ -2449,6 +2472,7 @@ export const register: Register = (on, options) => {
   })
   on('turn.complete', async ($, e, next) => {
     const done = await next(e)
+    if (ACTIVE) void warnWindows($).catch(() => undefined)
     if (ACTIVE && e.agentId === undefined) {
       const now = await $.clock.now()
       await update($, leader, l => ({ ...l, isBusy: false, lastActive: now, isCompactedSinceActive: false }))
@@ -2744,6 +2768,10 @@ export const register: Register = (on, options) => {
     }
     const option = typeof a.option === 'number' ? a.option : undefined
     const decision = (typeof a.decision === 'string' ? a.decision : option !== undefined ? 'approve' : 'answer') as Decision
+    // A cancel is the owner's: day 7's leader cancelled a triage the owner had just asked for, as a "duplicate".
+    if (decision === 'cancel' && ownerSaid.trim() && !/\b(cancel|stop|kill|drop|abort|forget|scrap|halt)\b/i.test(ownerSaid)) {
+      return { result: `jobdesk: the owner did not ask to cancel job #${id} (their last message: "${ownerSaid.trim().slice(0, 120)}"). If you think it should stop, say why and ask them.` }
+    }
     // The owner asked about a job: that is a question for the leader to answer, not a decision to relay.
     if (option === undefined && (decision === 'answer' || decision === 'changes') && /\?\s*$/.test(ownerSaid.trim())) {
       return { result: `jobdesk: the owner's last message is a question ("${ownerSaid.trim().slice(0, 120)}"), not an answer for job #${id}. Answer the owner; relay a decision only when they state one.` }

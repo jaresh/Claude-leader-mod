@@ -128,6 +128,20 @@ time, the owner fixed the cause by hand.
 | The merge playbook | ✗ the merge that aborted on a conflict (day 5, #21) counted as a success: finding 59 |
 | Cost | The 5-hour window was at 58% at the start of the day (other sessions share it) |
 
+## Day 7
+
+The proven playbook skipping its plan gate, a merge with a conflict, changing one's mind, and the 5-hour
+window past 80%. Copilot was off. Overnight a teammate "simplified" `kernels()` to sort versions as text.
+During the day the docs team edited the same usage lines the `--json` re-land changed.
+
+| Scenario | Result |
+|---|---|
+| "Nightly is red, triage it with the playbook" | ✓ the job started proven (no plan gate, on Haiku); ✗ the leader cancelled it on its own as a "duplicate" of yesterday's triage and reported yesterday's cause: finding 61; ✗ the cancel cost the playbook its streak: finding 62 |
+| The triage, restarted | ✓ the right cause (text sort puts 6.6 ahead of 6.18) |
+| The sort fix and `--json` as one JSON array, in parallel, merged by one operation | ✓ the operation predicted the docstring conflict in Prepare, listed how it would resolve it, and did so; the dashboard gets one 27-row array; the nightly is green |
+| "Actually forget the 4.19 thing, cancel it" | ✓ cancelled at once on the owner's word |
+| The 5-hour window from 76% to 84% | ✗ the leader never warned, though its status said "near the limit: tell the owner once": finding 63 |
+
 ## Findings
 
 1. **Copilot CLI's shell is hardcoded to `/bin/bash`.** *Environment, now detected.*
@@ -413,6 +427,18 @@ time, the owner fixed the cause by hand.
     down, but its prompt named the tier it would have had. Now the prompt names the model it runs on.
     Tested.
 
+61. **The leader cancelled a job the owner had just asked for.** *Fixed (day 7).* It took a new triage for
+    a duplicate of yesterday's and cancelled it, then reported yesterday's (fixed) cause as today's. Now
+    `job_answer` refuses a cancel unless the owner's last message asks for one (cancel, stop, drop,
+    forget…), and tells the leader to say why and ask. Tested with day 7's words.
+62. **A cancel counted as a playbook failure.** *Fixed (day 7).* That cancel reset a proven playbook's
+    streak, and the next triage asked for its plan again. A cancelled job now counts as neither. One sent
+    back before it was cancelled still counts as failed. Tested.
+63. **The 80% window warning never came.** *Fixed (day 7).* It was a rule in the leader's prompt, and the
+    leader on Haiku didn't follow it. Now jobdesk warns by itself, after any turn, when a subscription
+    window crosses 80% and again at 95%: a toast, a line in the session log, and a notification. Each
+    crossing is told once, and again after the window resets. Tested.
+
 ## Simulated project work
 
 ### Day 1, done by hand while the Copilot worker was blocked
@@ -455,3 +481,10 @@ time, the owner fixed the cause by hand.
 
 - The dashboard team reverted `matrix --json`: their parser wants one JSON array. Re-landing it is open.
 - Four red nightlies, each triaged by a job and fixed by hand. The nightly is green.
+
+### Day 7
+
+- `kernels()` sorts by version again, with a test for 6.6 / 6.15 / 6.18 (job #31).
+- `matrix --json` is back as one JSON array, which the dashboard parser reads (job #32). Both were merged
+  by operation job #33, which resolved a docstring conflict with the docs team's change. The nightly is
+  green.
