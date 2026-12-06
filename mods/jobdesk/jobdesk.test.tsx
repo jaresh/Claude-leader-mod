@@ -1633,3 +1633,28 @@ test("a Copilot job runs on the model for its difficulty: Haiku, Sonnet or Opus 
   expect(argvs.map(model).sort()).toEqual(['claude-haiku-5.5', 'claude-opus-4.5', 'claude-sonnet-5.5'])
   expect(String((await $.command.run({ command: 'foreman-doctor', args: '' })).text)).toContain('simple → claude-haiku-5.5, normal → claude-sonnet-5.5, hard → claude-opus-4.5')
 })
+
+test('when Claude\'s slots are busy, the next job starts on Copilot, on the model for its difficulty', async ($, on) => {
+  const config = { budgets: { claude: { monthly: 500 }, copilot: { monthly: 400 } }, parallel: { claude: 1, copilot: 1 } }
+  const { spawns } = world(on, { '/repo/local/config.json': JSON.stringify(config) })
+  on('prompt.submit', () => ({ drop: 'the test has no leader turn' }))
+  on('http.fetch', () => ({ value: { status: 204, ok: true, headers: {}, text: '' } }))
+  on('clock.sleep', () => ({ value: undefined }))
+  const argvs: (readonly string[])[] = []
+  on('process.spawn', async function* (_, e) {
+    argvs.push(e.argv)
+    yield { stream: 'stdout' as const, text: '<job-done>done</job-done>\n' }
+    return { value: { code: 0, signal: null } }
+  })
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'execution', title: 'One', task: 'x', difficulty: 'simple' })
+  const second = await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'execution', title: 'Two', task: 'y', difficulty: 'hard' })
+  expect(spawns).toHaveLength(1)
+  expect(String(second.result)).toContain("claude's 1 slots are busy: the job goes to copilot")
+  let status = ''
+  for (let i = 0; i < 100 && !status.includes('"Two": done'); i++) {
+    await new Promise(r => setTimeout(r, 10))
+    status = String((await $.tool.call({ tool: 'mcp__jobdesk__job_status', full: true })).result)
+  }
+  expect(argvs[0]![argvs[0]!.indexOf('--model') + 1]).toBe('claude-opus-5.5')
+})

@@ -2,7 +2,7 @@ import { expect, test } from 'claude-code/testing'
 
 import { autoGateFor, gateStats } from './hooks/decide'
 
-import { addSpend, brief, copilotCost, dayKey, describe, emptyLedger, newSpend, parseBudgets, parseCopilot, route, routeOn, setSpent, spent, standing, toUsd } from './hooks/budget'
+import { addSpend, brief, copilotCost, dayKey, describe, emptyLedger, newSpend, parseBudgets, parseCopilot, route, routeOn, setSpent, spill, spent, standing, toUsd } from './hooks/budget'
 import { DEFAULT_SLOTS, parseSlots, slotsFor } from './hooks/queue'
 
 const NOW = new Date(2026, 4, 20, 15, 0).getTime()
@@ -172,4 +172,23 @@ test('a runner turned off takes no job: asked by name it is refused, auto never 
   // One that prefers Copilot runs on Claude while Copilot is off.
   expect(routeOn('auto', false, { ...cfg, prefer: 'copilot' }, fresh, now, ['copilot']).runner).toBe('claude')
   expect(routeOn('auto', false, cfg, fresh, now, []).runner).toBe('claude')
+})
+
+test('two pools of workers: a job whose runner is full goes to the other when it is on, has a limit with room, and a free slot', () => {
+  const cfg = parseBudgets({ claude: { monthly: 500 }, copilot: { monthly: 400 }, switchAt: 0.7 })!
+  const now = Date.UTC(2026, 11, 6, 12)
+  const ledger = emptyLedger()
+  const full = { claude: 0, copilot: 2 }
+  expect(spill('auto', false, 'claude', cfg, ledger, now, [], full)).toBe('copilot')
+  // Room where it was routed, a runner named or forced, Copilot off, or no free slot there: it stays (and waits).
+  expect(spill('auto', false, 'claude', cfg, ledger, now, [], { claude: 1, copilot: 2 })).toBeUndefined()
+  expect(spill('claude', false, 'claude', cfg, ledger, now, [], full)).toBeUndefined()
+  expect(spill('auto', true, 'claude', cfg, ledger, now, [], full)).toBeUndefined()
+  expect(spill('auto', false, 'claude', cfg, ledger, now, ['copilot'], full)).toBeUndefined()
+  expect(spill('auto', false, 'claude', cfg, ledger, now, [], { claude: 0, copilot: 0 })).toBeUndefined()
+  // A runner with no limit set, or near it, is not a pool to spill into.
+  expect(spill('auto', false, 'claude', parseBudgets({ claude: { monthly: 500 } })!, ledger, now, [], full)).toBeUndefined()
+  expect(spill('auto', false, 'claude', cfg, addSpend(ledger, 'copilot', 300, now), now, [], full)).toBeUndefined()
+  // And the other way round.
+  expect(spill('auto', false, 'copilot', cfg, ledger, now, [], { claude: 3, copilot: 0 })).toBe('claude')
 })

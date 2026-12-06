@@ -224,6 +224,8 @@ The leader plans once and jobdesk runs the plan, so no leader turn is spent per 
 
 Each developer sets their own limits, and the leader delegates by them: when one runner nears a limit, jobs go to the other.
 
+Claude and Copilot are two pools of the same workers. A job on either runs on the model for its difficulty (Haiku, Sonnet or Opus 5.5) with the same brief, gates and review. Each pool has its own slots (`parallel`, by default 3 Claude and 2 Copilot). When the runner a job was routed to has no free slot, jobdesk starts it on the other one instead, if the other has a free slot and room under its limit. A job whose runner was named or forced waits for that runner. A runner with no limit set, or turned off, never takes another's jobs.
+
 ```jsonc
 // local/config.json in the leader's folder (yours, ignored by git)
 {

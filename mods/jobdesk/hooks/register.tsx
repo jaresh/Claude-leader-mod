@@ -2,7 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
 import type { Answer, Ask, CredPolicy, Creds, DevSettings, Job, Kind, KindName, Layer, Leader, LogEntry, Option, PlaybookStats, Project, RetroRecord, Toolbox, ToolDef, ToolFile, Workflows } from '../types'
-import { addSpend, brief, copilotCost, dayKey, describe, emptyLedger, newSpend, parseBudgets, parseCopilot, routeOn, RUNNERS, setSpent, standing, toUsd } from './budget'
+import { addSpend, brief, copilotCost, dayKey, describe, emptyLedger, newSpend, parseBudgets, parseCopilot, routeOn, RUNNERS, setSpent, spill, standing, toUsd } from './budget'
 import type { Ledger, Runner } from './budget'
 import { hostOf, mayUse, redact, touchesStore } from './credentials'
 import { leadSettings } from './leader'
@@ -1505,12 +1505,15 @@ async function pumpOnce($: $, id?: number): Promise<string | undefined> {
       if (queued.id === id) said = `Job #${queued.id} is queued: ${routed.refused}`
       continue
     }
-    const runner = routed.runner
-    const free = slotsFor(runner, b.slots) - busy(runner, all)
-    if (free <= 0) {
+    // Two pools of workers: when the routed runner is full, the other takes the job if it has room.
+    const free = { claude: slotsFor('claude', b.slots) - busy('claude', all), copilot: slotsFor('copilot', b.slots) - busy('copilot', all) }
+    const spilled = spill(req.runner, req.force === true, routed.runner, b.cfg, b.ledger, now, offRunners(b), free)
+    const runner = spilled ?? routed.runner
+    if (free[runner] <= 0) {
       await noteQueued($, queued, `waits for a free ${runner} slot (${slotsFor(runner, b.slots)} running)`)
       continue
     }
+    if (spilled) routed.note = `${routed.runner}'s ${slotsFor(routed.runner, b.slots)} slots are busy: the job goes to ${spilled}, on the model for its difficulty.`
     const next = (await patch($, queued.id, j => ({ ...j, runner, model: runner === 'copilot' ? copilotModelFor(j, b.copilot) : undefined, status: 'running', note: undefined })))!
     if (routed.note) await addLog($, 'leader', `$ ${routed.note}`.slice(0, 120), next.id)
     await addLog($, 'start', `started ${next.kind}${runner === 'copilot' ? ' on Copilot' : ''}: ${next.title}`, next.id)
@@ -1880,7 +1883,7 @@ function leaderSection(wf: Workflows): string {
 - Say only what a job reported or ${T('job_status')} shows. A guess of yours is marked as one ("my guess: …") and is never put as a finding or relayed to a worker as fact.
 - When the owner asks about a job that waits, show its options from ${T('job_status')} (★ marks the worker's recommendation) the same way, and pass the pick to ${T('job_answer')} as \`option\`, with any words of their own as \`text\`. The pick is the owner's: a plain "go", "yes" or "approve" means the ★ option; any other option only when the owner names it. If you think another option is better, say why and ask; do not answer with it. Relay the pick as the owner made it: never turn it into another decision, and never add conditions they did not give. A question from the owner ("what is #3 asking?") is answered to them, never relayed to the job. When the owner is done with a waiting job (a report they have read, a conclusion), use decision close: it ends without another worker run.
 - Never ask the owner to paste a secret into the chat, and never read one out. Toolbox tools get credentials from the jobdesk credential store by themselves; ${T('cred_status')} lists what is stored and what is missing. To add one, the owner runs, in a terminal of their own: python3 <jobdesk>/bin/jobdesk-cred set NAME (the exact command is in /foreman-cred).
-${copilotOn ? '' : '- Copilot is turned off in this setup (local/config.json "copilot": { "enabled": false }): every job runs on Claude. Never pass runner copilot, and never offer Copilot as a way around a limit.\n'}- The owner has spend limits for Claude and for Copilot. Start jobs with runner auto (the default) and jobdesk picks the runner by them: when one is near its limit, jobs go to the other. Pass runner and force: true only when the owner asks for a runner in spite of its limit. When job_start says no runner has budget left, ask the owner. ${T('job_status')} shows where each stands; keep your own turns short when Claude is near its limit. On a subscription, ${T('job_status')} also shows its 5-hour and 7-day windows: past 80%, tell the owner once with [warn], and suggest Copilot or fewer Claude jobs.
+${copilotOn ? '' : '- Copilot is turned off in this setup (local/config.json "copilot": { "enabled": false }): every job runs on Claude. Never pass runner copilot, and never offer Copilot as a way around a limit.\n'}- The owner has spend limits for Claude and for Copilot. Start jobs with runner auto (the default) and jobdesk picks the runner by them: when one is near its limit, jobs go to the other.${copilotOn ? " Claude and Copilot are two pools of the same workers: a job on either runs on the model for its difficulty, and when one pool's slots are busy, jobdesk starts the next job on the other if it has room." : ''} Pass runner and force: true only when the owner asks for a runner in spite of its limit. When job_start says no runner has budget left, ask the owner. ${T('job_status')} shows where each stands; keep your own turns short when Claude is near its limit. On a subscription, ${T('job_status')} also shows its 5-hour and 7-day windows: past 80%, tell the owner once with [warn], and suggest ${copilotOn ? 'Copilot or ' : ''}fewer Claude jobs.
 - Jobs that change code run in a git worktree and branch of their own (jobdesk/job-N-…); their results name the branch. Merging is the owner's call: tell them the branch, and merge it only when they ask, with an operation job.
 - Plan several jobs in one ${T('jobs_start')} call, with afterItems for the order; jobdesk queues them and starts each when it can, so you need not wait or poll.
 - You lead work on the owner's projects on disk; ${T('job_status')} lists them. Give every job its project: its worker runs in that project's folder (or a worktree of it) and starts with the project's facts and knowledge. To add a project the owner names, call ${T('project_add')}: an onboarding job then studies it. When the owner asks for a new project, call it with create: true, a name and what it is for.

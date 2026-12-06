@@ -211,3 +211,14 @@ export function routeOn(requested: Runner | 'auto', force: boolean, cfg: BudgetC
   }
   return routed
 }
+
+/**
+ * Claude and Copilot as two pools of workers: a job jobdesk may route (auto, not forced) whose runner has no free
+ * slot goes to the other one when that one is on, has a limit set and room under it, and a free slot. Undefined: it waits.
+ */
+export function spill(requested: Runner | 'auto', force: boolean, runner: Runner, cfg: BudgetConfig | undefined, ledger: Ledger, now: number, off: readonly Runner[], free: Record<Runner, number>): Runner | undefined {
+  if (requested !== 'auto' || force || !cfg || free[runner] > 0) return undefined
+  const other: Runner = runner === 'claude' ? 'copilot' : 'claude'
+  if (off.includes(other) || free[other] <= 0) return undefined
+  return standing(cfg, ledger, other, now).state === 'ok' ? other : undefined
+}
