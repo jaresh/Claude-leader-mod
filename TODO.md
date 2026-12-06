@@ -40,7 +40,7 @@ Self-improvement must not turn into a growing pile of orders. A worker boxed in 
 
     Once a playbook has worked a few times (merged, no rework, see 3), its phases can run one model tier down. The thinking was done once, and the steps are known. If it fails or gets sent back, the job goes back up a tier, and the playbook goes to the next retro to be fixed or dropped.
 
-    By the rule above, a playbook is offered, not imposed. A worker may follow it, adapt it, or say why this task needs something else. It sits next to the model's own judgement, never in place of it. *(Done: retros propose playbooks; `job_start` takes `playbook`; 3 successes in a row run its Claude jobs a tier down, and a send-back or failure brings them back up.)*
+    By the rule above, a playbook is offered, not imposed. A worker may follow it, adapt it, or say why this task needs something else. It sits next to the model's own judgement, never in place of it. *(Done: retros propose playbooks; `job_start` takes `playbook`; 3 successes in a row run its Claude jobs a tier down and without a plan approval, and a send-back or failure brings them back up.)*
 
 ## Run it without being asked
 
