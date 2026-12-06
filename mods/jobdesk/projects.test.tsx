@@ -3,7 +3,7 @@
 
 import { expect, test } from 'claude-code/testing'
 
-import { applyKnowledge, changesCheckout, learnedFacts, fitKnowledge, LEARNED_MAX, aboutOf, isProjectName, knowledgeOf, mergeWorkflows, pathsIn, STALE_COMMITS, staleOf, onboardingTask, parseProject, projectJson, projectName, projectSection, scanFacts, toolPrefix, withFacts } from './hooks/projects'
+import { applyKnowledge, breaksReadOnly, changesCheckout, learnedFacts, fitKnowledge, LEARNED_MAX, aboutOf, isProjectName, knowledgeOf, mergeWorkflows, pathsIn, STALE_COMMITS, staleOf, onboardingTask, parseProject, projectJson, projectName, projectSection, scanFacts, toolPrefix, withFacts } from './hooks/projects'
 
 const scan = (files: Record<string, string>) => scanFacts(Object.keys(files), n => files[n])
 
@@ -181,4 +181,23 @@ test("a worker with a worktree may read the owner's checkout, never change it", 
 test('the facts under Learned are read back, and none from a file without the heading', () => {
   expect(learnedFacts('# app\nIt bills.\n\n## Learned\n- Prices are in billing/\n- No headers here\n\n## Later\n- not a fact\n')).toEqual(['Prices are in billing/', 'No headers here'])
   expect(learnedFacts('# app\n- a list item, not a learned fact\n')).toEqual([])
+})
+
+test("a read-only phase changes no git state and deletes nothing in the owner's checkout; copies and builds elsewhere are fine", () => {
+  const at = (command: string, worktree = '') => breaksReadOnly(command, '/home/me/app', worktree, '/home/me')
+  // What day 3's execution jobs ran: a merge and a clean-up in the owner's checkout.
+  expect(at('cd /home/me/app && git merge --no-ff -m "Merge job 4" jobdesk/job-4-x')).toBe(true)
+  expect(at('cd ~/app && rm -rf out/*')).toBe(true)
+  expect(at('git -C /home/me/app branch -D jobdesk/job-4-x')).toBe(true)
+  expect(at('git -C /home/me/app worktree remove /lead/local/worktrees/app-job-4')).toBe(true)
+  // A git change with no place named runs where the worker stands, which may be the checkout.
+  expect(at('git stash')).toBe(true)
+  // Reading, running the tests and copying out are fine; so is anything done in a scratch copy.
+  expect(at('cd /home/me/app && git log --oneline -5 && git branch -a && git worktree list')).toBe(false)
+  expect(at('cd /home/me/app && python3 build.py matrix > /tmp/matrix.txt 2>&1')).toBe(false)
+  expect(at('cp -r /home/me/app /tmp/scratch')).toBe(false)
+  expect(at('cd /tmp/scratch && git checkout -b try && rm -rf out')).toBe(false)
+  expect(at('rm -rf /tmp/scratch')).toBe(false)
+  // A read-only phase of a job with a worktree leaves the worktree alone too, but a path there is not the checkout.
+  expect(at('cd /lead/local/worktrees/app-job-1 && git status', '/lead/local/worktrees/app-job-1')).toBe(false)
 })

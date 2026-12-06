@@ -257,6 +257,8 @@ Each developer sets their own limits, and the leader delegates by them: when one
 | implementation | Plan ⏸ → Implement → Verify → Review ⏸ → Complete |
 | investigation | Plan ⏸ → Reproduce → Analyse → Findings ⏸ → Conclusion (all read-only) |
 | review-followup | Intake ⏸ → Fix → Verify → Reply ⏸ → Done |
+| execution | Run → Report (read-only, no gate): a check, a run of the tests or a build, a lookup |
+| operation | Prepare ⏸ → Run, in your own checkout with no worktree: merge a job's branch, tag, delete merged branches and worktrees, clean build output, bump a version. Prepare lists the exact commands and what each deletes, and you confirm them |
 
 The built-in kinds are data (`KINDS` in `mods/jobdesk/hooks/register.tsx`). A retro can change them or add new ones: for one project in `projects/<name>/workflows.json`, for the leader in `local/workflows.json`.
 
@@ -265,6 +267,8 @@ The built-in kinds are data (`KINDS` in `mods/jobdesk/hooks/register.tsx`). A re
   - Use a cheap model where the work is simple, and a strong one where gates get sent back. A retro can propose this from each job's cost and how many rounds each gate took.
   - jobdesk sets the model on each request, from the phase the worker last reported.
   - While Claude is past its spend `switchAt` share, workers run one tier down (opus → sonnet → haiku); `"downgrade": false` under `budgets` turns that off.
+- **Read-only means read-only.** In read-only phases a worker can't Edit or Write, and the guard refuses shell commands that change git state or delete or move files in your checkout (`git merge`, `git branch -D`, `rm -rf out`). It also refuses a git change that names no place, since that runs wherever the worker is. Copies, redirects and builds are fine, and so is anything in a scratch copy elsewhere. A change you want made in your checkout is an `operation` job.
+- **A job ends when its last phase reports.** A run through a job's last phases with no gate after them (an execution, an investigation's Conclusion) is done even when the worker forgets `<job-done>`: what it said is the result. An unmarked run that stops before a gate still asks you.
 - **A worktree per job that changes code.** Jobs whose phases aren't all read-only run in a git worktree and branch of their own, `jobdesk/job-<n>-<stamp>`, under `local/worktrees`. Parallel jobs never touch each other's files, or yours.
   - The review gate and the result show what the job changed on its branch: commits, files and untracked files.
   - Merging is your call; the leader is told to name the branch and never merge it.

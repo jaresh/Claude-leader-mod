@@ -296,7 +296,7 @@ const MUTATES = /\bgit\s+(switch|checkout|commit|reset|stash|merge|rebase|add|rm
  * holds what a worktree lacks, such as the files git ignores. The worktree may sit inside the checkout (the
  * leader's own folder), so its path never counts as the checkout's.
  */
-export function changesCheckout(tool: string, input: Record<string, unknown>, checkout: string, worktree: string, home = ''): boolean {
+export function changesCheckout(tool: string, input: Record<string, unknown>, checkout: string, worktree: string, home = '', mutates = MUTATES): boolean {
   const spellings = [checkout, ...(home && checkout.startsWith(`${home}/`) ? [`~${checkout.slice(home.length)}`] : [])]
   const named = (text: string) => {
     const rest = text.split(worktree).join('')
@@ -305,9 +305,24 @@ export function changesCheckout(tool: string, input: Record<string, unknown>, ch
   if (tool === 'Edit' || tool === 'Write' || tool === 'NotebookEdit') return named(String(input.file_path ?? input.notebook_path ?? ''))
   if (tool === 'Bash') {
     const command = String(input.command ?? '')
-    return MUTATES.test(command) && named(command)
+    return mutates.test(command) && named(command)
   }
   return false
+}
+
+/** What a read-only phase must not run: a git state change, or a deletion or move. Copies, redirects and builds stay allowed. */
+const BREAKS_READ_ONLY = /\bgit\s+(?:-C\s+\S+\s+)?(switch|checkout|commit|reset|stash|merge|rebase|add|rm|mv|restore|cherry-pick|apply|clean|pull|am|tag|worktree\s+(remove|prune))\b|\bgit\s+(?:-C\s+\S+\s+)?branch\s+-[dDmMf]|\bsed\s+-i|\b(rm|mv|truncate)\s/
+const GIT_STATE = /\bgit\s/
+
+/**
+ * Whether a shell command in a read-only phase would change the owner's checkout: it changes git state or deletes
+ * or moves files, and names the checkout, or changes git state without naming any place (it would run where the
+ * worker stands, which may be the checkout). Work in a copy elsewhere (/tmp, a scratch clone) stays allowed.
+ */
+export function breaksReadOnly(command: string, checkout: string, worktree: string, home = ''): boolean {
+  if (!BREAKS_READ_ONLY.test(command)) return false
+  if (changesCheckout('Bash', { command }, checkout, worktree || '\0', home, BREAKS_READ_ONLY)) return true
+  return GIT_STATE.test(command) && !/(^|[\s'"=])(\/|~\/)/.test(command)
 }
 
 /** The facts under a knowledge file's Learned heading, which retros added: kept when an onboarding rewrites the file. */

@@ -4,7 +4,7 @@
 
 import { expect, test } from 'claude-code/testing'
 
-import { applyProposals, autoGateFor, chain, choices, parseAsk, parseLearned, parseProposals, parseReport, parseSchedule, pickOf, proposalLine, recordOf, retrosDue } from './hooks/decide'
+import { applyProposals, autoGateFor, chain, choices, parseAsk, parseLearned, parseProposals, parseReport, parseSchedule, pickOf, proposalLine, recordOf, retrosDue, tailLines } from './hooks/decide'
 
 const opt = (attrs: string, text: string) => `<option${attrs}>${text}</option>`
 
@@ -275,4 +275,13 @@ test('which retros a schedule calls for: per project, only jobs no retro covered
   expect(retrosDue(records, [], { after: 9, atDigest: 1 }, true)).toEqual([{ project: 'app', count: 3 }, { project: 'shop', count: 2 }, { count: 1 }])
   expect(retrosDue(records, [], { atDigest: 1 }, false)).toEqual([])
   expect(retrosDue(records, [], undefined, true)).toEqual([])
+})
+
+test('a long bare report kept as a question starts at a line, never mid-word', () => {
+  expect(tailLines('short', 100)).toBe('short')
+  const text = 'There is no onboarding worktree.\n- The checkout has no knowledge file.\n- projects/app holds only project.json.'
+  const cut = tailLines(text, 70)
+  expect(cut.startsWith('…\n- ')).toBe(true)
+  expect(cut.endsWith('only project.json.')).toBe(true)
+  expect(cut.length).toBeLessThanOrEqual(72)
 })

@@ -7,13 +7,13 @@ import type { Ledger, Runner } from './budget'
 import { hostOf, mayUse, redact, touchesStore } from './credentials'
 import { leadSettings } from './leader'
 import type { LeadSettings } from './leader'
-import { applyKnowledge, changesCheckout, COMMIT, learnedFacts, LEARNED_MAX, isProjectName, knowledgeOf, mergeWorkflows, onboardingTask, parseProject, projectJson, projectName, PROJECTS_DIR, projectSection, scanFacts, staleOf, toolPrefix, withFacts } from './projects'
+import { applyKnowledge, breaksReadOnly, changesCheckout, COMMIT, learnedFacts, LEARNED_MAX, isProjectName, knowledgeOf, mergeWorkflows, onboardingTask, parseProject, projectJson, projectName, PROJECTS_DIR, projectSection, scanFacts, staleOf, toolPrefix, withFacts } from './projects'
 import { describeOutcome, firstPr, outcomeOf, WATCH_FOR } from './outcome'
 import type { BranchFacts } from './outcome'
 import { busy, parseSlots, readiness, slotsFor } from './queue'
 import { bridgeConfig, COPILOT_PROTOCOL, copilotArgv, copilotEnv, modelRefused, phaseLine, sessionUuid, shellFailedReport, shellFailures } from './copilot'
 import { counted, endVerdict, outcomeVerdict, playbookLine, playbookSection, proven, statsKey } from './playbooks'
-import { afterGate, applyProposals, autoGateFor, chain, choices, gateStats, parseProposals, parseReport, parseSchedule, phaseNow, pickOf, proposalLine, recordOf, retrosDue, segment, tierDown } from './decide'
+import { afterGate, applyProposals, autoGateFor, chain, choices, gateStats, parseProposals, parseReport, parseSchedule, phaseNow, pickOf, proposalLine, recordOf, retrosDue, segment, tailLines, tierDown } from './decide'
 import { countOp, mergeLayers, missingEnv, parseToolFile, repeatedOps, schemaOf, TOOL_PREFIX, toolArgv, upsertTool } from './toolbox'
 
 // jobdesk: the leader session hands typed jobs to worker subagents. Each kind
@@ -137,7 +137,19 @@ const KINDS: Record<KindName, Kind> = {
       { name: 'Report', readOnly: true },
     ],
   },
+  // A change the owner asked for in their own checkout: shown command by command, confirmed, then run there, with no worktree.
+  operation: {
+    about:
+      "carry out a change the owner asked for in their own checkout: merge a job's branch, tag, delete merged branches and worktrees, clean build output, bump a version. In Prepare, look and change nothing, then list the exact commands in order and what each changes or deletes (files git ignores too), and say which cannot be undone; the owner confirms; Run runs exactly those in the owner's checkout, stops at the first that fails, and reports",
+    phases: [
+      { name: 'Prepare', gate: 'plan-approval', readOnly: true },
+      { name: 'Run' },
+    ],
+  },
 }
+
+/** Kinds whose changes go to the owner's own checkout, after a confirm gate, rather than to a worktree. */
+const IN_CHECKOUT = new Set<KindName>(['operation'])
 
 /** The retro's own workflow: the agent gathers and proposes, the mod applies what the owner accepts. */
 const RETRO_KIND: Kind = {
@@ -968,12 +980,21 @@ async function finishRun($: $, job: Job, outcome: 'completed' | 'failed' | 'stop
     $.ui.toast(`✓ job #${job.id} done: ${job.title}`)
     return `jobdesk: job #${job.id} (${job.project ? `${job.project}, ` : ''}${job.kind}${job.runner === 'copilot' ? ', Copilot' : ''}) "${job.title}" is done.\n${parsed.done}${changes ? `\n${changes}\nThe owner merges the branch; jobdesk doesn't.` : ''}`
   }
+  // A run that ends the job's last phases (no gate after them) and reports without a marker is done: what it said is the result.
+  const run = segment(job.phases, job.phase)
+  const lastRun = run.length > 0 && run[run.length - 1] === job.phases[job.phases.length - 1] && !run[run.length - 1]!.gate
+  if (outcome === 'completed' && !parsed.ask && parsed.done === undefined && lastRun && job.kind !== 'retro' && job.kind !== 'onboarding' && text.trim()) {
+    const result = text.trim()
+    await patch($, job.id, j => ({ ...j, status: 'done', result, phase: j.phases.length }))
+    $.ui.toast(`✓ job #${job.id} done: ${job.title}`)
+    return `jobdesk: job #${job.id} (${job.project ? `${job.project}, ` : ''}${job.kind}${job.runner === 'copilot' ? ', Copilot' : ''}) "${job.title}" is done.\n${result}${changes ? `\n${changes}\nThe owner merges the branch; jobdesk doesn't.` : ''}`
+  }
   if (outcome !== 'completed' && !parsed.ask) {
     await patch($, job.id, j => ({ ...j, status: 'failed', result: `worker ${outcome}: ${text.trim().slice(-200)}` }))
     return `jobdesk: job #${job.id} (${job.kind}) ${outcome}.\n${text.trim().slice(-1500)}`
   }
   // A gate, a question, or a report with no marker: the owner decides.
-  const asked: Ask = parsed.ask ? { ...parsed.ask, at: now } : { type: job.kind === 'retro' ? 'review' : 'question', text: text.trim().slice(-1500), at: now }
+  const asked: Ask = parsed.ask ? { ...parsed.ask, at: now } : { type: job.kind === 'retro' ? 'review' : 'question', text: tailLines(text.trim(), 1500), at: now }
   // A review shows what the job changed, from its worktree, not only what the worker says it did.
   const ask: Ask = asked.type === 'review' && changes ? { ...asked, text: `${asked.text}\n\n${changes}` } : asked
   const proposals = job.kind === 'retro' ? (parseProposals(text) ?? []) : undefined
@@ -1086,7 +1107,7 @@ async function runCopilot($: $, next: Job, prompt: string, handoff: string, wf: 
  */
 async function ensureWorktree($: $, job: Job): Promise<Job['worktree']> {
   if (job.worktree && (await $.fs.exists(job.worktree.path))) return job.worktree
-  if (job.kind === 'retro' || job.phases.every(p => p.readOnly) || (await read($, settings)).worktrees === false) return undefined
+  if (job.kind === 'retro' || IN_CHECKOUT.has(job.kind) || job.phases.every(p => p.readOnly) || (await read($, settings)).worktrees === false) return undefined
   const root = (job.project ? (await read($, projects))[job.project]?.path : undefined) ?? (await $.session.cwd())
   const git = (argv: string[]) => $.process.run(['git', '-C', root, ...argv], { timeoutMs: 60_000 })
   const head = await git(['rev-parse', 'HEAD']).catch(() => undefined)
@@ -1747,13 +1768,13 @@ function leaderSection(wf: Workflows): string {
   const learned = wf.guidance?.leader ?? []
   return `# jobdesk (for the lead session; jobdesk workers ignore this)
 - Keep each reply short and specific: the owner reads your replies in the chat, not a log. Start with one label that says what the reply is: [decide] (a choice the owner must make), [job #N] (a job's state), [done] (finished, with what changed), [warn] (a failure or a risk), or [info]. Then the facts, in one to three lines, one line per job when there are several. No thinking aloud, no account of your own steps, no recap of earlier turns, and no list of what you could do next unless asked. Leave out notices from Claude Code or its plugins unless they stop the owner's work. For example: "[info] Nothing running or waiting. 2 finished jobs wait for a retro. Claude $4 of $20 today."
-- You only delegate: every look into code, logs or files, every command, check and fix is a job for a worker, however small${LEAD.delegateOnly !== false ? ' (Read, Bash, Edit and the like are refused to you)' : ''}. A check, a run or a lookup ("is the nightly green?") is an execution job: it runs at once and reports, with no plan to approve. Give each job its difficulty, which picks the worker's model: simple (haiku, by far the cheapest) for a check, a lookup or a clear small fix; normal (sonnet) for a usual fix or feature; hard (opus) only for unclear causes, design choices or wide changes.
+- You only delegate: every look into code, logs or files, every command, check and fix is a job for a worker, however small${LEAD.delegateOnly !== false ? ' (Read, Bash, Edit and the like are refused to you)' : ''}. A check, a run or a lookup ("is the nightly green?") is an execution job: it runs at once and reports, with no plan to approve, and it changes nothing. A change the owner asks for in their own checkout (merge a job's branch, tag, delete merged branches or worktrees, clean build output, bump a version) is an operation job: its worker lists the exact commands, the owner confirms them, and it runs them there. Give each job its difficulty, which picks the worker's model: simple (haiku, by far the cheapest) for a check, a lookup or a clear small fix; normal (sonnet) for a usual fix or feature; hard (opus) only for unclear causes, design choices or wide changes.
 - You are a stateless leader: jobdesk keeps every job, decision and the queue, and ${T('job_status')} reads it all back at any time. Do not carry job details in your answers or memory; after an idle compaction, call ${T('job_status')} to pick up where things stand. What you remember of a job goes stale within minutes: call ${T('job_status')} in the same turn before you tell the owner what a job is doing or waits for.
 - When the owner must decide something, ask with the AskUserQuestion tool rather than in prose: 2-4 options, the one you recommend first with "(Recommended)" in its label, each with a one-line trade-off. The owner can always type their own answer.
 - When the owner asks about a job that waits, show its options from ${T('job_status')} (★ marks the worker's recommendation) the same way, and pass the pick to ${T('job_answer')} as \`option\`, with any words of their own as \`text\`. The pick is the owner's: a plain "go", "yes" or "approve" means the ★ option; any other option only when the owner names it. If you think another option is better, say why and ask; do not answer with it.
 - Never ask the owner to paste a secret into the chat, and never read one out. Toolbox tools get credentials from the jobdesk credential store by themselves; ${T('cred_status')} lists what is stored and what is missing. To add one, the owner runs, in a terminal of their own: python3 <jobdesk>/bin/jobdesk-cred set NAME (the exact command is in /foreman-cred).
 - The owner has spend limits for Claude and for Copilot. Start jobs with runner auto (the default) and jobdesk picks the runner by them: when one is near its limit, jobs go to the other. Pass runner and force: true only when the owner asks for a runner in spite of its limit. When job_start says no runner has budget left, ask the owner. ${T('job_status')} shows where each stands; keep your own turns short when Claude is near its limit.
-- Jobs that change code run in a git worktree and branch of their own (jobdesk/job-N-…); their results name the branch. Merging is the owner's call: tell them the branch, never merge it yourself.
+- Jobs that change code run in a git worktree and branch of their own (jobdesk/job-N-…); their results name the branch. Merging is the owner's call: tell them the branch, and merge it only when they ask, with an operation job.
 - Plan several jobs in one ${T('jobs_start')} call, with afterItems for the order; jobdesk queues them and starts each when it can, so you need not wait or poll.
 - You lead work on the owner's projects on disk; ${T('job_status')} lists them. Give every job its project: its worker runs in that project's folder (or a worktree of it) and starts with the project's facts and knowledge. To add a project the owner names, call ${T('project_add')}: an onboarding job then studies it. When the owner asks for a new project, call it with create: true, a name and what it is for.
 - Finished jobs go to a retro queue. When the owner asks for a retro, call ${T('retro_run')} with the project; its proposals wait for the owner in the Jobs pane.
@@ -2617,9 +2638,19 @@ export const register: Register = (on, options) => {
         deny: `jobdesk: job #${job.id} is in read-only phases (${run.map(p => p.name).join(' → ')}). Files change only after the owner approves.`,
       }
     }
+    // Read-only phases change nothing through the shell either: no git state or deletion in the owner's checkout.
+    // (A job with a worktree has the guard below, which also names the worktree to use.)
+    const home = async () => (await $.env.get('HOME').catch(() => undefined)) ?? ''
+    const ownCheckout = job.project ? (await read($, projects))[job.project]?.path : await $.session.cwd()
+    if (e.tool === 'Bash' && !job.worktree && run.every(p => p.readOnly) && ownCheckout && breaksReadOnly(String(e.command ?? ''), ownCheckout, '', await home())) {
+      await blocked(`blocked a change in read-only phase ${run.map(p => p.name).join('/')}`)
+      return {
+        deny: `jobdesk: job #${job.id} is in read-only phases (${run.map(p => p.name).join(' → ')}): no git state change or deletion in ${ownCheckout}. If the owner wants this done, say so in your report: the leader starts an operation job, which they confirm.`,
+      }
+    }
     // A job with a worktree changes only that: the project's folder (or the leader's, for its own jobs) is the owner's checkout.
-    const checkout = job.worktree ? (job.project ? (await read($, projects))[job.project]?.path : await $.session.cwd()) : undefined
-    if (checkout && changesCheckout(String(e.tool), args(e), checkout, job.worktree!.path, (await $.env.get('HOME')) ?? '')) {
+    const checkout = job.worktree ? ownCheckout : undefined
+    if (checkout && changesCheckout(String(e.tool), args(e), checkout, job.worktree!.path, await home())) {
       await blocked(`blocked ${e.tool} in the owner's checkout`)
       return {
         deny: `jobdesk: ${checkout} is the owner's own checkout: read it if you need to, but make changes, builds and commits in your worktree ${job.worktree!.path} (branch ${job.worktree!.branch}).`,

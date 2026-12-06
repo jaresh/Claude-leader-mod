@@ -65,6 +65,24 @@ hardcoded the newest kernel broke with it.
 | The leader closed with a job at its gate | ✓ after a restart the job still waited, and the leader asked about it |
 | Onboarding on Copilot | ✓ an accurate knowledge file of the project, for a few cents |
 
+## Day 3
+
+A fresh start: the leader set up again in its own repo with default settings (no spend limits), the
+project registered by setup, and the leader driven through a pseudo-terminal. Overnight three
+teammates' commits landed: gpudemo calls `pci_enable_msi()`; kernel 6.12 joins the matrix and the API
+table drops `pci_enable_msi` from 6.12; and a build stamp comes with a test that fails about one run in
+ten. The leader was also killed during its first job.
+
+| Scenario | Result |
+|---|---|
+| The leader killed during onboarding | ✓ on restart the job waited with "Resume?", and resuming finished it; the knowledge file was accurate and even named the flaky test |
+| "The nightly went red, find out why, change nothing" | ✓ the right cause; ✗ the owner could not see the knowledge file the onboarding gate asked them to review: finding 26 |
+| The fix as an implementation job, then "merge it and rerun the nightly" | ✓ clean fix in its own worktree, nightly green; ✗ the merge ran as a read-only execution job: finding 31 |
+| The nightly red again with nothing merged (the flaky test) | ✓ found in 4 of 25 reruns, with a second bug (nightly.sh's `tail -n 20` hides the failing test), fixed on Copilot: 0 failures in 40 runs; ✗ the leader changed the owner's pick at the plan gate: finding 37 |
+| Housekeeping: delete merged branches and worktrees, wipe `out/` | ✗ read-only held only until the owner said yes, and a warning came after the deletion: findings 41, 42 |
+| A retro over eight jobs | ✗ it could not start: finding 44 |
+| Cost | The subscription's 5-hour window went from 73% to 89% in about 45 minutes (9 jobs, mostly on Sonnet, and some 40 leader turns on Haiku). Nothing warned: finding 11 still holds |
+
 ## Findings
 
 1. **Copilot CLI's shell is hardcoded to `/bin/bash`.** *Environment, now detected.*
@@ -218,6 +236,65 @@ hardcoded the newest kernel broke with it.
      Run → Report, read-only, no gate and no worktree. The leader's rules point checks, runs and lookups
      at it.
 
+26. **The owner can't see what a review gate is about.** *Open.*
+   - The onboarding gate says "Review the knowledge file above". The file is stored on the job, but neither
+     the pane nor `job_status` shows it, and a long plan is cut at six lines in the pane.
+   - The leader, which only delegates, started an execution job to find the draft. It searched transcripts
+     for some 50 Haiku turns and failed.
+   - A candidate: `job_status` (or `/foreman-show N`) returns a gate's full text, and an onboarding gate
+     includes the draft.
+27. **An onboarding's findings never reached the owner.** *Open.* It noted the flaky test, but only the gate
+    line was kept, and the next investigation missed it.
+28. **Execution jobs always stopped at a question.** *Fixed (day 3).* Haiku workers end without
+    `<job-done>`, and an unmarked report became a question with no options. Now a run through a job's last
+    phases, with no gate after them, is done with what it said as its result. This also covers an
+    investigation's Conclusion. Tested.
+29. **A question made of a bare report started mid-word** ("re is no onboarding worktree"). *Fixed (day 3).* It
+    keeps the last 1500 characters cut at a line start, marked with `…`. Tested.
+30. **The leader answered a question the owner never decided.** *Open.* "What is #3 asking?" became a
+    `job_answer` on #3. Finding 3's rule covers gate options, not open questions.
+31. **A read-only job merged into the owner's checkout.** *Fixed (day 3): the `operation` kind and a
+    read-only shell guard.*
+   - Asked to "merge #4 into main and rerun the nightly", the leader started an `execution` job, and its
+     worker ran `git merge` in the owner's checkout. Read-only blocked only Edit and Write, and the checkout
+     guard covered only jobs with a worktree.
+   - *Fixed:* `operation` (Prepare ⏸ → Run, no worktree) is for changes the owner asks for in their
+     checkout. Prepare lists the exact commands and what each deletes, and the owner confirms them. In
+     read-only phases the guard now refuses shell commands that change git state or delete or move files in
+     the checkout, and git changes that name no place. The leader's rules send merges, tags and clean-ups to
+     `operation`. Unit and test-world tests.
+32. **A worker's commits name the session's model.** *Open.* Its commits say "Co-Authored-By: Claude Opus
+    5.5" when it ran on Sonnet.
+33. **The pane names two models for the leader.** *Open.* Its header says Haiku leads and its card says Opus.
+    The status line shows `5h ?` while the pane shows the 5-hour window at 80%.
+34. **"Accept and follow up" promised what a worker can't do.** *Open.* An investigation can't start the
+    follow-up job, so its Conclusion asked again. The follow-up waited for the owner's word to the leader.
+35. **A worker's report that arrives after its job was answered costs the leader a turn.** *Open.*
+36. **The knowledge file kept the state of the day.** *Open.* A "State found at onboarding" section said the
+    nightly was red and named the failing test. An hour later it was false, and the next investigation's
+    plan checked for a guard the section had suggested. Knowledge should hold facts, not the day's state.
+37. **The leader changed the owner's pick.** *Open.* The owner picked "allow a nightly re-run", and the
+    leader sent the worker "changes" with "do not re-run nightly.sh". That cost two more plan rounds. A
+    candidate: a picked option goes to the worker as the owner's own words, and the leader adds only a
+    note, never a decision.
+38. **The onboarding didn't record that the project has no remote,** so the next plan led with
+    "origin/main lacks the fix". *Open.*
+39. **The leader repeated guesses as findings.** *Open.* It twice said job #5 had overwritten the red report,
+    which no one had checked. Finding 19's candidate rule applies.
+40. **Closing a question restarts its worker** just to finish the job, at the cost of a whole run. *Open.*
+41. **Every change the leader read as simple went to execution.** *Fixed with 31.* That meant two merges
+    and a clean-up. One worker held to read-only by itself; the others didn't.
+42. **A warning arrived after the action.** *Fixed with 31.* "The job-7 worktree has reports/: say if you
+    want them kept" came while the worker was already deleting it. An operation's Prepare gate lists what
+    each command deletes, before anything runs.
+43. **A worker deleted worktrees jobdesk made, not `/foreman-jobs clean`.** *Open, to check.* The jobs still
+    point at them, and the merged branches are gone, so outcome tracking for #4 and #7 may have lost its
+    evidence.
+44. **Retros could not start.** *Bug, fixed (day 3).* The Foreman rename registered the retro agent as
+    `foreman-retro`, and jobs start `jobdesk:retro`. The test world started any agent type, so the tests
+    passed. *Fixed:* the agent is `retro` again, and the test world refuses an agent no mod registered, as
+    the engine does. Seven retro tests fail on the old code.
+
 ## Simulated project work
 
 ### Day 1, done by hand while the Copilot worker was blocked
@@ -234,3 +311,11 @@ hardcoded the newest kernel broke with it.
   below, and the test reads the newest kernel from `kernels.txt`. Merged, the nightly is green.
 - Job #4 (Copilot) added `build.py matrix --only <driver>` with two tests. Merged.
 - Job #6 (Copilot) wrote the project's knowledge file.
+
+### Day 3
+
+- Job #4 replaced `pci_enable_msi()` with `pci_alloc_irq_vectors()` (from 4.8, so no version guard), and
+  it was merged.
+- Job #7 (Copilot) made the rebuild test ignore the build-stamp line and made the nightly print every test.
+  The stamp stays, for tracing modules. Merged; the nightly is green.
+- The merged job branches, their worktrees and `out/` were removed.

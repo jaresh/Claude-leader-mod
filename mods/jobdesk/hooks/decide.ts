@@ -365,3 +365,11 @@ export function parseReport(text: string): { ask?: { type: AskType; text: string
   if (done) return { done: (done[1] ?? '').trim(), learned }
   return { learned }
 }
+
+/** The last `max` characters of a text, cut at a line start so it never opens mid-word; '…' marks the cut. */
+export function tailLines(text: string, max: number): string {
+  if (text.length <= max) return text
+  const tail = text.slice(-max)
+  const at = tail.indexOf('\n')
+  return `…\n${at >= 0 && at < tail.length - 1 ? tail.slice(at + 1) : tail}`
+}
