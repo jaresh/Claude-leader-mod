@@ -341,9 +341,11 @@ test('finished jobs queue for a retro; the owner accepts proposals and they chan
   await ui.press({ key: 'prop-3-p3' })
   await ui.press({ key: 'apply-3' })
 
-  expect(writes).toHaveLength(1)
-  expect(writes[0]!.path).toBe('/repo/local/workflows.json')
-  const wf = JSON.parse(writes[0]!.text)
+  // The session also writes the leader's rules for the launcher; this test is about the workflows file alone.
+  const saved = writes.filter(w => w.path.endsWith('/local/workflows.json'))
+  expect(saved).toHaveLength(1)
+  expect(saved[0]!.path).toBe('/repo/local/workflows.json')
+  const wf = JSON.parse(saved[0]!.text)
   expect(wf.kinds.implementation.phases.map((p: { name: string }) => p.name)).toEqual(['Plan', 'Test first', 'Implement', 'Review'])
   expect(wf.guidance.leader).toEqual(['Give each job one change.'])
   expect(wf.guidance.worker).toBeUndefined()
@@ -354,13 +356,41 @@ test('finished jobs queue for a retro; the owner accepts proposals and they chan
   // New jobs of the kind follow the new phases; the leader's prompt carries the new rule.
   await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'implementation', title: 'Add --words', task: 'A third flag.' })
   expect(spawns.at(-1)!.prompt).toContain('Plan ⏸(plan-approval) → Test first → Implement → Review ⏸(review)')
-  const composed = await $.prompt.compose({ model: 'opus', promptModel: 'opus', surfaces: ['terminal'], tools: [], outputStyle: null, traits: [] })
-  expect(composed.sections.at(-1)?.text).toContain('Give each job one change.')
-  expect(composed.sections.at(-1)?.text).toContain('AskUserQuestion')
+  // The rules ./leader appends: rewritten when a retro changes them, so the next start carries the new rule.
+  const guidance = writes.filter(w => w.path === '/repo/local/leader-guidance.md').at(-1)!.text
+  expect(guidance).toContain('Give each job one change.')
+  expect(guidance).toContain('AskUserQuestion')
   // Two things a small leader got wrong in a real run: describing a job from memory, and answering a gate with an option the owner never picked.
-  expect(composed.sections.at(-1)?.text).toContain('call mcp__jobdesk__job_status in the same turn before you tell the owner what a job is doing')
-  expect(composed.sections.at(-1)?.text).toContain('a plain "go", "yes" or "approve" means the ★ option; any other option only when the owner names it')
+  expect(guidance).toContain('call mcp__jobdesk__job_status in the same turn before you tell the owner what a job is doing')
+  expect(guidance).toContain('a plain "go", "yes" or "approve" means the ★ option; any other option only when the owner names it')
+  // The chat stays readable: each reply opens with a label, and facts come first.
+  expect(guidance).toContain('Start with one label that says what the reply is')
+  // No prompt.compose hook: it was passed over beside a built-in, and its notice only confused the leader.
+  const composed = await $.prompt.compose({ model: 'opus', promptModel: 'opus', surfaces: ['terminal'], tools: [], outputStyle: null, traits: [] })
+  expect(composed.sections.some(sec => sec.id === 'jobdesk:leader')).toBe(false)
   await ui.unmount()
+})
+
+test('the leader rules are written for the launcher; a jobdesk tool call is one quiet line in the chat', async ($, on) => {
+  const { writes } = world(on)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  // ./leader appends this file at its next start: the rules reach the leader whatever the prompt hooks do.
+  const rules = writes.find(w => w.path.endsWith('/local/leader-guidance.md'))
+  expect(rules?.text).toContain('# jobdesk (for the lead session')
+  expect(rules?.text).toContain('Start with one label that says what the reply is')
+  const row = await $.ui.mount({
+    plugin: 'jobdesk',
+    surface: 'terminal',
+    component: 'ToolUse',
+    props: { tool_use_id: 't1', tool: 'mcp__jobdesk__job_status', input: {}, isRunning: false, isErrored: false, isInterrupted: false, isExpanded: false },
+  })
+  expect(await row.find({ type: 'Text', text: /job status ✓/ })).toBeDefined()
+  await row.unmount()
+  // Its result is the leader's to sum up: left out of the chat, unless it is an error.
+  const result = { plugin: 'jobdesk', surface: 'terminal', component: 'ToolResult' } as const
+  const quiet = await $.ui.mount({ ...result, props: { tool_use_id: 't1', tool: 'mcp__jobdesk__job_status', output: 'Projects: app', isErrored: false, isExpanded: false } })
+  expect(await quiet.find({ type: 'Text' })).toBeUndefined()
+  await quiet.unmount()
 })
 
 test('the toolbox: core and your own layers; workers get read tools; a retro turns a repeated operation into a tool', async ($, on) => {
@@ -1097,7 +1127,7 @@ test('adding a project: a scan, then an onboarding job whose knowledge file is s
     '/work/shop/README.md': '# shop\n\nA web shop for teas.\n',
   })
   await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
-  const added = String((await $.command.run({ command: 'project', args: 'add /work/shop' })).text)
+  const added = String((await $.command.run({ command: 'projects', args: 'add /work/shop' })).text)
   // (The test's git answers every command with "ran …", which the scan reads as the branch.)
   expect(added).toContain('Project shop added (/work/shop). Scan: JavaScript · test: npm test · branch ')
   expect(added).toContain('started')
@@ -1116,9 +1146,9 @@ test('adding a project: a scan, then an onboarding job whose knowledge file is s
   await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'investigation', title: 'Q', task: 'q', project: 'shop', runner: 'claude' })
   expect(spawns.at(-1)!.prompt).toContain('Teas are in src/catalog.')
   // Refused: a relative path, a folder that is not there, the same folder twice.
-  expect(String((await $.command.run({ command: 'project', args: 'add work/shop' })).text)).toContain('absolute path')
-  expect(String((await $.command.run({ command: 'project', args: 'add /work/none' })).text)).toBe('There is no folder /work/none.')
-  expect(String((await $.command.run({ command: 'project', args: 'add /work/shop other' })).text)).toBe('/work/shop is already the project shop.')
+  expect(String((await $.command.run({ command: 'projects', args: 'add work/shop' })).text)).toContain('absolute path')
+  expect(String((await $.command.run({ command: 'projects', args: 'add /work/none' })).text)).toBe('There is no folder /work/none.')
+  expect(String((await $.command.run({ command: 'projects', args: 'add /work/shop other' })).text)).toBe('/work/shop is already the project shop.')
 })
 
 test('a project added by setup is onboarded when the leader starts', async ($, on) => {
@@ -1180,10 +1210,10 @@ test("knowledge that went stale is flagged with a refresh the owner may start; t
   const { spawns, writes } = world(on, appProject({ knowledgeAt: 'abc1234' }), { run: movedOn })
   await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
   const status = String((await $.tool.call({ tool: 'mcp__jobdesk__job_status' })).result)
-  expect(status).toContain('app (/work/app, Go; knowledge stale: billing changed in 3 commits since it was written, /project refresh app)')
+  expect(status).toContain('app (/work/app, Go; knowledge stale: billing changed in 3 commits since it was written, /projects refresh app)')
   // Nothing runs by itself: the refresh waits for the owner.
   expect(spawns).toHaveLength(0)
-  await $.command.run({ command: 'project', args: 'refresh app' })
+  await $.command.run({ command: 'projects', args: 'refresh app' })
   expect(spawns[0]!.prompt).toContain('Refresh what the leader knows about the project app')
   expect(spawns[0]!.prompt).toContain('written at commit abc1234')
   expect(spawns[0]!.prompt).toContain('Invoices live in billing/.')
@@ -1193,7 +1223,7 @@ test("knowledge that went stale is flagged with a refresh the owner may start; t
   expect(JSON.parse(writes.filter(w => w.path === '/repo/projects/app/project.json').at(-1)!.text).knowledgeAt).toBe('def5678')
   expect(String((await $.tool.call({ tool: 'mcp__jobdesk__job_status' })).result)).toContain('app (/work/app, Go; knowledge ready)')
   // A project with no knowledge file has nothing to refresh.
-  expect(String((await $.command.run({ command: 'project', args: 'refresh nope' })).text)).toBe('There is no project nope.')
+  expect(String((await $.command.run({ command: 'projects', args: 'refresh nope' })).text)).toBe('There is no project nope.')
 })
 
 test('a proven playbook is offered to the worker and runs a tier down; sent back, the job goes back up, and the failure is counted', async ($, on) => {
@@ -1267,8 +1297,8 @@ test('a new project on request: a git repository in repos/, registered at once, 
   await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'investigation', title: 'Plan it', task: 'x', project: 'billing', runner: 'claude' })
   expect((spawns[0] as { cwd?: string }).cwd).toBe('/repo/repos/billing')
   // The same from the prompt line; refused: a name taken, a bad name, no path and no create.
-  expect(String((await $.command.run({ command: 'project', args: 'new billing again' })).text)).toBe('There is a project billing already.')
-  expect(String((await $.command.run({ command: 'project', args: 'new Bad_Name' })).text)).toContain('is not a project name')
+  expect(String((await $.command.run({ command: 'projects', args: 'new billing again' })).text)).toBe('There is a project billing already.')
+  expect(String((await $.command.run({ command: 'projects', args: 'new Bad_Name' })).text)).toContain('is not a project name')
   expect(String((await $.tool.call({ tool: 'mcp__jobdesk__project_add', name: 'x' })).result)).toContain('or create: true with a name')
 })
 

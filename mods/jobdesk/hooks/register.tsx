@@ -446,7 +446,7 @@ async function addProject($: $, path: string, name?: string, onboard = true): Pr
   await addLog($, 'leader', `+ project ${chosen}: ${clean}`)
   await afterProjectsChanged($)
   const facts = [p.language, ...Object.entries(p.commands ?? {}).map(([k, v]) => `${k}: ${v}`), p.branch && `branch ${p.branch}`].filter(Boolean).join(' · ')
-  const started = onboard ? await startOnboarding($, chosen) : 'No onboarding job: /project onboard ' + chosen + ' starts one.'
+  const started = onboard ? await startOnboarding($, chosen) : 'No onboarding job: /projects onboard ' + chosen + ' starts one.'
   return `Project ${chosen} added (${clean}). Scan: ${facts || 'nothing recognised'}.\n${started}`
 }
 
@@ -483,7 +483,7 @@ async function startOnboarding($: $, name: string, refresh = false): Promise<str
   const p = (await read($, projects))[name]
   if (!p) return `There is no project ${name}.`
   if (p.missing) return `The project ${name}'s folder ${p.path} is not there.`
-  if (refresh && !p.knowledge) return `${name} has no knowledge file to refresh: /project onboard ${name} writes one.`
+  if (refresh && !p.knowledge) return `${name} has no knowledge file to refresh: /projects onboard ${name} writes one.`
   const made = await queueJob($, { kind: 'onboarding', title: `${refresh ? 'Refresh' : 'Learn'} ${name}`, task: onboardingTask(p, refresh), project: name })
   if (made.id !== undefined && !refresh) await saveProject($, { ...p, onboarding: 'started' })
   return made.text
@@ -522,7 +522,7 @@ async function checkKnowledge($: $): Promise<void> {
     if (stale === p.stale) continue
     await update($, projects, all => (all[p.name] ? { ...all, [p.name]: { ...all[p.name]!, stale } } : all))
     if (stale) {
-      await addLog($, 'note', `⚠ ${p.name}: knowledge may be stale (${stale}). /project refresh ${p.name} starts a refresh job.`)
+      await addLog($, 'note', `⚠ ${p.name}: knowledge may be stale (${stale}). /projects refresh ${p.name} starts a refresh job.`)
       $.ui.toast(`⚠ ${p.name}: knowledge may be stale`)
     }
   }
@@ -830,7 +830,7 @@ async function projectsLine($: $): Promise<string> {
   const all = Object.values(await read($, projects))
   if (all.length === 0) return 'Projects: none yet (project_add adds one).'
   // As doctor says it: the knowledge file decides, not what onboarding last reported.
-  const state = (p: Project) => (p.missing ? 'folder missing' : p.knowledge ? (p.stale ? `knowledge stale: ${p.stale}, /project refresh ${p.name}` : 'knowledge ready') : p.onboarding === 'started' ? 'onboarding' : 'no knowledge yet')
+  const state = (p: Project) => (p.missing ? 'folder missing' : p.knowledge ? (p.stale ? `knowledge stale: ${p.stale}, /projects refresh ${p.name}` : 'knowledge ready') : p.onboarding === 'started' ? 'onboarding' : 'no knowledge yet')
   return `Projects: ${all.map(p => `${p.name} (${p.path}${p.language ? `, ${p.language}` : ''}; ${state(p)})`).join(' · ')}`
 }
 
@@ -1472,6 +1472,7 @@ async function applyRetro($: $, job: Job, note: string): Promise<string> {
       if (!p || leaderNext) {
         await $.fs.write(`${await $.session.cwd()}/${WF_FILE}`, `${JSON.stringify(leaderNext ?? next, null, 2)}\n`)
         written.unshift(WF_FILE)
+        await saveLeaderGuidance($, leaderNext ?? next)
       }
     } catch (error) {
       return `Could not write ${written.length ? 'all files' : WF_FILE}: ${String(error)}.${written.length ? ` Written: ${written.join(', ')}.` : ''} The retro still waits.`
@@ -1682,9 +1683,17 @@ async function registerStartTool($: $): Promise<void> {
 }
 
 /** The leader's own rules, added to its system prompt with what retros taught it. */
+// ./leader appends this file to the leader's system prompt at its next start. A prompt.compose hook of this mod is
+// passed over beside the built-in cc-plugin-sec-default, a guard this mod does not try to get past; the launcher's
+// --append-system-prompt is the owner's own way in. Written at each start and whenever a retro changes the leader's rules.
+async function saveLeaderGuidance($: $, wf: Workflows): Promise<void> {
+  await $.fs.write(`${await $.session.cwd()}/${LOCAL}/leader-guidance.md`, leaderSection(wf)).catch(() => undefined)
+}
+
 function leaderSection(wf: Workflows): string {
   const learned = wf.guidance?.leader ?? []
   return `# jobdesk (for the lead session; jobdesk workers ignore this)
+- Keep each reply short and specific: the owner reads your replies in the chat, not a log. Start with one label that says what the reply is: [decide] (a choice the owner must make), [job #N] (a job's state), [done] (finished, with what changed), [warn] (a failure or a risk), or [info]. Then the facts, in one to three lines, one line per job when there are several. No thinking aloud, no account of your own steps, no recap of earlier turns, and no list of what you could do next unless asked. Leave out notices from Claude Code or its plugins unless they stop the owner's work. For example: "[info] Nothing running or waiting. 2 finished jobs wait for a retro. Claude $4 of $20 today."
 - You are a stateless leader: jobdesk keeps every job, decision and the queue, and ${T('job_status')} reads it all back at any time. Do not carry job details in your answers or memory; after an idle compaction, call ${T('job_status')} to pick up where things stand. What you remember of a job goes stale within minutes: call ${T('job_status')} in the same turn before you tell the owner what a job is doing or waits for.
 - When the owner must decide something, ask with the AskUserQuestion tool rather than in prose: 2-4 options, the one you recommend first with "(Recommended)" in its label, each with a one-line trade-off. The owner can always type their own answer.
 - When the owner asks about a job that waits, show its options from ${T('job_status')} (★ marks the worker's recommendation) the same way, and pass the pick to ${T('job_answer')} as \`option\`, with any words of their own as \`text\`. The pick is the owner's: a plain "go", "yes" or "approve" means the ★ option; any other option only when the owner names it. If you think another option is better, say why and ask; do not answer with it.
@@ -1925,7 +1934,7 @@ async function doctor($: $): Promise<string> {
   ok(`parallel jobs: claude ${slotsFor('claude', b.slots)}, copilot ${slotsFor('copilot', b.slots)} · worktrees ${b.worktrees === false ? 'off' : 'on'}`)
   for (const p of Object.values(await read($, projects))) {
     if (p.missing) bad(`project ${p.name}: its folder ${p.path} is not there`)
-    else if (!p.knowledge) warn(`project ${p.name}: no knowledge file yet (/project onboard ${p.name})`)
+    else if (!p.knowledge) warn(`project ${p.name}: no knowledge file yet (/projects onboard ${p.name})`)
     else ok(`project ${p.name}: ${p.path}${p.language ? ` · ${p.language}` : ''} · knowledge ${p.knowledge.split('\n').length} lines`)
   }
   ok(`leader: ${LEAD.model || "the session's model"}${LEAD.effort ? `, ${LEAD.effort} effort` : ''}${LEAD.compactAt ? `, compacted at ${k(LEAD.compactAt)} tokens` : ''}${LEAD.idleMinutes ? ` and after ${LEAD.idleMinutes}m idle` : ''} (leader in config.json)`)
@@ -2015,6 +2024,7 @@ export const register: Register = (on, options) => {
     await loadToolbox($)
     await loadCreds($)
     await loadSettings($)
+    await saveLeaderGuidance($, await read($, workflows))
     // The config is re-read every minute: a changed limit applies without a reload.
     $.clock.every(60_000, () => void loadSettings($).catch(() => undefined))
     // What became of finished jobs' branches: checked now, then hourly while a job is still watched.
@@ -2090,7 +2100,7 @@ export const register: Register = (on, options) => {
         },
       },
     })
-    await $.command.register({ name: 'project', description: 'Projects: /project (list), /project add <path or git URL> [name], /project new <name> [what it is for], /project scan <name>, /project onboard <name>, /project refresh <name>, /project remove <name>' })
+    await $.command.register({ name: 'projects', description: 'Projects: /projects (list), /projects add <path or git URL> [name], /projects new <name> [what it is for], /projects scan <name>, /projects onboard <name>, /projects refresh <name>, /projects remove <name>' })
     await $.command.register({ name: 'jobdesk', description: 'Set up and check jobdesk: /jobdesk init writes your config, /jobdesk doctor checks tools, Copilot, credentials and limits, /jobdesk digest shows the day' })
     await $.command.register({ name: 'jobs', description: 'Open the Jobs pane; /jobs clean removes the worktrees of ended jobs (their branches stay)' })
     await $.command.register({ name: 'gates', description: 'Auto-gates: gates jobdesk approves by itself. /gates lists them, /gates off N removes one' })
@@ -2173,12 +2183,7 @@ export const register: Register = (on, options) => {
   on('agent.offer', { agent: WORKER }, () => ({ isOffered: false })).catch(() => ({ isOffered: false }))
   on('agent.offer', { agent: RETRO }, () => ({ isOffered: false })).catch(() => ({ isOffered: false }))
 
-  on('prompt.compose', async ($, e, next) => {
-    const composed = await next(e)
-    if (e.traits.includes('bare')) return composed
-    const wf = await read($, workflows)
-    return { sections: [...composed.sections, { id: 'jobdesk:leader', text: leaderSection(wf), scope: 'session' as const }] }
-  })
+  // No prompt.compose hook: the leader's rules ride in local/leader-guidance.md, which ./leader appends (saveLeaderGuidance).
 
   on('command.run', { command: 'jobdesk' }, async ($, e) => {
     const sub = String(e.args ?? '').trim()
@@ -2188,12 +2193,12 @@ export const register: Register = (on, options) => {
     return { text: 'Usage: /jobdesk init (write your config) · /jobdesk doctor (check the setup) · /jobdesk digest (the day so far)' }
   })
 
-  on('command.run', { command: 'project' }, async ($, e) => {
+  on('command.run', { command: 'projects' }, async ($, e) => {
     const [sub = '', ...rest] = String(e.args ?? '').trim().split(/\s+/).filter(Boolean)
     const name = rest[0] ?? ''
     const all = await read($, projects)
-    if (sub === 'add') return { text: rest[0] ? await addProject($, rest[0], rest[1]) : 'Usage: /project add <absolute path or git URL> [name]' }
-    if (sub === 'new') return { text: rest[0] ? await createProject($, rest[0], rest.slice(1).join(' ')) : 'Usage: /project new <name> [what it is for]' }
+    if (sub === 'add') return { text: rest[0] ? await addProject($, rest[0], rest[1]) : 'Usage: /projects add <absolute path or git URL> [name]' }
+    if (sub === 'new') return { text: rest[0] ? await createProject($, rest[0], rest.slice(1).join(' ')) : 'Usage: /projects new <name> [what it is for]' }
     if (sub === 'onboard') return { text: await startOnboarding($, name) }
     if (sub === 'refresh') return { text: await startOnboarding($, name, true) }
     if (sub === 'scan') {
@@ -2218,7 +2223,7 @@ export const register: Register = (on, options) => {
     return {
       text: list.length
         ? `${await projectsLine($)}\n\n${list.map(p => `${p.name}: ${p.path}\n  ${p.about ?? '(no summary)'}\n  ${Object.entries(p.commands ?? {}).map(([k, v]) => `${k}: ${v}`).join(' · ') || 'no commands found'}${p.branch ? ` · branch ${p.branch}` : ''}\n  knowledge: ${p.knowledge ? `${p.knowledge.split('\n').length} lines` : 'none yet'} · projects/${p.name}/`).join('\n')}`
-        : 'No projects yet. /project add <absolute path> adds one.',
+        : 'No projects yet. /projects add <absolute path> adds one.',
     }
   })
 
@@ -2593,6 +2598,22 @@ export const register: Register = (on, options) => {
         <Text dimColor> · answer in the Jobs pane, or tell me</Text>
       </Box>
     )
+  })
+
+  // A jobdesk tool call draws as one quiet line in the chat; ctrl+o shows the whole row, and other tools keep theirs.
+  on('ui.render', { component: 'ToolUse' }, async ($, e, next) => {
+    const { tool, isRunning, isErrored, isExpanded } = e.props
+    if (!tool.startsWith('mcp__jobdesk__') || isExpanded) return next(e)
+    const { Text } = $.ui.resolve(e)
+    const name = tool.slice('mcp__jobdesk__'.length).replace(/_/g, ' ')
+    return <Text dimColor>{`◦ ${name}${isRunning ? ' …' : isErrored ? ' ✗' : ' ✓'}`}</Text>
+  })
+  // Its result is for the leader to read and sum up: the chat leaves it out, but an error stays, and ctrl+o shows all.
+  on('ui.render', { component: 'ToolResult' }, async ($, e, next) => {
+    const { tool, isErrored, isExpanded } = e.props
+    if (!tool.startsWith('mcp__jobdesk__') || isErrored || isExpanded) return next(e)
+    const { Box } = $.ui.resolve(e)
+    return <Box />
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
