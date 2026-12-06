@@ -3,7 +3,7 @@
 
 import { expect, test } from 'claude-code/testing'
 
-import { applyKnowledge, fitKnowledge, LEARNED_MAX, aboutOf, isProjectName, knowledgeOf, mergeWorkflows, pathsIn, STALE_COMMITS, staleOf, onboardingTask, parseProject, projectJson, projectName, projectSection, scanFacts, toolPrefix, withFacts } from './hooks/projects'
+import { applyKnowledge, changesCheckout, learnedFacts, fitKnowledge, LEARNED_MAX, aboutOf, isProjectName, knowledgeOf, mergeWorkflows, pathsIn, STALE_COMMITS, staleOf, onboardingTask, parseProject, projectJson, projectName, projectSection, scanFacts, toolPrefix, withFacts } from './hooks/projects'
 
 const scan = (files: Record<string, string>) => scanFacts(Object.keys(files), n => files[n])
 
@@ -160,4 +160,25 @@ test('a refresh job starts from the knowledge file as it stands; the commit it w
   expect([json.knowledgeAt, 'stale' in json, 'knowledge' in json]).toEqual(['abc1234', false, false])
   expect(parseProject('app', projectJson(p))!.knowledgeAt).toBe('abc1234')
   expect(parseProject('app', JSON.stringify({ path: '/work/app', knowledgeAt: 'not a commit; rm -rf' }))!.knowledgeAt).toBeUndefined()
+})
+
+test("a worker with a worktree may read the owner's checkout, never change it", () => {
+  const at = (tool: string, input: Record<string, unknown>) => changesCheckout(tool, input, '/home/me/app', '/lead/local/worktrees/app-job-1', '/home/me')
+  // What a real worker did: it went to the project's folder, made a branch there and wrote files.
+  expect(at('Bash', { command: 'cd /home/me/app && git switch -c fix/nightly' })).toBe(true)
+  expect(at('Bash', { command: "cd ~/app && python3 - <<'EOF'\nopen('a.c', 'w')\nEOF" })).toBe(true)
+  expect(at('Edit', { file_path: '/home/me/app/src/a.c' })).toBe(true)
+  // Reading it is fine: a report git ignores is only there.
+  expect(at('Bash', { command: 'cd /home/me/app && git status && cat reports/nightly.md 2>/dev/null' })).toBe(false)
+  expect(at('Edit', { file_path: '/lead/local/worktrees/app-job-1/src/a.c' })).toBe(false)
+  expect(at('Bash', { command: 'cd /lead/local/worktrees/app-job-1 && git commit -am fix' })).toBe(false)
+  expect(at('Bash', { command: 'cd /home/me/app-old && git switch main' })).toBe(false)
+  // The leader's own folder holds its worktrees: those are not the checkout.
+  expect(changesCheckout('Bash', { command: 'cd /repo/local/worktrees/repo-job-1 && git commit -am x' }, '/repo', '/repo/local/worktrees/repo-job-1')).toBe(false)
+  expect(changesCheckout('Bash', { command: 'cd /repo && git commit -am x' }, '/repo', '/repo/local/worktrees/repo-job-1')).toBe(true)
+})
+
+test('the facts under Learned are read back, and none from a file without the heading', () => {
+  expect(learnedFacts('# app\nIt bills.\n\n## Learned\n- Prices are in billing/\n- No headers here\n\n## Later\n- not a fact\n')).toEqual(['Prices are in billing/', 'No headers here'])
+  expect(learnedFacts('# app\n- a list item, not a learned fact\n')).toEqual([])
 })

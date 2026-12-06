@@ -286,3 +286,35 @@ export function staleOf(knowledge: string, since: { commits: number; changed: st
   if (since.commits >= STALE_COMMITS) return `${commits} since it was written`
   return undefined
 }
+
+/** What changes files or git state, in a shell command. */
+const MUTATES = /\bgit\s+(switch|checkout|commit|reset|stash|merge|rebase|add|rm|mv|restore|cherry-pick|apply|clean|pull|am|tag)\b|\bgit\s+branch\s+-[dDmMfc]|\bsed\s+-i|\btee\b|\b(mv|rm|cp|touch|mkdir|patch|truncate)\s|(^|[^0-9&>])>{1,2}\s*(?!&|\/dev\/null)|<</
+
+/**
+ * Whether a worker's tool call would change the owner's own checkout while its job has a worktree: an edit of a
+ * file in it, or a shell command that names it and changes files or git state. Reading the checkout is fine: it
+ * holds what a worktree lacks, such as the files git ignores. The worktree may sit inside the checkout (the
+ * leader's own folder), so its path never counts as the checkout's.
+ */
+export function changesCheckout(tool: string, input: Record<string, unknown>, checkout: string, worktree: string, home = ''): boolean {
+  const spellings = [checkout, ...(home && checkout.startsWith(`${home}/`) ? [`~${checkout.slice(home.length)}`] : [])]
+  const named = (text: string) => {
+    const rest = text.split(worktree).join('')
+    return spellings.some(p => new RegExp(`${p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?=[/\\s'"\`;&|)]|$)`).test(rest))
+  }
+  if (tool === 'Edit' || tool === 'Write' || tool === 'NotebookEdit') return named(String(input.file_path ?? input.notebook_path ?? ''))
+  if (tool === 'Bash') {
+    const command = String(input.command ?? '')
+    return MUTATES.test(command) && named(command)
+  }
+  return false
+}
+
+/** The facts under a knowledge file's Learned heading, which retros added: kept when an onboarding rewrites the file. */
+export function learnedFacts(md: string): string[] {
+  const lines = md.split('\n')
+  const at = lines.indexOf(LEARNED)
+  const facts: string[] = []
+  for (let i = at + 1; at >= 0 && i < lines.length && !lines[i]!.startsWith('## '); i++) if (lines[i]!.startsWith('- ')) facts.push(lines[i]!.slice(2))
+  return facts
+}

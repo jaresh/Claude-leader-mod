@@ -13,8 +13,8 @@
     "copilotModel": {
       "type": "string",
       "title": "Copilot model",
-      "description": "The model Copilot jobs run on unless the leader names one",
-      "default": "claude-sonnet-4.5"
+      "description": "The model Copilot jobs run on unless the leader names one; auto lets Copilot pick one your plan offers",
+      "default": "auto"
     },
     "leaderModel": {
       "type": "string",

@@ -7,11 +7,11 @@ import type { Ledger, Runner } from './budget'
 import { hostOf, mayUse, redact, touchesStore } from './credentials'
 import { leadSettings } from './leader'
 import type { LeadSettings } from './leader'
-import { applyKnowledge, COMMIT, LEARNED_MAX, isProjectName, knowledgeOf, mergeWorkflows, onboardingTask, parseProject, projectJson, projectName, PROJECTS_DIR, projectSection, scanFacts, staleOf, toolPrefix, withFacts } from './projects'
+import { applyKnowledge, changesCheckout, COMMIT, learnedFacts, LEARNED_MAX, isProjectName, knowledgeOf, mergeWorkflows, onboardingTask, parseProject, projectJson, projectName, PROJECTS_DIR, projectSection, scanFacts, staleOf, toolPrefix, withFacts } from './projects'
 import { describeOutcome, firstPr, outcomeOf, WATCH_FOR } from './outcome'
 import type { BranchFacts } from './outcome'
 import { busy, parseSlots, readiness, slotsFor } from './queue'
-import { bridgeConfig, COPILOT_PROTOCOL, copilotArgv, copilotEnv, phaseLine, sessionUuid } from './copilot'
+import { bridgeConfig, COPILOT_PROTOCOL, copilotArgv, copilotEnv, modelRefused, phaseLine, sessionUuid, shellFailedReport, shellFailures } from './copilot'
 import { counted, endVerdict, outcomeVerdict, playbookLine, playbookSection, proven, statsKey } from './playbooks'
 import { afterGate, applyProposals, autoGateFor, chain, choices, gateStats, parseProposals, parseReport, parseSchedule, phaseNow, pickOf, proposalLine, recordOf, retrosDue, segment, tierDown } from './decide'
 import { countOp, mergeLayers, missingEnv, parseToolFile, repeatedOps, schemaOf, TOOL_PREFIX, toolArgv, upsertTool } from './toolbox'
@@ -74,7 +74,16 @@ const projects = atom({ plugin: 'jobdesk', key: 'projects' } as const, {} as Rec
  *   compactAt    compact right after a turn that leaves this much context (0 = never)
  *   idleMinutes  compact after this long idle (0 = never), once it holds idleMinTokens
  */
-const LEAD_DEFAULTS: LeadSettings = { model: 'claude-haiku-5-5', compactAt: 140_000, idleMinutes: 5, idleMinTokens: 40_000 }
+// compactAt stays under 100k: Haiku 5.5 prices a prompt over 100,000 tokens at five times its rate.
+const LEAD_DEFAULTS: LeadSettings = { model: 'claude-haiku-5-5', compactAt: 90_000, idleMinutes: 5, idleMinTokens: 40_000, delegateOnly: true }
+
+/** A Claude worker's model by the job's difficulty, which the leader judges. Per MTok in/out: haiku $0.10/$0.50, sonnet $2/$10, opus $4/$20. */
+export const DIFFICULTY_MODEL = { simple: 'haiku', normal: 'sonnet', hard: 'opus' } as const
+export type Difficulty = keyof typeof DIFFICULTY_MODEL
+const difficultyOf = (v: unknown): Difficulty | undefined => (v === 'simple' || v === 'normal' || v === 'hard' ? v : undefined)
+
+/** The tools that do the work: the leader leaves them to workers. */
+const HANDS_ON = new Set(['Bash', 'Read', 'Edit', 'Write', 'NotebookEdit', 'Grep', 'Glob'])
 const LEAD: LeadSettings = { ...LEAD_DEFAULTS }
 
 /** A request over this much context, which compaction should have prevented, goes to the session's own model. */
@@ -118,6 +127,14 @@ const KINDS: Record<KindName, Kind> = {
       { name: 'Verify' },
       { name: 'Reply', gate: 'review' },
       { name: 'Done' },
+    ],
+  },
+  // A check, a run or a lookup: nothing to plan and nothing to approve, so no gate; read-only, so no worktree.
+  execution: {
+    about: 'carry out one simple, clearly stated task and report the result: run a check, the tests or a build, look something up; changes nothing, waits for no approval',
+    phases: [
+      { name: 'Run', readOnly: true },
+      { name: 'Report', readOnly: true },
     ],
   },
 }
@@ -240,8 +257,12 @@ function firstPrompt(job: Job, wf: Workflows, tb?: Toolbox, named?: (tool: strin
   // The parts every job of a kind on a project shares come first and the job's own last, so the prompt cache serves the start.
   const shared = `${tb ? toolList(tb, named, job.project) : ''}${lessons(job, wf)}${project ? `\n\n${projectSection(project)}` : ''}`.trim()
   const pb = job.playbook ? (wf.playbooks ?? []).find(p => p.name === job.playbook!.name) : undefined
+  // A real worker read "Project X, at <path>" and worked there, in the owner's checkout: name its own place plainly.
+  const where = job.worktree
+    ? `\nWhere you work: ${job.worktree.path}, a git worktree on your own branch ${job.worktree.branch}. Read, edit, build, test and commit there.${project ? ` ${project.path} is the owner's own checkout: read in it what the worktree lacks (files git ignores, such as reports), but never change it, switch its branch or commit in it.` : ''}\n`
+    : ''
   return `${shared ? `${shared}\n\n` : ''}Job #${job.id} (${job.kind}): ${job.title}
-
+${where}
 Task:
 ${job.task}
 ${pb ? `\n${playbookSection(pb, undefined)}\n` : ''}
@@ -305,8 +326,13 @@ async function enqueue($: $, job: Job): Promise<void> {
  * when they changed.
  */
 let savedJobs = ''
+// Whether this process read the stored jobs: until it has, a save could put an empty list over them.
+let jobsLoaded = false
 async function saveJobs($: $): Promise<void> {
   const list = await read($, jobs)
+  // Jobs are never removed, so an empty list has nothing to save. A real leader lost a day's jobs to an empty one
+  // written over them (another process, or a store read that failed at start).
+  if (!jobsLoaded || list.length === 0) return
   const text = JSON.stringify(list.slice(-40))
   if (text === savedJobs) return
   savedJobs = text
@@ -315,8 +341,19 @@ async function saveJobs($: $): Promise<void> {
 
 /** Jobs from an earlier session: one that was running lost its worker, so it asks whether to resume. */
 async function restoreJobs($: $): Promise<void> {
-  if ((await read($, jobs)).length > 0) return
-  const stored = await $.store.get(`jobs:${await $.session.cwd()}`).catch(() => undefined)
+  if ((await read($, jobs)).length > 0) {
+    jobsLoaded = true
+    return
+  }
+  let stored: unknown
+  try {
+    stored = await $.store.get(`jobs:${await $.session.cwd()}`)
+  } catch {
+    // Unread, the stored jobs stay as they are: this session saves none over them.
+    $.ui.toast('jobdesk: could not read the saved jobs; new jobs are not saved this session')
+    return
+  }
+  jobsLoaded = true
   if (!Array.isArray(stored) || stored.length === 0) return
   const now = await $.clock.now()
   const restored = (stored as Job[]).filter(j => Array.isArray(j.phases)).map(j => {
@@ -446,7 +483,7 @@ async function addProject($: $, path: string, name?: string, onboard = true): Pr
   await addLog($, 'leader', `+ project ${chosen}: ${clean}`)
   await afterProjectsChanged($)
   const facts = [p.language, ...Object.entries(p.commands ?? {}).map(([k, v]) => `${k}: ${v}`), p.branch && `branch ${p.branch}`].filter(Boolean).join(' · ')
-  const started = onboard ? await startOnboarding($, chosen) : 'No onboarding job: /project onboard ' + chosen + ' starts one.'
+  const started = onboard ? await startOnboarding($, chosen) : 'No onboarding job: /foreman-projects onboard ' + chosen + ' starts one.'
   return `Project ${chosen} added (${clean}). Scan: ${facts || 'nothing recognised'}.\n${started}`
 }
 
@@ -483,7 +520,7 @@ async function startOnboarding($: $, name: string, refresh = false): Promise<str
   const p = (await read($, projects))[name]
   if (!p) return `There is no project ${name}.`
   if (p.missing) return `The project ${name}'s folder ${p.path} is not there.`
-  if (refresh && !p.knowledge) return `${name} has no knowledge file to refresh: /project onboard ${name} writes one.`
+  if (refresh && !p.knowledge) return `${name} has no knowledge file to refresh: /foreman-projects onboard ${name} writes one.`
   const made = await queueJob($, { kind: 'onboarding', title: `${refresh ? 'Refresh' : 'Learn'} ${name}`, task: onboardingTask(p, refresh), project: name })
   if (made.id !== undefined && !refresh) await saveProject($, { ...p, onboarding: 'started' })
   return made.text
@@ -522,7 +559,7 @@ async function checkKnowledge($: $): Promise<void> {
     if (stale === p.stale) continue
     await update($, projects, all => (all[p.name] ? { ...all, [p.name]: { ...all[p.name]!, stale } } : all))
     if (stale) {
-      await addLog($, 'note', `⚠ ${p.name}: knowledge may be stale (${stale}). /project refresh ${p.name} starts a refresh job.`)
+      await addLog($, 'note', `⚠ ${p.name}: knowledge may be stale (${stale}). /foreman-projects refresh ${p.name} starts a refresh job.`)
       $.ui.toast(`⚠ ${p.name}: knowledge may be stale`)
     }
   }
@@ -539,7 +576,8 @@ async function dataDir($: $): Promise<string> {
   return `${await $.session.cwd()}/${LOCAL}`
 }
 
-// Whether this session is the leader: Claude Code started in the leader's repo (./leader). Anywhere else the mod
+// Whether this session is the leader: started by ./foreman (which sets FOREMAN_LEADER=1) in the leader's repo. A
+// developer's own Claude Code session in the repo is not: it once counted its own cost in the leader's spend. Anywhere else the mod
 // stays out of the way: no tools, no pane, no model or compaction changes; the credential guard alone stays on.
 let ACTIVE = false
 
@@ -682,7 +720,7 @@ async function credentialsFor($: $, tool: ToolDef & { layer?: Layer }): Promise<
     if (tb.env[name] || !c.names.includes(name)) continue
     const policy = c.policy[name]
     if (!mayUse(policy, tool, name)) {
-      return { env, used, refused: `${name} is in the credential store, but ${tool.name} may not use it. The owner can allow it with: /cred allow ${name} ${tool.name}` }
+      return { env, used, refused: `${name} is in the credential store, but ${tool.name} may not use it. The owner can allow it with: /foreman-cred allow ${name} ${tool.name}` }
     }
     if (policy?.hosts?.length) {
       const host = hostOf(tool, tb.env)
@@ -790,7 +828,7 @@ async function loadSettings($: $): Promise<void> {
       worktrees = raw.worktrees !== false
     }
   } catch {
-    // A broken config sets no limits; /tools shows the file was skipped.
+    // A broken config sets no limits; /foreman-tools shows the file was skipped.
   }
   const ledger = ((await $.store.get(SPEND_KEY).catch(() => undefined)) as Ledger | undefined) ?? emptyLedger()
   await update($, settings, b => ({ ...b, cfg, ledger, slots, worktrees, digest, retro }))
@@ -830,7 +868,7 @@ async function projectsLine($: $): Promise<string> {
   const all = Object.values(await read($, projects))
   if (all.length === 0) return 'Projects: none yet (project_add adds one).'
   // As doctor says it: the knowledge file decides, not what onboarding last reported.
-  const state = (p: Project) => (p.missing ? 'folder missing' : p.knowledge ? (p.stale ? `knowledge stale: ${p.stale}, /project refresh ${p.name}` : 'knowledge ready') : p.onboarding === 'started' ? 'onboarding' : 'no knowledge yet')
+  const state = (p: Project) => (p.missing ? 'folder missing' : p.knowledge ? (p.stale ? `knowledge stale: ${p.stale}, /foreman-projects refresh ${p.name}` : 'knowledge ready') : p.onboarding === 'started' ? 'onboarding' : 'no knowledge yet')
   return `Projects: ${all.map(p => `${p.name} (${p.path}${p.language ? `, ${p.language}` : ''}; ${state(p)})`).join(' · ')}`
 }
 
@@ -863,7 +901,8 @@ async function refreshStatus($: $): Promise<void> {
 let runs = 0
 
 // Copilot settings from the plugin's options (userConfig), set at register.
-const COPILOT = { command: 'copilot', model: 'claude-sonnet-4.5' }
+// auto: Copilot picks a model the plan offers. A named default (claude-sonnet-4.5) was refused on the free plan, so every job failed.
+const COPILOT = { command: 'copilot', model: 'auto' }
 // Copilot children running now, by job: stopping one kills the process.
 const live = new Map<number, () => void>()
 
@@ -910,7 +949,7 @@ async function spawnRun($: $, next: Job, prompt: string, forkOf?: string, handof
     ask: undefined,
     fallbacks: (j.fallbacks ?? 0) + (fellBack ? 1 : 0),
   }))
-  return `Job #${next.id} (${next.kind}) started: ${chain({ ...next, status: 'running' })}`
+  return `Job #${next.id} (${next.kind}${next.kind === 'retro' ? '' : `, ${next.difficulty ?? 'normal'} → ${DIFFICULTY_MODEL[next.difficulty ?? 'normal']}`}) started: ${chain({ ...next, status: 'running' })}`
 }
 
 /**
@@ -1019,14 +1058,18 @@ async function runCopilot($: $, next: Job, prompt: string, handoff: string, wf: 
     if (bridge) await $.process.run(['rm', '-f', bridge.config, bridge.tools], { timeoutMs: 10_000 }).catch(() => undefined)
     if (isStopped) return
     // What the run cost, from Copilot's usage summary: on the job and in the ledger.
-    const cost = copilotCost(`${out}\n${err}`, (await read($, settings)).cfg?.copilot)
+    // A run Copilot refused before any work (a model the plan does not offer) costs nothing: it used no request.
+    const cost = modelRefused(`${out}\n${err}`) ? { usd: 0 } : copilotCost(`${out}\n${err}`, (await read($, settings)).cfg?.copilot)
     const at = await $.clock.now()
     await changeLedger($, l => addSpend(l, 'copilot', cost.usd, at)).catch(() => undefined)
     await patch($, next.id, j => ({ ...j, cost: (j.cost ?? 0) + cost.usd }))
     const job = (await read($, jobs)).find(j => j.id === next.id)
     if (!job || job.status === 'cancelled') return
     // Whatever Copilot printed, a value jobdesk handed out this session is cut from it before the owner or the leader reads it.
-    const said = await finishRun($, job, code === 0 ? 'completed' : 'failed', redact(code === 0 ? out : `${out}\n${err}`.trim() || `exit ${code}`, secrets))
+    // A run whose shell never started reports nothing it ran: it fails, saying so, whatever it claims.
+    const broken = shellFailures(`${out}\n${err}`)
+    const text = redact(code === 0 ? out : `${out}\n${err}`.trim() || `exit ${code}`, secrets)
+    const said = await finishRun($, job, code === 0 && !broken ? 'completed' : 'failed', broken ? shellFailedReport(broken, text) : text)
     await pump($)
     if (said) await $.prompt.submit({ text: said })
   })()
@@ -1236,6 +1279,7 @@ type NewJob = {
   task: string
   runner?: Runner | 'auto'
   model?: string
+  difficulty?: Difficulty
   retroOf?: number[]
   force?: boolean
   after?: number[]
@@ -1307,7 +1351,7 @@ async function queueJob($: $, o: NewJob): Promise<{ id?: number; text: string }>
     void $.ui.open({ id: PANE, title: 'Jobs' })
     return { id: job.id, text: await spawnRun($, job, '') }
   }
-  const job = await addJob($, { kind, title, task, phases: def.phases, runner: requested === 'auto' ? 'claude' : requested, model, status: 'queued', after, request: { runner: requested, force }, ...where, ...playbook }, now)
+  const job = await addJob($, { kind, title, task, phases: def.phases, runner: requested === 'auto' ? 'claude' : requested, model, ...(o.difficulty ? { difficulty: o.difficulty } : {}), status: 'queued', after, request: { runner: requested, force }, ...where, ...playbook }, now)
   void $.ui.open({ id: PANE, title: 'Jobs' })
   const said = await pump($, job.id)
   return { id: job.id, text: said ?? `Job #${job.id} (${kind}${project ? ` on ${project}` : ''}) is queued: ${(await read($, jobs)).find(j => j.id === job.id)?.note ?? 'waiting'}.` }
@@ -1454,8 +1498,9 @@ async function applyRetro($: $, job: Job, note: string): Promise<string> {
       }
       // Accepted facts go into the project's knowledge.md, under its Learned heading.
       const facts = applied.filter(x => x.type === 'knowledge' && x.text)
-      if (p && p.knowledge !== undefined && facts.length) {
-        const { md, dropped } = applyKnowledge(p.knowledge, { add: facts.filter(f => !f.remove).map(f => f.text!), remove: facts.filter(f => f.remove).map(f => f.text!) })
+      // A project never onboarded has no file yet: the facts start one, rather than being dropped while the retro says applied.
+      if (p && facts.length) {
+        const { md, dropped } = applyKnowledge(p.knowledge ?? `# ${p.name}\n`, { add: facts.filter(f => !f.remove).map(f => f.text!), remove: facts.filter(f => f.remove).map(f => f.text!) })
         await $.fs.write(`${await projectDir($, p.name)}/knowledge.md`, md)
         await update($, projects, all => ({ ...all, [p.name]: { ...all[p.name]!, knowledge: md } }))
         written.push(`projects/${p.name}/knowledge.md`)
@@ -1469,6 +1514,7 @@ async function applyRetro($: $, job: Job, note: string): Promise<string> {
       if (!p || leaderNext) {
         await $.fs.write(`${await $.session.cwd()}/${WF_FILE}`, `${JSON.stringify(leaderNext ?? next, null, 2)}\n`)
         written.unshift(WF_FILE)
+        await saveLeaderGuidance($, leaderNext ?? next)
       }
     } catch (error) {
       return `Could not write ${written.length ? 'all files' : WF_FILE}: ${String(error)}.${written.length ? ` Written: ${written.join(', ')}.` : ''} The retro still waits.`
@@ -1498,12 +1544,14 @@ async function acceptKnowledge($: $, job: Job, picked: Option | undefined, text:
   const p = job.project ? (await read($, projects))[job.project] : undefined
   if (!p || !job.knowledgeDraft) return `Job #${job.id} has no knowledge file to save: choose an option that sends it back.`
   const now = await $.clock.now()
-  await $.fs.write(`${await projectDir($, p.name)}/knowledge.md`, job.knowledgeDraft)
+  // The facts earlier retros added stay: the draft replaces what the file says, not what was learned since.
+  const knowledge = p.knowledge ? applyKnowledge(job.knowledgeDraft, { add: learnedFacts(p.knowledge), remove: [] }).md : job.knowledgeDraft
+  await $.fs.write(`${await projectDir($, p.name)}/knowledge.md`, knowledge)
   // The commit it was written against: the next check measures how far the code has moved from it.
   const knowledgeAt = (await headOf($, p.path)) ?? p.knowledgeAt
   await saveProject($, { ...p, knowledge: undefined, workflows: undefined, onboarding: 'done', knowledgeAt })
-  await update($, projects, all => ({ ...all, [p.name]: { ...all[p.name]!, knowledge: job.knowledgeDraft, onboarding: 'done' as const, knowledgeAt, stale: undefined } }))
-  const lines = job.knowledgeDraft.split('\n').length
+  await update($, projects, all => ({ ...all, [p.name]: { ...all[p.name]!, knowledge, onboarding: 'done' as const, knowledgeAt, stale: undefined } }))
+  const lines = knowledge.split('\n').length
   await update($, jobs, list => list.map(j => (j.id === job.id ? { ...j, answers: [...(j.answers ?? []), answerOf(j, now, 'approve', picked, text)] } : j)))
   await patch($, job.id, j => ({ ...j, status: 'done', phase: j.phases.length, ask: undefined, result: `knowledge of ${p.name} saved: projects/${p.name}/knowledge.md, ${lines} lines` }))
   $.ui.toast(`✓ ${p.name}: knowledge saved`)
@@ -1602,6 +1650,13 @@ async function toggleProposal($: $, id: number, proposal: string): Promise<void>
   $.ui.invalidate('ui.render')
 }
 
+const DIFFICULTY_PARAM = {
+  type: 'string',
+  enum: ['simple', 'normal', 'hard'],
+  description:
+    "How hard the job is; it picks a Claude worker's model. simple (haiku, cheapest): a check, a lookup, a one-line or clearly specified fix. normal (sonnet): a usual bug fix or feature in known code. hard (opus, about twice sonnet's price): unclear causes, design choices, changes across many files. Pick the lowest that will do the job well.",
+}
+
 async function registerStartTool($: $): Promise<void> {
   const wf = await read($, workflows)
   const all = await read($, projects)
@@ -1640,12 +1695,13 @@ async function registerStartTool($: $): Promise<void> {
           description: "auto (default): jobdesk picks by the owner's spend limits. claude: a subagent of this session. copilot: GitHub Copilot CLI as a separate process. A runner near its limit hands the job to the other.",
         },
         force: { type: 'boolean', description: 'Only when the owner asked for this runner in spite of its spend limit: run it there anyway.' },
-        model: { type: 'string', description: 'For copilot: the model to run on, e.g. claude-sonnet-4.5' },
+        difficulty: DIFFICULTY_PARAM,
+        model: { type: 'string', description: 'For copilot: the model to run on. Leave it out for the default (auto: Copilot picks one the plan offers); name one only when the owner asks' },
         after: { type: 'array', items: { type: 'number' }, description: 'Job numbers that must be done first: the job waits in the queue and starts by itself' },
         ...projectParam,
         ...playbookParam,
       },
-      required: ['kind', 'title', 'task'],
+      required: ['kind', 'title', 'task', 'difficulty'],
     },
   })
   await $.tool.register({
@@ -1664,12 +1720,13 @@ async function registerStartTool($: $): Promise<void> {
               title: { type: 'string' },
               task: { type: 'string' },
               runner: { type: 'string', enum: ['auto', 'claude', 'copilot'] },
+              difficulty: DIFFICULTY_PARAM,
               after: { type: 'array', items: { type: 'number' }, description: 'Existing job numbers to wait for' },
               afterItems: { type: 'array', items: { type: 'number' }, description: 'Positions in this list (1 = the first) to wait for' },
               ...projectParam,
               ...playbookParam,
             },
-            required: ['kind', 'title', 'task'],
+            required: ['kind', 'title', 'task', 'difficulty'],
           },
         },
       },
@@ -1679,19 +1736,28 @@ async function registerStartTool($: $): Promise<void> {
 }
 
 /** The leader's own rules, added to its system prompt with what retros taught it. */
+// ./foreman appends this file to the leader's system prompt at its next start. A prompt.compose hook of this mod is
+// passed over beside the built-in cc-plugin-sec-default, a guard this mod does not try to get past; the launcher's
+// --append-system-prompt is the owner's own way in. Written at each start and whenever a retro changes the leader's rules.
+async function saveLeaderGuidance($: $, wf: Workflows): Promise<void> {
+  await $.fs.write(`${await $.session.cwd()}/${LOCAL}/leader-guidance.md`, leaderSection(wf)).catch(() => undefined)
+}
+
 function leaderSection(wf: Workflows): string {
   const learned = wf.guidance?.leader ?? []
   return `# jobdesk (for the lead session; jobdesk workers ignore this)
-- You are a stateless leader: jobdesk keeps every job, decision and the queue, and ${T('job_status')} reads it all back at any time. Do not carry job details in your answers or memory; after an idle compaction, call ${T('job_status')} to pick up where things stand.
+- Keep each reply short and specific: the owner reads your replies in the chat, not a log. Start with one label that says what the reply is: [decide] (a choice the owner must make), [job #N] (a job's state), [done] (finished, with what changed), [warn] (a failure or a risk), or [info]. Then the facts, in one to three lines, one line per job when there are several. No thinking aloud, no account of your own steps, no recap of earlier turns, and no list of what you could do next unless asked. Leave out notices from Claude Code or its plugins unless they stop the owner's work. For example: "[info] Nothing running or waiting. 2 finished jobs wait for a retro. Claude $4 of $20 today."
+- You only delegate: every look into code, logs or files, every command, check and fix is a job for a worker, however small${LEAD.delegateOnly !== false ? ' (Read, Bash, Edit and the like are refused to you)' : ''}. A check, a run or a lookup ("is the nightly green?") is an execution job: it runs at once and reports, with no plan to approve. Give each job its difficulty, which picks the worker's model: simple (haiku, by far the cheapest) for a check, a lookup or a clear small fix; normal (sonnet) for a usual fix or feature; hard (opus) only for unclear causes, design choices or wide changes.
+- You are a stateless leader: jobdesk keeps every job, decision and the queue, and ${T('job_status')} reads it all back at any time. Do not carry job details in your answers or memory; after an idle compaction, call ${T('job_status')} to pick up where things stand. What you remember of a job goes stale within minutes: call ${T('job_status')} in the same turn before you tell the owner what a job is doing or waits for.
 - When the owner must decide something, ask with the AskUserQuestion tool rather than in prose: 2-4 options, the one you recommend first with "(Recommended)" in its label, each with a one-line trade-off. The owner can always type their own answer.
-- When the owner asks about a job that waits, show its options from ${T('job_status')} (★ marks the worker's recommendation) the same way, and pass the pick to ${T('job_answer')} as \`option\`, with any words of their own as \`text\`.
-- Never ask the owner to paste a secret into the chat, and never read one out. Toolbox tools get credentials from the jobdesk credential store by themselves; ${T('cred_status')} lists what is stored and what is missing. To add one, the owner runs, in a terminal of their own: python3 <jobdesk>/bin/jobdesk-cred set NAME (the exact command is in /cred).
+- When the owner asks about a job that waits, show its options from ${T('job_status')} (★ marks the worker's recommendation) the same way, and pass the pick to ${T('job_answer')} as \`option\`, with any words of their own as \`text\`. The pick is the owner's: a plain "go", "yes" or "approve" means the ★ option; any other option only when the owner names it. If you think another option is better, say why and ask; do not answer with it.
+- Never ask the owner to paste a secret into the chat, and never read one out. Toolbox tools get credentials from the jobdesk credential store by themselves; ${T('cred_status')} lists what is stored and what is missing. To add one, the owner runs, in a terminal of their own: python3 <jobdesk>/bin/jobdesk-cred set NAME (the exact command is in /foreman-cred).
 - The owner has spend limits for Claude and for Copilot. Start jobs with runner auto (the default) and jobdesk picks the runner by them: when one is near its limit, jobs go to the other. Pass runner and force: true only when the owner asks for a runner in spite of its limit. When job_start says no runner has budget left, ask the owner. ${T('job_status')} shows where each stands; keep your own turns short when Claude is near its limit.
 - Jobs that change code run in a git worktree and branch of their own (jobdesk/job-N-…); their results name the branch. Merging is the owner's call: tell them the branch, never merge it yourself.
 - Plan several jobs in one ${T('jobs_start')} call, with afterItems for the order; jobdesk queues them and starts each when it can, so you need not wait or poll.
 - You lead work on the owner's projects on disk; ${T('job_status')} lists them. Give every job its project: its worker runs in that project's folder (or a worktree of it) and starts with the project's facts and knowledge. To add a project the owner names, call ${T('project_add')}: an onboarding job then studies it. When the owner asks for a new project, call it with create: true, a name and what it is for.
 - Finished jobs go to a retro queue. When the owner asks for a retro, call ${T('retro_run')} with the project; its proposals wait for the owner in the Jobs pane.
-- The jobdesk toolbox (${T(TOOL_PREFIX)}* tools: GitHub, Jira and the project's and owner's own) does common operations in one call: use them before working out commands, and name the useful ones in a job's task. A "write" tool acts outside this machine: ask the owner first.${learned.length ? `\n\nWhat earlier retros taught (advice, not rules: where one does not fit, say so and do what the owner needs):\n${learned.map(r => `- ${r}`).join('\n')}` : ''}`
+- The jobdesk toolbox (${T(TOOL_PREFIX)}* tools: GitHub, Jira and the project's and owner's own) does common operations in one call: workers use them: name the useful ones in a job's task. Use a read tool yourself only to frame a job (a PR or issue the owner names), never to do it. A "write" tool acts outside this machine: ask the owner first.${learned.length ? `\n\nWhat earlier retros taught (advice, not rules: where one does not fit, say so and do what the owner needs):\n${learned.map(r => `- ${r}`).join('\n')}` : ''}`
 }
 
 function ago(ms: number): string {
@@ -1850,7 +1916,7 @@ async function autoRetro($: $, atDigest: boolean): Promise<void> {
   }
 }
 
-// ---- /jobdesk doctor and init
+// ---- /foreman-doctor and init
 
 /** The Copilot CLI flags jobdesk passes: doctor checks each against the installed `copilot --help`. */
 const COPILOT_FLAGS = ['-p', '--model', '--session-id', '--allow-all-tools', '--no-ask-user', '--disable-builtin-mcps', '--no-auto-update', '--deny-tool', '--secret-env-vars', '--additional-mcp-config']
@@ -1894,6 +1960,10 @@ async function doctor($: $): Promise<string> {
     if (missing.length === 0) ok(`Copilot CLI: every flag jobdesk passes is in its help (${COPILOT_FLAGS.join(' ')})`)
     else bad(`Copilot CLI lacks ${missing.join(', ')} in its help: Copilot jobs may fail or run without jobdesk's limits. Check hooks/copilot.ts against copilot --help.`)
     if (/premium request|AI credit|AIC/i.test(text)) ok('Copilot help mentions its usage units')
+    // Copilot CLI runs every shell command through /bin/bash, whatever $SHELL or PATH say. Started, not
+    // looked up: under NixOS's envfs the path answers only a process that has bash on its PATH.
+    if ((await run(['/bin/bash', '-c', 'true']))?.exitCode === 0) ok('/bin/bash: Copilot workers can run commands')
+    else bad('/bin/bash is missing: Copilot CLI runs its shell there, so every command a Copilot worker runs fails, and its jobs fail with it. On NixOS: services.envfs.enable = true, or link /bin/bash to a bash. Until then, run jobs on Claude.')
   }
 
   // Credentials and the tools that need them.
@@ -1903,22 +1973,27 @@ async function doctor($: $): Promise<string> {
   else ok(`credential store: ${c.backend}, ${c.names.length} stored`)
   const needed = new Map<string, string[]>()
   for (const t of tb.tools) for (const n of t.needs ?? []) if (!tb.env[n] && !c.names.includes(n)) needed.set(n, [...(needed.get(n) ?? []), t.name])
-  for (const [n, ts] of needed) warn(`${n} is not stored or configured: ${ts.slice(0, 4).join(', ')}${ts.length > 4 ? '…' : ''} can't run unless it's in the environment (/cred)`)
+  for (const [n, ts] of needed) warn(`${n} is not stored or configured: ${ts.slice(0, 4).join(', ')}${ts.length > 4 ? '…' : ''} can't run unless it's in the environment (/foreman-cred)`)
 
   // The developer's config.
   const b = await read($, settings)
   const now = await $.clock.now()
-  if (b.cfg) ok(`spend limits: ${RUNNERS.map(r => brief(standing(b.cfg!, b.ledger, r, now))).join(' · ')}`)
-  else warn('no spend limits: jobs go where asked. /jobdesk init writes a config to fill in.')
+  if (b.cfg) {
+    // A runner at its limit takes no jobs: that is something to look at, not a passed check.
+    const all = RUNNERS.map(r => standing(b.cfg!, b.ledger, r, now))
+    const out = all.filter(s => s.state === 'out').map(s => s.runner)
+    ;(out.length ? warn : ok)(`spend limits: ${all.map(brief).join(' · ')}${out.length ? ` · ${out.join(' and ')} at the limit: no jobs go there unless forced` : ''}`)
+  }
+  else warn('no spend limits: jobs go where asked. /foreman-init writes a config to fill in.')
   ok(`parallel jobs: claude ${slotsFor('claude', b.slots)}, copilot ${slotsFor('copilot', b.slots)} · worktrees ${b.worktrees === false ? 'off' : 'on'}`)
   for (const p of Object.values(await read($, projects))) {
     if (p.missing) bad(`project ${p.name}: its folder ${p.path} is not there`)
-    else if (!p.knowledge) warn(`project ${p.name}: no knowledge file yet (/project onboard ${p.name})`)
+    else if (!p.knowledge) warn(`project ${p.name}: no knowledge file yet (/foreman-projects onboard ${p.name})`)
     else ok(`project ${p.name}: ${p.path}${p.language ? ` · ${p.language}` : ''} · knowledge ${p.knowledge.split('\n').length} lines`)
   }
   ok(`leader: ${LEAD.model || "the session's model"}${LEAD.effort ? `, ${LEAD.effort} effort` : ''}${LEAD.compactAt ? `, compacted at ${k(LEAD.compactAt)} tokens` : ''}${LEAD.idleMinutes ? ` and after ${LEAD.idleMinutes}m idle` : ''} (leader in config.json)`)
   const wf = await read($, workflows)
-  if (wf.autoGates?.length) ok(`auto-gates: ${wf.autoGates.map(g => `${g.kind} at ${g.phase}`).join(', ')} (/gates)`)
+  if (wf.autoGates?.length) ok(`auto-gates: ${wf.autoGates.map(g => `${g.kind} at ${g.phase}`).join(', ')} (/foreman-gates)`)
 
   const counts = lines.reduce((n, l) => ({ ...n, [l[0]!]: (n[l[0]!] ?? 0) + 1 }), {} as Record<string, number>)
   return `jobdesk doctor: ${counts['✓'] ?? 0} ok, ${counts['!'] ?? 0} to look at, ${counts['✗'] ?? 0} broken\n${lines.join('\n')}`
@@ -1927,7 +2002,7 @@ async function doctor($: $): Promise<string> {
 /** Writes a starting local/config.json for this machine, unless one exists. */
 async function initConfig($: $): Promise<string> {
   const path = `${await dataDir($)}/config.json`
-  if (await $.fs.exists(path)) return `${path.replace(await home($), '~')} exists; jobdesk leaves it as it is. /jobdesk doctor checks it.`
+  if (await $.fs.exists(path)) return `${path.replace(await home($), '~')} exists; jobdesk leaves it as it is. /foreman-doctor checks it.`
   const copilot = (await $.process.run([...COPILOT.command.trim().split(/\s+/), '--version'], { timeoutMs: 20_000 }).catch(() => undefined))?.exitCode === 0
   const config = {
     budgets: { claude: { daily: 0, monthly: 0 }, ...(copilot ? { copilot: { monthly: 0, creditUsd: 0.01 } } : {}), switchAt: 0.7 },
@@ -1949,12 +2024,12 @@ async function initConfig($: $): Promise<string> {
     '- leader: the leader\'s model ("" for the session\'s), effort (low … max), compactAt (tokens; 0 never) and idleMinutes.',
     '- digest: when the day\'s summary is sent as a notification (local time; remove it for none).',
     '- retro: a retro starts by itself once a project has `after` finished jobs no retro covered, and at digest time with `atDigest` or more. Each is a model run; its proposals wait for you. Remove it to run retros only when you ask.',
-    '- env: plain settings tools read (JIRA_URL, TEST_CMD…). Never secrets: /cred stores those.',
-    'jobdesk re-reads it every minute. Then run /jobdesk doctor.',
+    '- env: plain settings tools read (JIRA_URL, TEST_CMD…). Never secrets: /foreman-cred stores those.',
+    'jobdesk re-reads it every minute. Then run /foreman-doctor.',
   ].join('\n')
 }
 
-/** The store in words: for /cred and cred_status alike. */
+/** The store in words: for /foreman-cred and cred_status alike. */
 async function credReport($: $): Promise<string> {
   const c = await read($, creds)
   const tb = await read($, toolbox)
@@ -1971,7 +2046,7 @@ async function credReport($: $): Promise<string> {
     `Credential store: ${c.backend}${c.error ? ` (error: ${c.error})` : ''} · ${c.names.length} stored`,
     ...(lines.length ? lines : ['  (none)']),
     missing.length ? `Not in the store or the config (a tool may still find it in the environment):\n${missing.join('\n')}` : '',
-    `To add one, run in a terminal of your own (hidden input; never paste a secret into the chat):\n  ${cmd} set NAME\nor take it from your environment with /cred import NAME.`,
+    `To add one, run in a terminal of your own (hidden input; never paste a secret into the chat):\n  ${cmd} set NAME\nor take it from your environment with /foreman-cred import NAME.`,
   ]
     .filter(Boolean)
     .join('\n')
@@ -1996,13 +2071,15 @@ export const register: Register = (on, options) => {
   if (typeof options?.copilotCommand === 'string' && options.copilotCommand.trim()) COPILOT.command = options.copilotCommand
   if (typeof options?.copilotModel === 'string' && options.copilotModel.trim()) COPILOT.model = options.copilotModel
   on('session.start', async ($, e, next) => {
-    ACTIVE = await $.fs.exists(`${await $.session.cwd()}/mods/jobdesk/hooks/register.tsx`)
+    ACTIVE =
+      (await $.env.get('FOREMAN_LEADER').catch(() => undefined)) === '1' && (await $.fs.exists(`${await $.session.cwd()}/mods/jobdesk/hooks/register.tsx`))
     if (!ACTIVE) return next(e)
     await loadState($)
     await loadProjects($)
     await loadToolbox($)
     await loadCreds($)
     await loadSettings($)
+    await saveLeaderGuidance($, await read($, workflows))
     // The config is re-read every minute: a changed limit applies without a reload.
     $.clock.every(60_000, () => void loadSettings($).catch(() => undefined))
     // What became of finished jobs' branches: checked now, then hourly while a job is still watched.
@@ -2017,7 +2094,7 @@ export const register: Register = (on, options) => {
       prompt: WORKER_PROMPT,
     })
     await $.agent.register({
-      name: 'retro',
+      name: 'foreman-retro',
       description: 'The jobdesk retro agent. Started by the jobdesk tools, not directly.',
       prompt: RETRO_PROMPT,
     })
@@ -2078,18 +2155,21 @@ export const register: Register = (on, options) => {
         },
       },
     })
-    await $.command.register({ name: 'project', description: 'Projects: /project (list), /project add <path or git URL> [name], /project new <name> [what it is for], /project scan <name>, /project onboard <name>, /project refresh <name>, /project remove <name>' })
-    await $.command.register({ name: 'jobdesk', description: 'Set up and check jobdesk: /jobdesk init writes your config, /jobdesk doctor checks tools, Copilot, credentials and limits, /jobdesk digest shows the day' })
-    await $.command.register({ name: 'jobs', description: 'Open the Jobs pane; /jobs clean removes the worktrees of ended jobs (their branches stay)' })
-    await $.command.register({ name: 'gates', description: 'Auto-gates: gates jobdesk approves by itself. /gates lists them, /gates off N removes one' })
-    await $.command.register({ name: 'budget', description: 'Spend limits for Claude and Copilot: /budget, /budget spent claude|copilot today|month USD, /budget reload' })
+    await $.command.register({ name: 'foreman-projects', description: 'Projects: /foreman-projects (list), /foreman-projects add <path or git URL> [name], /foreman-projects new <name> [what it is for], /foreman-projects scan <name>, /foreman-projects onboard <name>, /foreman-projects refresh <name>, /foreman-projects remove <name>' })
+    // Every Foreman command is foreman-<name>, so none can clash with a command Claude Code ships (as /project did).
+    await $.command.register({ name: 'foreman-init', description: 'Foreman: write your config to fill in (local/config.json)' })
+    await $.command.register({ name: 'foreman-doctor', description: 'Foreman: check the setup: tools, Copilot, credentials and spend limits' })
+    await $.command.register({ name: 'foreman-digest', description: 'Foreman: the day so far: what finished, what waits, the spend' })
+    await $.command.register({ name: 'foreman-jobs', description: 'Open the Jobs pane; /foreman-jobs clean removes the worktrees of ended jobs (their branches stay)' })
+    await $.command.register({ name: 'foreman-gates', description: 'Auto-gates: gates jobdesk approves by itself. /foreman-gates lists them, /foreman-gates off N removes one' })
+    await $.command.register({ name: 'foreman-budget', description: 'Spend limits for Claude and Copilot: /foreman-budget, /foreman-budget spent claude|copilot today|month USD, /foreman-budget reload' })
     await $.command.register({
-      name: 'job',
-      description: `Start a job: /job [claude|copilot[:model]] [@project] <${Object.keys(kindsOf(await read($, workflows))).join('|')}> <task>`,
+      name: 'foreman-job',
+      description: `Start a job: /foreman-job [claude|copilot[:model]] [@project] <${Object.keys(kindsOf(await read($, workflows))).join('|')}> <task>`,
     })
-    await $.command.register({ name: 'retro', description: 'Run a retro over the finished jobs: /retro, or /retro queue to list them' })
-    await $.command.register({ name: 'tools', description: 'The jobdesk toolbox: core, project and personal tools. /tools reload re-reads the files' })
-    await $.command.register({ name: 'cred', description: 'Credentials for toolbox tools: /cred, /cred allow NAME TOOL, /cred revoke NAME TOOL, /cred hosts NAME HOST…, /cred import NAME, /cred forget NAME' })
+    await $.command.register({ name: 'foreman-retro', description: 'Run a retro over the finished jobs: /foreman-retro, or /foreman-retro queue to list them' })
+    await $.command.register({ name: 'foreman-tools', description: 'The jobdesk toolbox: core, project and personal tools. /foreman-tools reload re-reads the files' })
+    await $.command.register({ name: 'foreman-cred', description: 'Credentials for toolbox tools: /foreman-cred, /foreman-cred allow NAME TOOL, /foreman-cred revoke NAME TOOL, /foreman-cred hosts NAME HOST…, /foreman-cred import NAME, /foreman-cred forget NAME' })
     await $.tool.register({
       name: 'cred_status',
       isDeferred: false,
@@ -2126,7 +2206,8 @@ export const register: Register = (on, options) => {
       const b = await read($, settings)
       const low = b.cfg ? standing(b.cfg, b.ledger, 'claude', await $.clock.now()).state !== 'ok' : false
       // A proven playbook's job runs a tier down: the thinking was done once, and the steps are known.
-      const phaseModel = phaseNow(job)?.model ?? e.model
+      // A phase that names a model wins; else the job's difficulty picks it, normal when the leader gave none.
+      const phaseModel = phaseNow(job)?.model ?? DIFFICULTY_MODEL[job.difficulty ?? 'normal']
       const named = job.playbook?.lowered ? tierDown(phaseModel) : phaseModel
       const model = low && b.cfg?.claude && b.cfg.downgrade !== false ? tierDown(named) : named
       if (job.modelNow !== model) await patch($, job.id, j => ({ ...j, modelNow: model }))
@@ -2161,27 +2242,18 @@ export const register: Register = (on, options) => {
   on('agent.offer', { agent: WORKER }, () => ({ isOffered: false })).catch(() => ({ isOffered: false }))
   on('agent.offer', { agent: RETRO }, () => ({ isOffered: false })).catch(() => ({ isOffered: false }))
 
-  on('prompt.compose', async ($, e, next) => {
-    const composed = await next(e)
-    if (e.traits.includes('bare')) return composed
-    const wf = await read($, workflows)
-    return { sections: [...composed.sections, { id: 'jobdesk:leader', text: leaderSection(wf), scope: 'session' as const }] }
-  })
+  // No prompt.compose hook: the leader's rules ride in local/leader-guidance.md, which ./foreman appends (saveLeaderGuidance).
 
-  on('command.run', { command: 'jobdesk' }, async ($, e) => {
-    const sub = String(e.args ?? '').trim()
-    if (sub === 'init') return { text: await initConfig($) }
-    if (sub === 'doctor') return { text: await doctor($) }
-    if (sub === 'digest') return { text: await digestText($) }
-    return { text: 'Usage: /jobdesk init (write your config) · /jobdesk doctor (check the setup) · /jobdesk digest (the day so far)' }
-  })
+  on('command.run', { command: 'foreman-init' }, async $ => ({ text: await initConfig($) }))
+  on('command.run', { command: 'foreman-doctor' }, async $ => ({ text: await doctor($) }))
+  on('command.run', { command: 'foreman-digest' }, async $ => ({ text: await digestText($) }))
 
-  on('command.run', { command: 'project' }, async ($, e) => {
+  on('command.run', { command: 'foreman-projects' }, async ($, e) => {
     const [sub = '', ...rest] = String(e.args ?? '').trim().split(/\s+/).filter(Boolean)
     const name = rest[0] ?? ''
     const all = await read($, projects)
-    if (sub === 'add') return { text: rest[0] ? await addProject($, rest[0], rest[1]) : 'Usage: /project add <absolute path or git URL> [name]' }
-    if (sub === 'new') return { text: rest[0] ? await createProject($, rest[0], rest.slice(1).join(' ')) : 'Usage: /project new <name> [what it is for]' }
+    if (sub === 'add') return { text: rest[0] ? await addProject($, rest[0], rest[1]) : 'Usage: /foreman-projects add <absolute path or git URL> [name]' }
+    if (sub === 'new') return { text: rest[0] ? await createProject($, rest[0], rest.slice(1).join(' ')) : 'Usage: /foreman-projects new <name> [what it is for]' }
     if (sub === 'onboard') return { text: await startOnboarding($, name) }
     if (sub === 'refresh') return { text: await startOnboarding($, name, true) }
     if (sub === 'scan') {
@@ -2206,7 +2278,7 @@ export const register: Register = (on, options) => {
     return {
       text: list.length
         ? `${await projectsLine($)}\n\n${list.map(p => `${p.name}: ${p.path}\n  ${p.about ?? '(no summary)'}\n  ${Object.entries(p.commands ?? {}).map(([k, v]) => `${k}: ${v}`).join(' · ') || 'no commands found'}${p.branch ? ` · branch ${p.branch}` : ''}\n  knowledge: ${p.knowledge ? `${p.knowledge.split('\n').length} lines` : 'none yet'} · projects/${p.name}/`).join('\n')}`
-        : 'No projects yet. /project add <absolute path> adds one.',
+        : 'No projects yet. /foreman-projects add <absolute path> adds one.',
     }
   })
 
@@ -2217,14 +2289,14 @@ export const register: Register = (on, options) => {
     return { result: await addProject($, a.path, typeof a.name === 'string' ? a.name : undefined, a.onboard !== false) }
   }).catch((_$, _e, next) => ({ result: `jobdesk: project_add failed: ${String(next.error ?? 'unknown error').slice(0, 300)}` }))
 
-  on('command.run', { command: 'gates' }, async ($, e) => {
+  on('command.run', { command: 'foreman-gates' }, async ($, e) => {
     const [sub, n] = String(e.args ?? '').trim().split(/\s+/)
     const wf = await read($, workflows)
     const rules = wf.autoGates ?? []
     if (sub === 'off') {
       const i = Number(n) - 1
       const gone = rules[i]
-      if (!gone) return { text: `No auto-gate ${n}. /gates lists them.` }
+      if (!gone) return { text: `No auto-gate ${n}. /foreman-gates lists them.` }
       const next = { ...wf, autoGates: rules.filter((_, k) => k !== i) }
       await $.fs.write(`${await $.session.cwd()}/${WF_FILE}`, `${JSON.stringify(next, null, 2)}\n`)
       await update($, workflows, () => next)
@@ -2233,18 +2305,18 @@ export const register: Register = (on, options) => {
     }
     return {
       text: rules.length
-        ? `Auto-gates (approved with the worker's recommended option, without asking you):\n${rules.map((g, i) => `${i + 1}. ${g.kind} at ${g.phase} · from retro #${g.retro}: ${g.why}`).join('\n')}\n\n/gates off N asks you again at that gate.`
+        ? `Auto-gates (approved with the worker's recommended option, without asking you):\n${rules.map((g, i) => `${i + 1}. ${g.kind} at ${g.phase} · from retro #${g.retro}: ${g.why}`).join('\n')}\n\n/foreman-gates off N asks you again at that gate.`
         : 'No auto-gates. A retro proposes one for a gate you always approve as recommended.',
     }
   })
 
-  on('command.run', { command: 'budget' }, async ($, e) => {
+  on('command.run', { command: 'foreman-budget' }, async ($, e) => {
     const [sub, who, period, amount, unit] = String(e.args ?? '').trim().split(/\s+/)
     if (sub === 'reload') await loadSettings($)
     if (sub === 'spent') {
       const value = Number(amount)
       if ((who !== 'claude' && who !== 'copilot') || (period !== 'today' && period !== 'month') || !Number.isFinite(value) || value < 0) {
-        return { text: 'Usage: /budget spent claude|copilot today|month AMOUNT [aic]  (the figure from the real dashboard: dollars, or Copilot AI credits with aic)' }
+        return { text: 'Usage: /foreman-budget spent claude|copilot today|month AMOUNT [aic]  (the figure from the real dashboard: dollars, or Copilot AI credits with aic)' }
       }
       const now = await $.clock.now()
       const dollars = toUsd(value, unit, (await read($, settings)).cfg?.copilot)
@@ -2253,12 +2325,12 @@ export const register: Register = (on, options) => {
     }
     const b = await read($, settings)
     const help = b.cfg
-      ? '\n\n/budget spent claude|copilot today|month AMOUNT [aic] sets a figure from the real dashboard (Copilot shows AI credits: add aic, e.g. /budget spent copilot month 8500 aic). Limits: budgets in local/config.json; /budget reload re-reads it.'
-      : '\n\nSet your own limits in local/config.json, in dollars, e.g.\n  "budgets": { "claude": { "daily": 25, "monthly": 400 }, "copilot": { "monthly": 300 }, "switchAt": 0.7 }\nCopilot counts AI credits at $0.01 each (creditUsd), so 30,000 AIC is "monthly": 300. Then /budget reload.'
+      ? '\n\n/foreman-budget spent claude|copilot today|month AMOUNT [aic] sets a figure from the real dashboard (Copilot shows AI credits: add aic, e.g. /foreman-budget spent copilot month 8500 aic). Limits: budgets in local/config.json; /foreman-budget reload re-reads it.'
+      : '\n\nSet your own limits in local/config.json, in dollars, e.g.\n  "budgets": { "claude": { "daily": 25, "monthly": 400 }, "copilot": { "monthly": 300 }, "switchAt": 0.7 }\nCopilot counts AI credits at $0.01 each (creditUsd), so 30,000 AIC is "monthly": 300. Then /foreman-budget reload.'
     return { text: `${await budgetText($)}\n\nClaude spend is what Claude Code estimates for the sessions jobdesk runs in, not the bill; Copilot's is counted from the premium requests its runs report.${help}` }
   })
 
-  on('command.run', { command: 'tools' }, async ($, e) => {
+  on('command.run', { command: 'foreman-tools' }, async ($, e) => {
     if (String(e.args ?? '').trim() === 'reload') await loadToolbox($)
     const tb = await read($, toolbox)
     const rows = (['core', 'project', 'personal'] as const).map(layer => {
@@ -2280,14 +2352,14 @@ export const register: Register = (on, options) => {
 
   on('tool.run', own('cred_status'), async $ => ({ result: await credReport($) })).catch((_$, _e, next) => ({ result: `jobdesk: cred_status failed: ${String(next.error ?? 'unknown error').slice(0, 300)}` }))
 
-  on('command.run', { command: 'cred' }, async ($, e) => {
+  on('command.run', { command: 'foreman-cred' }, async ($, e) => {
     const [sub = '', name = '', ...rest] = String(e.args ?? '').trim().split(/\s+/)
     const c = await read($, creds)
     const policy = { ...c.policy }
     const ok = /^[A-Z][A-Z0-9_]*$/.test(name)
     if (sub === 'allow' || sub === 'revoke') {
       const pattern = rest[0]
-      if (!ok || !pattern) return { text: `Usage: /cred ${sub} NAME TOOL (a tool name or a glob such as jira_*)` }
+      if (!ok || !pattern) return { text: `Usage: /foreman-cred ${sub} NAME TOOL (a tool name or a glob such as jira_*)` }
       const was = policy[name]?.allow ?? (await read($, toolbox)).tools.filter(t => t.layer === 'core' && (t.needs ?? []).includes(name)).map(t => t.name)
       const allow = sub === 'allow' ? [...new Set([...was, pattern])] : was.filter(p => p !== pattern)
       await savePolicy($, { ...policy, [name]: { ...policy[name], allow } })
@@ -2295,12 +2367,12 @@ export const register: Register = (on, options) => {
       return { text: `${name} may be used by: ${allow.join(', ') || 'no tool'}.` }
     }
     if (sub === 'hosts') {
-      if (!ok) return { text: 'Usage: /cred hosts NAME host.example.com … (none: any host)' }
+      if (!ok) return { text: 'Usage: /foreman-cred hosts NAME host.example.com … (none: any host)' }
       await savePolicy($, { ...policy, [name]: { ...policy[name], hosts: rest.length ? rest : undefined } })
       return { text: rest.length ? `${name} goes only to ${rest.join(', ')}.` : `${name} may go to any host its tools call.` }
     }
     if (sub === 'import' || sub === 'forget') {
-      if (!ok) return { text: `Usage: /cred ${sub} NAME` }
+      if (!ok) return { text: `Usage: /foreman-cred ${sub} NAME` }
       // The value goes from the environment into the store inside the helper: it is never read here.
       const out = await $.process.run([...(await credBin($)), sub === 'import' ? 'import' : 'delete', name], { timeoutMs: 30_000 })
       secrets.delete(name)
@@ -2336,20 +2408,23 @@ export const register: Register = (on, options) => {
     const name = String(e.tool)
     if (!name.startsWith(T(TOOL_PREFIX))) return next(e)
     const tool = (await read($, toolbox)).tools.find(t => T(TOOL_PREFIX + t.name) === name)
-    if (!tool) return { result: `${name} is no longer in the toolbox (try /tools reload).` }
+    if (!tool) return { result: `${name} is no longer in the toolbox (try /foreman-tools reload).` }
     return { result: await runTool($, tool, args(e), await toolCwd($, tool, args(e))) }
   }).catch(($, e, next) => {
     if (next.called || !String(e.tool).startsWith(T(TOOL_PREFIX))) return next(e)
     return { result: `jobdesk: ${String(e.tool).slice(T(TOOL_PREFIX).length)} failed: ${String(next.error ?? 'unknown error').slice(0, 300)}` }
   })
 
-  on('command.run', { command: 'jobs' }, async ($, e) => {
+  on('command.run', { command: 'foreman-jobs' }, async ($, e) => {
     if (String(e.args ?? '').trim() === 'clean') {
       // Ended jobs' worktrees go; their branches stay for the owner to merge or delete. One with uncommitted work is kept.
-      const root = await $.session.cwd()
+      const own = await $.session.cwd()
+      const all = await read($, projects)
       const out: string[] = []
       for (const job of (await read($, jobs)).filter(j => isEnded(j.status) && j.worktree)) {
         const tree = job.worktree!
+        // The repository the worktree was made from, as ensureWorktree chose it: the job's project, else the leader's folder.
+        const root = (job.project ? all[job.project]?.path : undefined) ?? own
         const gone = await $.process.run(['git', '-C', root, 'worktree', 'remove', tree.path], { timeoutMs: 60_000 }).catch(() => undefined)
         if (gone?.exitCode === 0) {
           await patch($, job.id, j => ({ ...j, worktree: undefined }))
@@ -2362,7 +2437,7 @@ export const register: Register = (on, options) => {
     return { text: 'Jobs pane opened.' }
   })
 
-  on('command.run', { command: 'retro' }, async ($, e) => {
+  on('command.run', { command: 'foreman-retro' }, async ($, e) => {
     if (String(e.args ?? '').trim() === 'queue') {
       const records = await read($, queue)
       if (records.length === 0) return { text: 'The retro queue is empty.' }
@@ -2376,7 +2451,7 @@ export const register: Register = (on, options) => {
     return { text: await startRetro($, name || undefined) }
   })
 
-  on('command.run', { command: 'job' }, async ($, e) => {
+  on('command.run', { command: 'foreman-job' }, async ($, e) => {
     const kinds = Object.keys(kindsOf(await read($, workflows)))
     const words = String(e.args ?? '').trim().split(/\s+/)
     // A runner the owner names runs there, whatever the limits; without one, the limits pick. copilot:<model> picks Copilot's model.
@@ -2389,7 +2464,7 @@ export const register: Register = (on, options) => {
     const project = at?.[1]
     const [kind, ...rest] = words
     const task = rest.join(' ')
-    if (!kind || !kinds.includes(kind) || !task) return { text: `Usage: /job [claude|copilot[:model]] [@project] <${kinds.join('|')}> <task>` }
+    if (!kind || !kinds.includes(kind) || !task) return { text: `Usage: /foreman-job [claude|copilot[:model]] [@project] <${kinds.join('|')}> <task>` }
     return { text: (await queueJob($, { kind, title: task.slice(0, 60), task, runner: named ?? 'auto', model, force: named !== undefined, project })).text }
   })
 
@@ -2402,6 +2477,7 @@ export const register: Register = (on, options) => {
       runner: a.runner === 'copilot' || a.runner === 'claude' ? (a.runner as Runner) : 'auto',
       model: typeof a.model === 'string' ? a.model : undefined,
       force: a.force === true,
+      difficulty: difficultyOf(a.difficulty),
       after: Array.isArray(a.after) ? a.after.map(Number).filter(Number.isFinite) : [],
       project: typeof a.project === 'string' && a.project ? a.project : undefined,
       playbook: typeof a.playbook === 'string' && a.playbook ? a.playbook : undefined,
@@ -2426,7 +2502,7 @@ export const register: Register = (on, options) => {
       const runner = item.runner === 'claude' || item.runner === 'copilot' ? (item.runner as Runner) : 'auto'
       const project = typeof item.project === 'string' && item.project ? item.project : undefined
       const playbook = typeof item.playbook === 'string' && item.playbook ? item.playbook : undefined
-      const made = await queueJob($, { kind: String(item.kind), title: String(item.title ?? `job ${i + 1}`), task: String(item.task ?? ''), runner, after, project, playbook })
+      const made = await queueJob($, { kind: String(item.kind), title: String(item.title ?? `job ${i + 1}`), task: String(item.task ?? ''), runner, after, project, playbook, difficulty: difficultyOf(item.difficulty) })
       // A later item's afterItems names this one by position: a job that was not made leaves a gap, never another job's number.
       ids[i] = made.id ?? NaN
       out.push(`${i + 1}. ${made.text}`)
@@ -2500,7 +2576,16 @@ export const register: Register = (on, options) => {
 
   // Gates: read-only phases, cancelled jobs and outward actions, for workers only.
   on('tool.call', async ($, e, next) => {
-    if (!e.agentId) return next(e)
+    if (!e.agentId) {
+      // The leader only delegates: reading code, running commands and editing files are a worker's.
+      if (ACTIVE && LEAD.delegateOnly !== false && HANDS_ON.has(String(e.tool))) {
+        await addLog($, 'deny', `leader: ${e.tool} refused, the leader delegates`)
+        return {
+          deny: 'jobdesk: the leader delegates and does not do the work itself. Start a job instead (job_start; an investigation with difficulty simple for a quick check). The owner can turn this off with "leader": { "delegateOnly": false } in local/config.json.',
+        }
+      }
+      return next(e)
+    }
     const job = (await read($, jobs)).find(j => j.agentId === e.agentId)
     if (!job) return next(e)
     if (job.status === 'cancelled') {
@@ -2530,6 +2615,14 @@ export const register: Register = (on, options) => {
       await blocked(`blocked ${e.tool}: read-only phase ${run.map(p => p.name).join('/')}`)
       return {
         deny: `jobdesk: job #${job.id} is in read-only phases (${run.map(p => p.name).join(' → ')}). Files change only after the owner approves.`,
+      }
+    }
+    // A job with a worktree changes only that: the project's folder (or the leader's, for its own jobs) is the owner's checkout.
+    const checkout = job.worktree ? (job.project ? (await read($, projects))[job.project]?.path : await $.session.cwd()) : undefined
+    if (checkout && changesCheckout(String(e.tool), args(e), checkout, job.worktree!.path, (await $.env.get('HOME')) ?? '')) {
+      await blocked(`blocked ${e.tool} in the owner's checkout`)
+      return {
+        deny: `jobdesk: ${checkout} is the owner's own checkout: read it if you need to, but make changes, builds and commits in your worktree ${job.worktree!.path} (branch ${job.worktree!.branch}).`,
       }
     }
     if (e.tool === 'Bash' && typeof e.command === 'string' && OUTWARD.test(e.command)) {
@@ -2581,6 +2674,22 @@ export const register: Register = (on, options) => {
         <Text dimColor> · answer in the Jobs pane, or tell me</Text>
       </Box>
     )
+  })
+
+  // A jobdesk tool call draws as one quiet line in the chat; ctrl+o shows the whole row, and other tools keep theirs.
+  on('ui.render', { component: 'ToolUse' }, async ($, e, next) => {
+    const { tool, isRunning, isErrored, isExpanded } = e.props
+    if (!tool.startsWith('mcp__jobdesk__') || isExpanded) return next(e)
+    const { Text } = $.ui.resolve(e)
+    const name = tool.slice('mcp__jobdesk__'.length).replace(/_/g, ' ')
+    return <Text dimColor>{`◦ ${name}${isRunning ? ' …' : isErrored ? ' ✗' : ' ✓'}`}</Text>
+  })
+  // Its result is for the leader to read and sum up: the chat leaves it out, but an error stays, and ctrl+o shows all.
+  on('ui.render', { component: 'ToolResult' }, async ($, e, next) => {
+    const { tool, isErrored, isExpanded } = e.props
+    if (!tool.startsWith('mcp__jobdesk__') || isErrored || isExpanded) return next(e)
+    const { Box } = $.ui.resolve(e)
+    return <Box />
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
@@ -2650,7 +2759,7 @@ export const register: Register = (on, options) => {
     const header = (
       <Box flexDirection="column" alignItems="center">
         <Text>
-          <Text bold color={C.accent}>JOBDESK</Text>
+          <Text bold color={C.accent}>FOREMAN</Text>
           <Text color={C.dim}> · </Text>
           {/* The model the leader's own requests go to: the leader model when set, else the session's. */}
           <Text color={C.text}>{lead.model ?? (LEAD.model || model)}</Text>
@@ -2747,13 +2856,13 @@ export const register: Register = (on, options) => {
             ))}
             <Text color={C.dim}> · next job → </Text>
             <Text color={nextRunner === 'copilot' ? C.teal : nextRunner ? C.blue : C.red}>{nextRunner ?? 'none'}</Text>
-            <Text color={C.dim}> · est. · /budget</Text>
+            <Text color={C.dim}> · est. · /foreman-budget</Text>
           </Text>
         )}
         <Text>
           <Text color={C.amber} bold>⚿ credentials </Text>
           <Text color={C.text}>{cr.names.length} stored</Text>
-          <Text color={C.dim}> · {cr.backend}{credUses ? ` · ${credUses} use${credUses === 1 ? '' : 's'}` : ''} · /cred</Text>
+          <Text color={C.dim}> · {cr.backend}{credUses ? ` · ${credUses} use${credUses === 1 ? '' : 's'}` : ''} · /foreman-cred</Text>
         </Text>
         <Text>
           <Text color={C.cyan} bold>⚒ toolbox </Text>
@@ -2762,7 +2871,7 @@ export const register: Register = (on, options) => {
           <Text color={C.text}>{inLayer('project')} project</Text>
           <Text color={C.dim}> · </Text>
           <Text color={C.text}>{inLayer('personal')} personal</Text>
-          <Text color={C.dim}>{calls ? ` · ${calls} call${calls === 1 ? '' : 's'}` : ''}{tb.cached ? ` · ${tb.cached} from cache` : ''} · /tools</Text>
+          <Text color={C.dim}>{calls ? ` · ${calls} call${calls === 1 ? '' : 's'}` : ''}{tb.cached ? ` · ${tb.cached} from cache` : ''} · /foreman-tools</Text>
         </Text>
         {retroRow}
       </Box>
@@ -2773,7 +2882,7 @@ export const register: Register = (on, options) => {
         <Box flexDirection="column" gap={1}>
           {header}
           {session}
-          <Text color={C.dim}>No jobs yet. Ask the leader to delegate, or type /job {'<kind>'} {'<task>'}.</Text>
+          <Text color={C.dim}>No jobs yet. Ask the leader to delegate, or type /foreman-job {'<kind>'} {'<task>'}.</Text>
           <Text color={C.dim}>Kinds: {Object.keys(kindsOf(await read($, workflows))).join(' · ')}</Text>
         </Box>
       )

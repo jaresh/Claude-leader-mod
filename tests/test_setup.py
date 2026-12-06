@@ -1,4 +1,4 @@
-"""Tests for ./setup.sh and ./leader, standard library only: python3 -m unittest discover -s tests
+"""Tests for ./setup.sh and ./foreman, standard library only: python3 -m unittest discover -s tests
 
 Each runs with a throwaway HOME and leader folder (setup's hidden --root), a stand-in
 `claude` on PATH that records how it was called, so nothing real is installed or stored.
@@ -8,7 +8,8 @@ from unittest import mock
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SETUP = os.path.join(REPO, 'setup.sh')
-LEADER = os.path.join(REPO, 'leader')
+FOREMAN = os.path.join(REPO, 'foreman')
+ALIAS = os.path.join(REPO, 'leader')
 
 FAKE_CLAUDE = r'''#!/usr/bin/env python3
 import json, os, sys
@@ -70,13 +71,13 @@ class Setup(Base):
         c = self.read('local', 'config.json')
         self.assertEqual(c['budgets'], {'claude': {'daily': 0, 'monthly': 0}, 'switchAt': 0.7})
         self.assertEqual(c['parallel'], {'claude': 3})
-        self.assertEqual(c['leader'], {'model': 'claude-haiku-5-5', 'effort': 'medium', 'compactAt': 140000, 'idleMinutes': 5})
+        self.assertEqual(c['leader'], {'model': 'claude-haiku-5-5', 'effort': 'medium', 'compactAt': 90000, 'idleMinutes': 5})
         self.assertEqual((c['worktrees'], c['digest'], c['env']), (True, '18:00', {}))
         self.assertEqual(stat.S_IMODE(os.stat(os.path.join(self.root, 'local')).st_mode), 0o700)
         # Nothing was written to HOME, and nothing was installed into Claude Code: both mods were only validated.
         self.assertEqual(os.listdir(self.home), [])
         self.assertEqual([c['argv'] for c in self.calls()], [['plugin', 'validate', f'{REPO}/mods/jobdesk'], ['plugin', 'validate', f'{REPO}/mods/reviewdesk']])
-        self.assertIn('./leader', r.stdout)
+        self.assertIn('./foreman', r.stdout)
         self.assertIn('credential store: an encrypted file, local/vault.json', r.stdout)
 
     def test_with_copilot_installed_its_limits_and_slots_are_set_up(self):
@@ -128,13 +129,14 @@ class Setup(Base):
 
 
 class Leader(Base):
-    """./leader starts Claude Code in the leader's folder, with both mods from it, wherever it is run from."""
+    """./foreman starts Claude Code in the leader's folder, with both mods from it, wherever it is run from."""
 
     def copy(self, with_config):
         # A copy of the launcher in a leader folder of the test's own: the repo's local/ is the user's.
         root = os.path.join(self.tmp, 'repo')
         os.makedirs(os.path.join(root, 'local'))
-        shutil.copy(LEADER, root)
+        shutil.copy(FOREMAN, root)
+        shutil.copy(ALIAS, root)
         if with_config:
             with open(os.path.join(root, 'local', 'config.json'), 'w') as f:
                 f.write('{}')
@@ -142,7 +144,7 @@ class Leader(Base):
 
     def test_it_starts_claude_in_its_folder_once_set_up(self):
         root = self.copy(with_config=False)
-        r = subprocess.run([os.path.join(root, 'leader')], capture_output=True, text=True, env=self.env, cwd=self.tmp)
+        r = subprocess.run([os.path.join(root, 'foreman')], capture_output=True, text=True, env=self.env, cwd=self.tmp)
         self.assertEqual(r.returncode, 1)
         self.assertIn('run ./setup.sh here first', r.stderr)
         self.assertEqual(self.calls(), [])
@@ -151,6 +153,12 @@ class Leader(Base):
         r = subprocess.run([os.path.join(root, 'leader'), '--continue'], capture_output=True, text=True, env=self.env, cwd=self.home)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.calls(), [{'argv': ['--plugin-dir', f'{root}/mods/jobdesk', '--plugin-dir', f'{root}/mods/reviewdesk', '--continue'], 'cwd': root}])
+
+    def test_the_old_name_still_starts_it(self):
+        root = self.copy(with_config=True)
+        r = subprocess.run([os.path.join(root, 'leader')], capture_output=True, text=True, env=self.env, cwd=self.home)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls(), [{'argv': ['--plugin-dir', f'{root}/mods/jobdesk', '--plugin-dir', f'{root}/mods/reviewdesk'], 'cwd': root}])
 
 
 class Projects(Base):

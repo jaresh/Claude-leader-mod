@@ -1,0 +1,236 @@
+# Simulation log
+
+A record of running the leader on a simulated project, as a developer would day to day: what worked,
+what didn't, and what was fixed. Each fix lands on the simulation branch and goes into one PR.
+
+**The project:** a small build system for Linux driver modules. Two toy drivers are built against a
+matrix of kernel versions, with a nightly job that runs the unit tests and the matrix and writes a
+report. It is a plain git repository with no remote, so nothing in it reaches GitHub.
+
+**Budget:** Claude on a subscription whose 5-hour and weekly windows jobdesk cannot see. Copilot on a
+small monthly allowance, set in AIC in `local/config.json`. Only small jobs.
+
+## Day 1
+
+### Setup
+
+| Check | Result |
+|---|---|
+| Test suites (`claude plugin test`, the Python tests for the helpers and for setup) | ✓ all pass before any change |
+| `./leader` from the repo, the project registered in `projects/driverbuild/project.json` | ✓ the leader starts jobs on it |
+| A Copilot cap in AIC, shown by `/budget` | ✓ |
+| A dev session's copy of the mods under `~/.claude/dev-mods` | ✗ it was an older build than the repo, so its tools tested old code. Fixed by working only through `./leader`, which loads the repo's mods. |
+
+### Smoke test: one read-only investigation on Copilot
+
+The job: run the unit tests and the build matrix and report the result. Read only.
+
+| Step | Result |
+|---|---|
+| A model Copilot doesn't offer (`claude-haiku-4.5`) | ✓ the job failed at once, and the leader asked which model to retry on, with options |
+| A retry on `auto` | ✓ started, with the plan gate and the findings gate in order |
+| Gates and options in the leader, `job_answer` | ✓ |
+| The Copilot worker running commands | ✗ every shell call failed: see finding 1 |
+| The job's result | ✗ the job reached its gates and then "done" with results that no command produced: see finding 2 |
+
+### Smoke test 2, after the owner enabled envfs
+
+| Step | Result |
+|---|---|
+| `/jobdesk doctor` | ✓ `/bin/bash: Copilot workers can run commands`, every Copilot flag in its help |
+| The job on Copilot (`auto`) | ✓ ran both commands for real; the findings quote the matrix's `SKIP` lines |
+| Copilot's toolbox bridge | ✓ connected in 75 ms (Copilot logs this at ERROR level, which is only its wording) |
+| The leader at the findings gate, told to ask | ✓ it asked "Which option do you want?" instead of choosing |
+| The leader's own account of the job | ✗ once it said job #3 was still running, with a stale "starting copilot…" note, while the status line had it waiting at its findings gate: see finding 6 |
+
+## Day 2
+
+A working day on the project, with the leader driven through a pseudo-terminal as the owner would use
+it. Overnight, two teammates' commits broke the nightly: a watchdog timer in `netdemo` calls
+`del_timer_sync`, which kernel 6.15 no longer has, and kernel 6.15 joined the matrix. A unit test that
+hardcoded the newest kernel broke with it.
+
+| Scenario | Result |
+|---|---|
+| Morning: "where do things stand?" | ✓ three lines, opened with `[info]`; the `job_status` call is one quiet line |
+| `/projects`, `/projects remove` of a stale project | ✓ after finding 12; before it, `/project` never ran |
+| "The nightly went red, find out why, change nothing" | ✓ the right cause and fix in 13 s; ✗ it did the work itself and guessed about a file it had not read: finding 19 |
+| An implementation job on Claude for the fix | ✓ plan gate, review gate, honest summary; ✗ the worker worked in the owner's checkout: finding 13 |
+| "go" at the plan gate | ✓ the ★ option: finding 3 holds in a real run |
+| "Where's job 1 at?" mid-run | ✓ `job_status` first, then a check of the repo that found where the changes really were: finding 6 holds |
+| `/jobs clean` | ✗ the project's worktree was kept: finding 14; ✓ after the fix |
+| A small feature on Copilot (`matrix --only <driver>`, with tests) | ✗ two tries failed on the default model: finding 15; ✓ after the fix: plan to review in about 30 s, in its own worktree, committed on its own branch, the owner's checkout untouched |
+| A retro over four jobs | ✓ accurate proposals and an honest note on the failed tries; ✗ its knowledge facts were dropped: finding 16 |
+| Claude past its switch point | ✓ the next job went to Copilot by itself, and the job log says why |
+| The leader closed with a job at its gate | ✓ after a restart the job still waited, and the leader asked about it |
+| Onboarding on Copilot | ✓ an accurate knowledge file of the project, for a few cents |
+
+## Findings
+
+1. **Copilot CLI's shell is hardcoded to `/bin/bash`.** *Environment, now detected.*
+   - Copilot CLI 1.0.61 starts its shell as `/bin/bash`, whatever `PATH` or `$SHELL` say. NixOS has
+     no `/bin/bash`, so each command fails with `Failed to start bash process`.
+   - Ruled out on the way: the PTY module loads and forks bash when called directly, and `bash`,
+     `bubblewrap` and `/dev/ptmx` all work.
+   - *Fixed:* `/jobdesk doctor` reports a missing `/bin/bash` when Copilot is installed, with the NixOS
+     remedy (`services.envfs.enable = true;` or a `/bin/bash` link).
+   - *After the owner enabled envfs:* Copilot's shell runs. But `stat /bin/bash` still fails from some
+     processes: envfs answers a lookup only when the calling process has bash on its `PATH`. So doctor
+     starts `/bin/bash -c true` instead of checking that the file exists, the same thing Copilot does.
+2. **A Copilot run whose shell never started was taken at its word.** *Bug, fixed.*
+   - With no shell, the model still wrote the output it expected (asked to `echo hello-sim`, it
+     answered `hello-sim`), and jobdesk turned its plan and result into gates and "done".
+   - *Fixed:* jobdesk counts the run's `Failed to start bash process` lines. Such a run fails, its
+     `<job-input>` and `<job-done>` markers are made inert, and the owner and the leader are told,
+     last in the report so the 200 characters kept on the job include it, that nothing was run.
+   - *Tests:* the helper, built from Copilot's real output, and a run through the test world that
+     claims a plan and exits 0.
+3. **The leader chose a gate option the owner didn't name.** *Fixed; holds in a real run (day 2).*
+   - The owner said "J2 goes". The leader answered with option 2 ("Approve after rerun"), not the
+     recommended one, and explained why afterwards.
+   - `job_answer` says to use only a decision the owner stated. Its choice was sensible, but the owner
+     never picked an option.
+   - *Fixed:* the guidance says it plainly: a plain "go", "yes" or "approve" means the ★ option, any
+     other only when the owner names it, and a better idea is said and asked, not answered. A test pins
+     the wording. On day 2, with the guidance reaching the leader (finding 10), "go" became the ★ option.
+4. **A run with no usage summary is charged one premium request.** *Partly fixed.*
+   - A run that failed before Copilot started work printed no summary, and the ledger added the
+     fallback of one premium request, far more than a real small run reports in AI credits.
+   - *Fixed for the common case:* a run Copilot refused for its model (finding 15) costs nothing. Other
+     runs without a summary still get the fallback.
+5. **The model a Copilot plan offers isn't checked.** *Fixed by finding 15.*
+6. **The leader once described a job from memory, not from jobdesk's state.** *Fixed; holds in a real run (day 2).*
+   - Asked about job #3, it said the job was running with a stale note, while the status line had it
+     at its findings gate. The leader runs on a small model (Haiku) and seems to have skipped
+     `job_status`.
+   - *Fixed:* the guidance says what is remembered of a job goes stale within minutes, so the leader
+     calls `job_status` in the same turn before it tells the owner what a job is doing. A test pins the
+     wording. On day 2 it called `job_status` before every answer about a job.
+7. **Doctor passed a runner at its limit.** *Bug, fixed.*
+   - `✓ spend limits: claude <spent>/<limit> day … ✖`: a tick next to a runner that takes no jobs,
+     which the leader then summed up as "OK overall".
+   - *Fixed:* a runner at its limit makes the line `!` and says so (`claude at the limit: no jobs go
+     there unless forced`). Tested both ways.
+8. **Doctor lists every missing credential on its own line.** *Open, usability.*
+   - Ten lines for Jira, Confluence, the service API and test reports, which this project doesn't
+     use, bury the lines that matter.
+   - A candidate fix: one line per system, or a pointer to `disable` for the core tools not in use.
+9. **A project registered by hand is never onboarded.** *As designed, noted.*
+   - Doctor says `no knowledge file yet (/projects onboard driverbuild)`. Onboarding starts by itself
+     only for projects added through setup or `/projects add`.
+10. **The leader's guidance never reached its system prompt.** *Fixed (day 2).*
+   - The leader printed: `jobdesk: its prompt.compose hook was skipped. "cc-plugin-sec-default" runs
+     first and sent the event on past it.`
+   - The cause: `cc-plugin-sec-default` is a required built-in. The engine lets it pass over a
+     user-tier plugin's `prompt.compose` hook on purpose. That is a guard, and jobdesk does not try to
+     get past it.
+   - *Fixed:* jobdesk writes its rules to `local/leader-guidance.md` at each start and whenever a retro
+     changes them, and `./leader` hands the file to Claude Code with `--append-system-prompt`, the
+     owner's own way in. The rules take effect from the next start. The `prompt.compose` hook is gone:
+     its notice only confused the leader, which passed it on to the owner as a warning.
+   - *Seen working:* the first reply after a restart opened with a label, as the rules now ask.
+11. **Cost: the subscription's 7-day window was nearly used up.** *Constraint.*
+   - The pane showed the subscription's 5-hour and 7-day windows, the 7-day one nearly full. Claude's
+     per-job spend estimate says nothing about these windows, which are what actually limit the
+     owner.
+   - On day 2 the 5-hour window rose fast: about half an hour of driving (one Claude worker job, one
+     retro and some 25 leader turns) took a third of it. The leader's own turns are not free.
+   - A candidate improvement: the leader and doctor read the subscription windows and warn near them.
+12. **`/project` never ran.** *Bug, fixed (day 2).*
+   - `claude plugin validate` warned: `"/project" is a name Claude Code ships: $.command.register
+     refuses it and the hook that calls it is skipped`. The tests call the hook directly, so they
+     passed.
+   - *Fixed:* the command is `/projects`, in the code, its messages, the tests and the README.
+13. **A Claude worker changed the owner's checkout.** *Bug, fixed (day 2); the root cause half open.*
+   - The job had a worktree of its own. The worker read "Project driverbuild, at <path>" in its
+     prompt, went there, switched the owner's checkout to a new branch and left its edits
+     uncommitted in it. The worktree stayed empty. The leader noticed and asked the owner.
+   - Both worker runs record the leader's folder as their working directory, though jobdesk started
+     the first with the worktree as `cwd`. Whether the engine applies `cwd` to a plugin's subagent is
+     not settled; the fix holds either way.
+   - *Fixed:* the worker's prompt names the worktree it works in, and says the project's folder is the
+     owner's checkout, to read (it holds what git ignores, such as the nightly reports) but never to
+     change. The worker guard refuses an edit in the checkout, or a shell command that names it and
+     changes files or git state there. Unit tests and a test-world run pin both. Copilot runs as its own
+     process started in the worktree, and on day 2 it stayed there.
+14. **`/jobs clean` never removed a project's worktree.** *Bug, fixed (day 2).*
+   - It ran `git worktree remove` in the leader's folder, which does not know a project's worktrees.
+   - *Fixed:* it asks the repository the worktree was made from. Tested; seen working.
+15. **Copilot's default model was one the plan does not offer.** *Bug, fixed (day 2).*
+   - Every Copilot job without a model named failed at once on `claude-sonnet-4.5`, and so did the
+     leader's retry "on the default", which was the same model. Each try was charged.
+   - *Fixed:* the default is `auto`, so Copilot picks a model the plan offers; a run refused for its
+     model costs nothing. The retro of the day proposed the same rule for the leader on its own.
+16. **A retro's facts about a project never onboarded were dropped.** *Bug, fixed (day 2).*
+   - Facts were written only into an existing `knowledge.md`. The retro said "applied 5 of 5" and three
+     of them went nowhere. And an onboarding that rewrites the file would have lost the facts earlier
+     retros added.
+   - *Fixed:* the facts start the file when there is none, and an onboarding keeps those under
+     Learned. Tested, and the test fails on the old code.
+17. **Claude workers run on the session's model.** *Fixed (day 2, later): see finding 20.*
+   - The leader's requests go to a small model, but a worker keeps the session's own unless its phase
+     names one, and no default phase does. Started with Claude Code's default, every worker ran on the
+     most expensive model.
+   - The owner chose: the leader picks a model per job, by how hard the job is.
+18. **The chat was noisy.** *Fixed (day 2).*
+   - The owner asked for only what matters in the leader's chat. Now each reply opens with a label
+     (`[decide]`, `[job #N]`, `[done]`, `[warn]`, `[info]`), keeps to a few lines, and leaves out its
+     own steps and engine notices. A jobdesk tool call is one dim line (`◦ job status ✓`), and its
+     result is left out unless it is an error; ctrl+o shows both in full.
+   - The model's thinking has no render hook a mod can change; in the terminal it was not shown in
+     the chat. A long diagnosis or a summary of finished work still runs past three lines, which is
+     fair. The engine's own "reloaded" lines appear only while a mod is edited live.
+19. **The leader did an investigation itself and stated a guess.** *Fixed (day 2, later): see finding 21.*
+   - Asked to find why the nightly failed, it ran the commands itself instead of starting a job. That
+     was quick and cheap, and its fix was right. But it said the kernel API table "probably doesn't
+     list the timer functions", a file it had not read. It does list them, and its check is what
+     failed the build.
+   - A candidate rule: say what was checked, and never describe a file not read.
+20. **A worker's model by the job's difficulty.** *Done (day 2, later), at the owner's request.*
+   - `job_start` and `jobs_start` take a difficulty the leader judges: simple runs a Claude worker on
+     Haiku, normal on Sonnet, hard on Opus. Per million tokens, input/output, from the published price
+     list: Haiku 5.5 $0.10/$0.50, Sonnet 5.5 $2/$10, Opus 5.5 $4/$20. A job without one runs on Sonnet.
+   - The same list prices Haiku 5.5 at five times its rate for a prompt over 100,000 tokens, while the
+     leader was compacted only at 140k. It is compacted at 90k now.
+   - The Claude spend jobdesk shows is Claude Code's own estimate: real token counts, priced at the
+     API's list prices. On a subscription it is a measure of use, not the bill.
+21. **The leader only delegates.** *Done (day 2, later), at the owner's request.*
+   - Its own `Bash`, `Read`, `Edit`, `Write`, `Grep` and `Glob` calls are refused, and its rules say a
+     quick check is a job too (a simple one, on Haiku). `"delegateOnly": false` gives the tools back.
+   - *Seen working:* asked whether the nightly was green, the leader started a job. Claude was past its
+     daily limit, so the job went to Copilot, and the leader asked before forcing Claude.
+22. **A day's jobs vanished from the leader.** *Bug, fixed (day 2, later).*
+   - After two restarts the leader showed one job, and the store held only that one: an empty list had
+     been saved over the earlier jobs. Who wrote it is not certain; a second Claude Code process with an
+     older jobdesk build shares the store, and a failed read at start would do the same.
+   - *Fixed:* jobdesk never saves an empty job list, and a session that could not read the stored jobs
+     saves none over them. Tested, and the test fails on the old code.
+23. **A quick check stops at a plan gate.** *Fixed: see finding 25.*
+   - "Is the nightly green?" became an investigation that waits for the owner to approve its plan. For a
+     simple job that round trip costs more than the check. A candidate: simple jobs skip the plan gate.
+
+24. **The leader is called Foreman.** *Done (day 2, later), at the owner's request.*
+   - Every command is `/foreman-<name>` (`/foreman-jobs`, `/foreman-projects`, `/foreman-doctor`,
+     `/foreman-review`, …), so none can clash with a command Claude Code ships, as `/project` did. The
+     launcher is `./foreman`; `./leader` still works. Commands quoted above use the names of the time.
+25. **A check had to wait for a plan approval.** *Fixed (day 2, later): the `execution` kind.*
+   - Finding 23's case. A new kind, `execution`, runs one simple, clearly stated task and reports:
+     Run → Report, read-only, no gate and no worktree. The leader's rules point checks, runs and lookups
+     at it.
+
+## Simulated project work
+
+### Day 1, done by hand while the Copilot worker was blocked
+
+- The nightly failed: `gpudemo` was built on kernels 5.4 and 5.9, below its minimum of 5.10.
+- *Fix in the project:* a kernel below a driver's minimum is reported as `SKIP`, and only a real
+  build error fails the nightly. With a test, the matrix exits 0 and the nightly is green.
+
+### Day 2
+
+- The build gained a stand-in compile step that checks driver sources against a table of kernel
+  functions and understands `LINUX_VERSION_CODE` guards.
+- The overnight break was fixed by job #1: `timer_delete_sync()` from 6.2 on, `del_timer_sync()`
+  below, and the test reads the newest kernel from `kernels.txt`. Merged, the nightly is green.
+- Job #4 (Copilot) added `build.py matrix --only <driver>` with two tests. Merged.
+- Job #6 (Copilot) wrote the project's knowledge file.

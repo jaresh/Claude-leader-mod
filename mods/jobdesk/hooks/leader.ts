@@ -1,7 +1,7 @@
 // The leader's settings, pure: the plugin's options give the defaults and
 // each developer's `leader` section in ~/.claude/jobdesk/config.json overrides them.
 
-export type LeadSettings = { model: string; effort?: Effort; compactAt: number; idleMinutes: number; idleMinTokens: number }
+export type LeadSettings = { model: string; effort?: Effort; compactAt: number; idleMinutes: number; idleMinTokens: number; delegateOnly?: boolean }
 export type Effort = 'low' | 'medium' | 'high' | 'xhigh' | 'max'
 export const EFFORTS: readonly Effort[] = ['low', 'medium', 'high', 'xhigh', 'max']
 
@@ -15,5 +15,6 @@ export function leadSettings(defaults: LeadSettings, raw: unknown): LeadSettings
     compactAt: n(r.compactAt, 0) ?? defaults.compactAt,
     idleMinutes: n(r.idleMinutes, 0) ?? defaults.idleMinutes,
     idleMinTokens: n(r.idleMinTokens, 0) ?? defaults.idleMinTokens,
+    delegateOnly: typeof r.delegateOnly === 'boolean' ? r.delegateOnly : defaults.delegateOnly,
   }
 }

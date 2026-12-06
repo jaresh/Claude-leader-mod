@@ -3,7 +3,7 @@
 // `copilot --help` and adjusted in one place.
 //
 // Checked against GitHub Copilot CLI 1.0.61 (`copilot --help`, `copilot help
-// permissions`, a real `-p` run). /jobdesk doctor checks the flags against the
+// permissions`, a real `-p` run). /foreman-doctor checks the flags against the
 // installed CLI's help.
 
 export type CopilotRun = {
@@ -94,7 +94,29 @@ export function phaseLine(line: string): { phase: string; note: string } | undef
   return m ? { phase: m[1]!.trim(), note: (m[2] ?? '').trim() } : undefined
 }
 
-export const COPILOT_PROTOCOL = `You are a worker of the jobdesk system, run through Copilot CLI. A lead session gives you one job; the owner of the project answers its gates.
+/**
+ * Copilot CLI starts its shell as /bin/bash. Where that path is missing (NixOS, some containers)
+ * every shell call fails, and the model may still write the output it expected: a report whose
+ * commands never ran. The run's own output says so, one line per failed call.
+ */
+export const SHELL_FAILED = /Failed to start bash process/g
+
+/** How many of a run's shell calls could not start, from its output. */
+export function shellFailures(output: string): number {
+  return output.match(SHELL_FAILED)?.length ?? 0
+}
+
+/**
+ * What the owner reads instead of a report whose commands could not run: the worker's text with its
+ * gate and done markers made inert (a plan or a result built on commands that never ran is not one to
+ * approve), then why, last, as the end of a report is the part that is kept.
+ */
+export function shellFailedReport(failures: number, output: string): string {
+  const inert = output.replace(/<(\/?)job-(input|done)\b/g, '[$1job-$2')
+  return `The worker's report, unverified:\n${inert}\n\nCopilot's shell could not start: ${failures} command${failures === 1 ? '' : 's'} failed, so nothing in this report was run. Copilot runs its shell as /bin/bash; see /foreman-doctor.`
+}
+
+export const COPILOT_PROTOCOL =`You are a worker of the jobdesk system, run through Copilot CLI. A lead session gives you one job; the owner of the project answers its gates.
 
 Rules:
 - Work only on the phases you are told to run now, in order, then stop.
@@ -106,3 +128,8 @@ Rules:
 - Never push, open PRs, comment on GitHub or contact any outside service. Those need the owner.
 - Use the jobdesk MCP server's tools (tb_…) for the systems they cover: they carry the credentials you need. Never look for tokens or passwords yourself, and never print one.
 - In read-only phases you may read, search and run read-only commands, but not edit files.`
+
+/** Copilot refused the run's model before doing any work: the plan does not offer it. */
+export function modelRefused(output: string): boolean {
+  return /Model "[^"]+" from --model flag is not available/.test(output)
+}

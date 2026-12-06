@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Sets up the leader in one go: ./setup.sh   Then, each morning: ./leader
+"""Sets up the leader in one go: ./setup.sh   Then, each morning: ./foreman
 
 The leader lives in this repo and works on any project on disk. Everything it keeps
 is here too, ignored by git: local/ (your config, tools, credential policy and vault,
@@ -145,7 +145,7 @@ class Setup:
         leader = {
             'model': self.ask('Leader model ("" for the session\'s own)', leader.get('model', 'claude-haiku-5-5')),
             'effort': leader.get('effort', 'medium'),
-            'compactAt': leader.get('compactAt', 140000),
+            'compactAt': leader.get('compactAt', 90000),
             'idleMinutes': leader.get('idleMinutes', 5),
         }
         config = {
@@ -285,7 +285,7 @@ def needs_of(path):
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(description='Sets up the leader: ./setup.sh, then ./leader')
+    p = argparse.ArgumentParser(description='Sets up the leader: ./setup.sh, then ./foreman')
     p.add_argument('--yes', action='store_true', help='take every default, ask nothing')
     p.add_argument('--reconfigure', action='store_true', help='ask the config questions again')
     p.add_argument('--project', action='append', metavar='PATH|URL', help='a project to add: a folder, or a git URL cloned into repos/ (repeat for more)')
@@ -302,8 +302,8 @@ def main(argv=None):
     s.connect_systems(config)
     s.add_projects()
     print(f'\n{"Done" if not s.problems else f"Done, with {s.problems} problem(s) above"}. Start the leader from this folder, each morning:')
-    print('  ./leader')
-    print('Then: /jobdesk doctor checks everything from inside; "add the project ~/work/app" or /project add <path or URL> adds one;')
+    print('  ./foreman')
+    print('Then: /foreman-doctor checks everything from inside; "add the project ~/work/app" or /project add <path or URL> adds one;')
     print('"on app, find out why invoices are slow" delegates a job.')
     return 0 if not s.problems else 1
 
