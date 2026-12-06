@@ -58,7 +58,7 @@ test('a runner near a limit hands jobs to the other; at its limit it takes none;
   expect(route('copilot', false, undefined, at(1000), NOW)).toEqual({ runner: 'copilot' })
 })
 
-test('a runner with limits of 0, as /jobdesk init writes them, shows its spend and no limit', () => {
+test('a runner with limits of 0, as /foreman-init writes them, shows its spend and no limit', () => {
   const fresh = parseBudgets({ claude: { daily: 0, monthly: 0 } })!
   const l = addSpend(emptyLedger(), 'claude', 3.5, NOW)
   expect(brief(standing(fresh, l, 'claude', NOW))).toBe('claude $3.50 mo, no limit')

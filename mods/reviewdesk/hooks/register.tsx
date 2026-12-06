@@ -181,13 +181,13 @@ export const register: Register = on => {
     // One refused registration (a name taken by a built-in) must not stop the rest.
     const soft = (p: Promise<unknown>) => p.catch(err => $.ui.log(`reviewdesk: ${String(err)}`))
     await soft($.command.register({
-      name: 'reviewdesk',
-      description: 'Review the working changes with an agent, comments on lines: /reviewdesk [base] · /reviewdesk open · /reviewdesk send',
+      name: 'foreman-review',
+      description: 'Review the working changes with an agent, comments on lines: /foreman-review [base] · /foreman-review open · /foreman-review send',
       argumentHint: '[base] | open | send',
     }))
     await soft($.command.register({
-      name: 'comment',
-      description: 'Comment on a diff line: /comment <path:line> <text>, or select code with the mouse and /comment <text>',
+      name: 'foreman-comment',
+      description: 'Comment on a diff line: /foreman-comment <path:line> <text>, or select code with the mouse and /foreman-comment <text>',
       argumentHint: '[path:line] <text>',
     }))
     await $.tool.register({
@@ -205,7 +205,7 @@ export const register: Register = on => {
     result: await startReview($, String((e as unknown as Record<string, unknown>).base ?? 'HEAD')),
   })).catch((_$, _e, next) => ({ result: `reviewdesk: review_start failed: ${String(next.error ?? 'unknown error').slice(0, 300)}` }))
 
-  on('command.run', { command: 'reviewdesk' }, async ($, e) => {
+  on('command.run', { command: 'foreman-review' }, async ($, e) => {
     const arg = String(e.args ?? '').trim()
     if (arg === 'send') return { text: await sendReview($) }
     if (arg === 'open') {
@@ -215,13 +215,13 @@ export const register: Register = on => {
     return { text: await startReview($, arg || 'HEAD') }
   })
 
-  on('command.run', { command: 'comment' }, async ($, e) => {
+  on('command.run', { command: 'foreman-comment' }, async ($, e) => {
     const arg = String(e.args ?? '').trim()
     const r = await read($, review)
-    if (r.lines.length === 0) return { text: 'No review open. Run /reviewdesk first.' }
+    if (r.lines.length === 0) return { text: 'No review open. Run /foreman-review first.' }
     const at = /^(\S+):(\d+)\s+([\s\S]+)$/.exec(arg)
     if (at) return { text: await addComment($, at[1]!, Number(at[2]), at[3]!.trim()) }
-    if (!arg) return { text: 'Usage: /comment <path:line> <text>, or select code and /comment <text>' }
+    if (!arg) return { text: 'Usage: /foreman-comment <path:line> <text>, or select code and /foreman-comment <text>' }
     // A selection in the transcript: find its first line in the diff.
     const picked = await $.ui.selection()
     const first = picked?.text.split('\n').map(s => s.trim()).find(Boolean)
@@ -271,7 +271,7 @@ export const register: Register = on => {
     const { Box, Text, Button, Input } = $.ui.resolve(e)
     const r = await read($, review)
     if (r.lines.length === 0) {
-      return <Text dimColor>No review open. Type /reviewdesk, or ask the leader to review your changes.</Text>
+      return <Text dimColor>No review open. Type /foreman-review, or ask the leader to review your changes.</Text>
     }
     const files = [...new Set(r.lines.map(l => l.path))]
     const sel = r.lines[r.selected]!

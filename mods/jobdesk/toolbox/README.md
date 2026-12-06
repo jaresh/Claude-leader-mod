@@ -1,8 +1,8 @@
 # jobdesk core toolbox
 
-These are the core tools: the same for everyone who installs jobdesk. Each `*.json` file here covers one system and is loaded at session start. To add a core tool, add it to the right file, or add a new file for a new system, then open a pull request. `/tools reload` picks up the change without a restart.
+These are the core tools: the same for everyone who installs jobdesk. Each `*.json` file here covers one system and is loaded at session start. To add a core tool, add it to the right file, or add a new file for a new system, then open a pull request. `/foreman-tools reload` picks up the change without a restart.
 
-Projects add tools of their own in `.claude/jobdesk/tools.json` or `.claude/jobdesk/tools/*.json`. Each person adds theirs in `~/.claude/jobdesk/tools.json` or `~/.claude/jobdesk/tools/*.json`. A project or personal tool with the same name as a core tool replaces it, and `/tools` shows which one won.
+Projects add tools of their own in `.claude/jobdesk/tools.json` or `.claude/jobdesk/tools/*.json`. Each person adds theirs in `~/.claude/jobdesk/tools.json` or `~/.claude/jobdesk/tools/*.json`. A project or personal tool with the same name as a core tool replaces it, and `/foreman-tools` shows which one won.
 
 | File | Category | Tools |
 |---|---|---|

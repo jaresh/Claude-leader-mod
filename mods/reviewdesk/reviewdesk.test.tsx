@@ -39,7 +39,7 @@ test('agent findings land on their lines; the owner accepts, comments and sends'
   on('session.start', (_, e) => ({ cwd: e.cwd }))
 
   await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
-  const started = await $.command.run({ command: 'reviewdesk', args: '' } as never)
+  const started = await $.command.run({ command: 'foreman-review', args: '' } as never)
   expect(started.text).toContain('Reviewing 1 file against HEAD')
 
   const report = await $.agent.report({

@@ -3,7 +3,7 @@
 //
 // The figures are estimates: Claude Code prices its own requests locally (not
 // the bill), and Copilot's are counted from the premium requests it reports.
-// `/budget spent` sets them from the real dashboards.
+// `/foreman-budget spent` sets them from the real dashboards.
 
 import type { BudgetConfig, CopilotLimits, Ledger, Runner } from '../types'
 export type { BudgetConfig, CopilotLimits, Ledger, Runner }
@@ -146,7 +146,7 @@ export function brief(s: Standing): string {
   const money = (n: number) => `$${n < 100 ? n.toFixed(2) : Math.round(n)}`
   if (s.state === 'off') return `${s.runner} ${money(s.month)} mo, no limit`
   const parts = [s.daily ? `${money(s.today)}/${s.daily} day` : '', s.monthly ? `${money(s.month)}/${s.monthly} mo` : ''].filter(Boolean)
-  // Limits of 0 are "none yet" (/jobdesk init writes them so): the spend shows, with no limit beside it.
+  // Limits of 0 are "none yet" (/foreman-init writes them so): the spend shows, with no limit beside it.
   if (parts.length === 0) return `${s.runner} ${money(s.month)} mo, no limit`
   return `${s.runner} ${parts.join(' ')}${s.state === 'low' ? ' ⚠' : s.state === 'out' ? ' ✖' : ''}`
 }

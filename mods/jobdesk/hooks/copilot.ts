@@ -3,7 +3,7 @@
 // `copilot --help` and adjusted in one place.
 //
 // Checked against GitHub Copilot CLI 1.0.61 (`copilot --help`, `copilot help
-// permissions`, a real `-p` run). /jobdesk doctor checks the flags against the
+// permissions`, a real `-p` run). /foreman-doctor checks the flags against the
 // installed CLI's help.
 
 export type CopilotRun = {
@@ -113,7 +113,7 @@ export function shellFailures(output: string): number {
  */
 export function shellFailedReport(failures: number, output: string): string {
   const inert = output.replace(/<(\/?)job-(input|done)\b/g, '[$1job-$2')
-  return `The worker's report, unverified:\n${inert}\n\nCopilot's shell could not start: ${failures} command${failures === 1 ? '' : 's'} failed, so nothing in this report was run. Copilot runs its shell as /bin/bash; see /jobdesk doctor.`
+  return `The worker's report, unverified:\n${inert}\n\nCopilot's shell could not start: ${failures} command${failures === 1 ? '' : 's'} failed, so nothing in this report was run. Copilot runs its shell as /bin/bash; see /foreman-doctor.`
 }
 
 export const COPILOT_PROTOCOL =`You are a worker of the jobdesk system, run through Copilot CLI. A lead session gives you one job; the owner of the project answers its gates.

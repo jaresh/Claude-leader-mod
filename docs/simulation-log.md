@@ -205,9 +205,18 @@ hardcoded the newest kernel broke with it.
      older jobdesk build shares the store, and a failed read at start would do the same.
    - *Fixed:* jobdesk never saves an empty job list, and a session that could not read the stored jobs
      saves none over them. Tested, and the test fails on the old code.
-23. **A quick check stops at a plan gate.** *Open.*
+23. **A quick check stops at a plan gate.** *Fixed: see finding 25.*
    - "Is the nightly green?" became an investigation that waits for the owner to approve its plan. For a
      simple job that round trip costs more than the check. A candidate: simple jobs skip the plan gate.
+
+24. **The leader is called Foreman.** *Done (day 2, later), at the owner's request.*
+   - Every command is `/foreman-<name>` (`/foreman-jobs`, `/foreman-projects`, `/foreman-doctor`,
+     `/foreman-review`, …), so none can clash with a command Claude Code ships, as `/project` did. The
+     launcher is `./foreman`; `./leader` still works. Commands quoted above use the names of the time.
+25. **A check had to wait for a plan approval.** *Fixed (day 2, later): the `execution` kind.*
+   - Finding 23's case. A new kind, `execution`, runs one simple, clearly stated task and reports:
+     Run → Report, read-only, no gate and no worktree. The leader's rules point checks, runs and lookups
+     at it.
 
 ## Simulated project work
 

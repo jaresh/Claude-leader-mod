@@ -1,4 +1,6 @@
-# Claude-leader-mod
+# Foreman
+
+Foreman runs your work through one **lead session** that only delegates. Start it with `./foreman`; every command it adds is `/foreman-<name>` (`/foreman-jobs`, `/foreman-projects`, `/foreman-budget`, `/foreman-doctor`, …), so none clashes with Claude Code's own.
 
 Claude Code mods (plugins with a hooks module) for working through one **lead session**: it delegates typed jobs to workers (Claude subagents or GitHub Copilot CLI), tracks them live on an animated dashboard beside the chat, and stops at the gates you answer (plan approval, review). A second mod runs agent code reviews with comments on individual lines.
 
@@ -10,7 +12,7 @@ This is a proof of concept. Screenshots are from real CLI sessions; personal det
 git clone https://github.com/jaresh/Claude-leader-mod.git
 cd Claude-leader-mod
 ./setup.sh        # once
-./leader          # each morning
+./foreman          # each morning
 ```
 
 The leader is one session you start at the beginning of the day, in this repo. It manages every job you need done, on any project on disk.
@@ -32,9 +34,9 @@ The leader is one session you start at the beginning of the day, in this repo. I
 
 `--yes` takes every default and asks nothing.
 
-`./leader` starts Claude Code in this folder, from wherever you run it, with both mods loaded from `mods/`. jobdesk turns itself on only there: loaded in a session anywhere else, it leaves the model, compaction and the pane alone, and keeps only its credential guard.
+`./foreman` starts Claude Code in this folder, from wherever you run it, with both mods loaded from `mods/`. jobdesk turns itself on only there: loaded in a session anywhere else, it leaves the model, compaction and the pane alone, and keeps only its credential guard.
 
-Inside the leader, `/jobdesk doctor` checks everything again; `/projects` lists your projects, and `/projects add <path or git URL>` adds one. Or just ask: "add the project ~/work/shop", or "start a new project, billing, for the shop's invoices", which makes a new git repository in `repos/billing`.
+Inside the leader, `/foreman-doctor` checks everything again; `/foreman-projects` lists your projects, and `/foreman-projects add <path or git URL>` adds one. Or just ask: "add the project ~/work/shop", or "start a new project, billing, for the shop's invoices", which makes a new git repository in `repos/billing`.
 
 ## jobdesk mod
 
@@ -67,11 +69,11 @@ Inside the leader, `/jobdesk doctor` checks everything again; `/projects` lists 
   - Read-only phases can't Edit or Write.
   - Workers can't `git push`, `gh pr` or `gh api`.
   - Cancelled jobs are refused any further tool calls.
-- **Commands:** `/jobs` opens the pane. `/job <kind> <task>` starts a job without asking the leader. `/retro` runs a retro, and `/retro queue` lists the queue.
+- **Commands:** `/foreman-jobs` opens the pane. `/foreman-job <kind> <task>` starts a job without asking the leader. `/foreman-retro` runs a retro, and `/foreman-retro queue` lists the queue.
 
 ### Copilot CLI jobs
 
-The leader can also hand a job to GitHub Copilot CLI: `job_start` with `runner: "copilot"` (and optionally `model`), or `/job copilot <kind> <task>` (`/job copilot:auto …` picks the model, here Copilot's own choice). The dashboard tracks it like any other job, marked `⌁ COPILOT · <model>` with a `═` lane.
+The leader can also hand a job to GitHub Copilot CLI: `job_start` with `runner: "copilot"` (and optionally `model`), or `/foreman-job copilot <kind> <task>` (`/foreman-job copilot:auto …` picks the model, here Copilot's own choice). The dashboard tracks it like any other job, marked `⌁ COPILOT · <model>` with a `═` lane.
 
 - jobdesk starts Copilot as a child process (`hooks/copilot.ts` builds the command line). The worker prints `JOB-PHASE: <phase> · <note>` lines, which drive the live status, and ends with the same `<job-input>` / `<job-done>` blocks as a Claude worker.
 - **One session per job.** jobdesk names the job's Copilot session at its first run (`--session-id`). After you answer a gate, the same id resumes it, so Copilot keeps its whole conversation.
@@ -89,8 +91,8 @@ The leader can also hand a job to GitHub Copilot CLI: `job_start` with `runner: 
   - `--secret-env-vars`, naming every stored credential, so Copilot also strips them from its shell and MCP environments and redacts them from its output.
 
   These are Copilot's rules, not jobdesk's guard. A Copilot worker that reads the vault's key file with a plain `cat` isn't stopped, so use a passphrase or an OS keychain if that matters.
-- **Checked against Copilot CLI 1.0.61:** the flags against `copilot --help` and `copilot help permissions`, and a real job. In that job Copilot printed `JOB-PHASE` lines, called a toolbox tool through the bridge, stopped at the plan gate with options, resumed its session after the approval and stopped at the review gate. `/jobdesk doctor` checks the flags against the Copilot installed on your machine.
-- **Copilot's shell is `/bin/bash`.** Copilot CLI 1.0.61 starts every shell command there, whatever `PATH` or `$SHELL` say. Where it is missing (NixOS without envfs, some containers), each command fails with `Failed to start bash process`, and the model may still write the output it expected. jobdesk fails such a run and says no command ran, instead of passing on its plan or result, and `/jobdesk doctor` reports the missing path. On NixOS, `services.envfs.enable = true;` or a `/bin/bash` link fixes it.
+- **Checked against Copilot CLI 1.0.61:** the flags against `copilot --help` and `copilot help permissions`, and a real job. In that job Copilot printed `JOB-PHASE` lines, called a toolbox tool through the bridge, stopped at the plan gate with options, resumed its session after the approval and stopped at the review gate. `/foreman-doctor` checks the flags against the Copilot installed on your machine.
+- **Copilot's shell is `/bin/bash`.** Copilot CLI 1.0.61 starts every shell command there, whatever `PATH` or `$SHELL` say. Where it is missing (NixOS without envfs, some containers), each command fails with `Failed to start bash process`, and the model may still write the output it expected. jobdesk fails such a run and says no command ran, instead of passing on its plan or result, and `/foreman-doctor` reports the missing path. On NixOS, `services.envfs.enable = true;` or a `/bin/bash` link fixes it.
 - **Cost.** Copilot prints its stats on stderr (`AI Credits 0.12 (4s)`), and jobdesk adds them to the ledger; see [Spend limits](#spend-limits-claude-and-copilot).
 - Settings: `copilotCommand` (default `copilot`; e.g. `gh copilot --`) and `copilotModel` (default `auto`, which lets Copilot pick a model your plan offers; a model the plan does not offer fails the job at once, at no cost).
 - `tools/fake-copilot` is a stand-in that prints the protocol without doing any work, for trying the flow without Copilot installed. Point `copilotCommand` at it. With `FAKE_COPILOT_TOOL=tb_<name>` (and `FAKE_COPILOT_ARGS` as JSON) it also calls that toolbox tool through the bridge, as Copilot would.
@@ -131,7 +133,7 @@ To add a core tool, add it to a file there, or add a new file for a new system. 
   - Workers can't call them. They offer the action as an option at their next gate instead.
   - The leader asks you before using one.
 - **Workers** find the read tools listed in their first prompt.
-- `/tools` lists every tool by layer, with its type, category, what it replaces, the variables it needs and how often it was called. `/tools reload` re-reads the files.
+- `/foreman-tools` lists every tool by layer, with its type, category, what it replaces, the variables it needs and how often it was called. `/foreman-tools reload` re-reads the files.
 - **Repeated operations become tools.**
   - jobdesk records the shape of each shell command a worker runs. Inputs are reduced to placeholders: `gh run view 4411 --log-failed` counts as `gh run view N --log-failed`. It also records the toolbox tools the worker called.
   - The retro gets the operations that repeat across queued jobs, plus the current toolbox. It can propose a shell or http **tool**, with its command shown in full on the proposal.
@@ -143,7 +145,7 @@ Secrets for toolbox tools, such as `JIRA_TOKEN` or `SERVICE_API_TOKEN`, stay enc
 
 - **Adding one.** Run this in a terminal of your own; the input is hidden:
   `python3 mods/jobdesk/bin/jobdesk-cred set JIRA_TOKEN`
-  `/cred import JIRA_TOKEN` takes the value from an environment variable instead. In both cases the value goes straight into the store and never through the chat or a pane.
+  `/foreman-cred import JIRA_TOKEN` takes the value from an environment variable instead. In both cases the value goes straight into the store and never through the chat or a pane.
 - **Where it's kept.** The first backend that works, unless `JOBDESK_CRED_BACKEND` names one:
   - **macOS Keychain** (`security`);
   - **Linux Secret Service**, i.e. GNOME Keyring or KWallet (`secret-tool`);
@@ -151,17 +153,17 @@ Secrets for toolbox tools, such as `JIRA_TOKEN` or `SERVICE_API_TOKEN`, stay enc
     - The vault's key comes from `JOBDESK_VAULT_PASSPHRASE` (PBKDF2, 600k rounds) or from a random key file next to it.
     - With the key file, the vault protects against the file being copied, committed or read on its own. It can't protect against someone who can read your home folder. Use a passphrase or an OS keychain for that.
 - **Who gets what.** When a toolbox tool runs, jobdesk reads the credentials the tool `needs` from the store. It puts them in that tool's process environment only, never on a command line.
-  - **Default access.** A core tool that declares a credential in `needs` may use it. A project, personal or retro-proposed tool may use it only after `/cred allow JIRA_TOKEN my_tool`; globs such as `jira_*` work too.
-  - **Hosts.** `/cred hosts JIRA_TOKEN acme.atlassian.net` limits a credential to one host: an http tool gets it only for that host.
-  - Every use is logged in the pane (`⚿ JIRA_TOKEN → jira_issue`). Use counts show in `/cred`.
+  - **Default access.** A core tool that declares a credential in `needs` may use it. A project, personal or retro-proposed tool may use it only after `/foreman-cred allow JIRA_TOKEN my_tool`; globs such as `jira_*` work too.
+  - **Hosts.** `/foreman-cred hosts JIRA_TOKEN acme.atlassian.net` limits a credential to one host: an http tool gets it only for that host.
+  - Every use is logged in the pane (`⚿ JIRA_TOKEN → jira_issue`). Use counts show in `/foreman-cred`.
 - **Agents never see a value.** The leader and workers get names and policy only, from `cred_status`.
   - jobdesk cuts every value it has fetched out of all tool results, replacing it with `[credential JIRA_TOKEN]`. That covers toolbox output, Bash output and the rest.
   - No agent, the leader included, can read the vault, its key, the index or the policy, or run `jobdesk-cred get`. The guard refuses it, and refuses the store's folder itself or a wildcard in it (`cat local/*`, a Grep or Glob over the folder). If the guard itself fails, it refuses the call rather than letting it through.
   - Workers are told to ask for a missing credential at their next gate, not to look for one. The leader is told never to ask you to paste a secret into the chat.
 - **Commands:**
-  - `/cred` shows the store: names, which tools may use each, uses, and which credentials tools need that are missing.
-  - `/cred allow|revoke NAME TOOL` and `/cred hosts NAME HOST…` change the policy, kept in `local/credentials.json`.
-  - `/cred import NAME` and `/cred forget NAME` add or remove a credential.
+  - `/foreman-cred` shows the store: names, which tools may use each, uses, and which credentials tools need that are missing.
+  - `/foreman-cred allow|revoke NAME TOOL` and `/foreman-cred hosts NAME HOST…` change the policy, kept in `local/credentials.json`.
+  - `/foreman-cred import NAME` and `/foreman-cred forget NAME` add or remove a credential.
 - **Not covered:**
   - A Copilot worker gets credentials only through toolbox tools, by way of the bridge (see [Copilot CLI jobs](#copilot-cli-jobs)). Its own shell commands run outside Claude Code's hooks: the store is kept from it by Copilot's deny flags and a blanked environment, not by jobdesk's guard.
   - The Secret Service backend was run for real on GNOME Keyring. A throwaway credential was stored, listed, read back exactly (quotes, a backslash and `$` included), seen under `service=jobdesk`, and deleted. The macOS Keychain backend is tested only against a stand-in for `security`, which checks jobdesk's side: the arguments, the secret on stdin, and quoting. It refuses values with a line break, because `security -i` reads one command per line. The vault backend is tested for real.
@@ -186,7 +188,7 @@ The leader holds no job state of its own; jobdesk does.
   - **`compactAt`:** 90k tokens by default, under the 100k-token prompt past which Haiku 5.5 charges five times its rate. Right after a turn that leaves the context at `compactAt` or more, jobdesk compacts the leader; `0` turns that off. A request that still goes past 1.25 × `compactAt`, for example after one huge tool result, goes to the session's own model for that request, and the pane shows that in amber.
   - **`idleMinutes`:** idle compaction, described below, with `idleMinTokens`.
   - **`delegateOnly`:** on by default. The leader only delegates: its own `Bash`, `Read`, `Edit`, `Write`, `Grep` and `Glob` calls are refused, so even a quick check becomes a job. `false` gives it those tools back.
-  - The pane shows the leader's model, effort and context: `haiku-5-5 · medium effort · 42k/140k ctx`. `/jobdesk doctor` shows the settings in force.
+  - The pane shows the leader's model, effort and context: `haiku-5-5 · medium effort · 42k/140k ctx`. `/foreman-doctor` shows the settings in force.
 - **Jobs outlive the session.** jobdesk saves the jobs per project.
   - A restart brings them back.
   - A job that was running when the session ended returns as a question: **Resume** (a fresh worker continues from its phase, with a summary of the earlier runs) or cancel.
@@ -226,7 +228,7 @@ Each developer sets their own limits, and the leader delegates by them: when one
   - A runner past its share hands jobs to the other while that one has room. With the example above, at $17.50 of $25 today Claude's jobs go to Copilot.
   - When both are past their shares, the one with more room left takes the job. When both are at a limit, nothing starts and the leader asks you.
   - A runner with no limits set isn't used as a fallback: a developer without Copilot leaves `copilot` out.
-  - A runner you name yourself runs there whatever the limits: `/job claude <kind> <task>`, or the leader's `force: true` when you ask for it.
+  - A runner you name yourself runs there whatever the limits: `/foreman-job claude <kind> <task>`, or the leader's `force: true` when you ask for it.
 - **Tracking.**
   - **Ledger:** spend is kept per day and per runner in jobdesk's store, shared by every session and project. Months sum their days.
   - **Claude:** every few seconds, jobdesk adds what the session's Claude Code cost estimate grew by. That covers the leader and its Claude workers.
@@ -240,7 +242,7 @@ Each developer sets their own limits, and the leader delegates by them: when one
   - Claude Code prices its requests locally.
   - Claude usage outside jobdesk sessions isn't counted.
   - The wording of Copilot's usage summary wasn't checked against a real Copilot CLI.
-  - `/budget spent claude today 12.40` sets a figure from the real dashboard. For Copilot, give the dashboard's credits: `/budget spent copilot month 8500 aic`. `/budget` shows where each runner stands; `/budget reload` re-reads the config.
+  - `/foreman-budget spent claude today 12.40` sets a figure from the real dashboard. For Copilot, give the dashboard's credits: `/foreman-budget spent copilot month 8500 aic`. `/foreman-budget` shows where each runner stands; `/foreman-budget reload` re-reads the config.
 - **Where you see it.**
   - **Status line:** both runners against their limits, `claude $18.20/25 day $140/400 mo ⚠ · copilot $85.00/300 mo`. ⚠ means past `switchAt`, ✖ means at the limit.
   - **Pane:** the same, with which runner the next job goes to.
@@ -266,7 +268,7 @@ The built-in kinds are data (`KINDS` in `mods/jobdesk/hooks/register.tsx`). A re
 - **A worktree per job that changes code.** Jobs whose phases aren't all read-only run in a git worktree and branch of their own, `jobdesk/job-<n>-<stamp>`, under `local/worktrees`. Parallel jobs never touch each other's files, or yours.
   - The review gate and the result show what the job changed on its branch: commits, files and untracked files.
   - Merging is your call; the leader is told to name the branch and never merge it.
-  - `/jobs clean` removes the worktrees of ended jobs and keeps their branches. A worktree with uncommitted work is kept.
+  - `/foreman-jobs clean` removes the worktrees of ended jobs and keeps their branches. A worktree with uncommitted work is kept.
   - `"worktrees": false` in your config runs jobs in the repo itself.
 
 ### Fewer tokens
@@ -292,7 +294,7 @@ Every job that finishes (done, failed or cancelled) joins a retro queue. jobdesk
 
 The queue is kept per project in the mod's store, so it builds up across sessions. The pane shows `↻ retro N queued` with a **Run retro** button.
 
-When you want a retro, press that button, type `/retro`, or ask the leader (`retro_run`). It runs as a job of its own: **Gather → Analyse → Proposals ⏸ → Apply**.
+When you want a retro, press that button, type `/foreman-retro`, or ask the leader (`retro_run`). It runs as a job of its own: **Gather → Analyse → Proposals ⏸ → Apply**.
 
 A retro can also start on its own if you set `"retro": { "after": 8, "atDigest": 3 }` in your config:
 - one starts once a project has 8 finished jobs that no retro has covered yet;
@@ -301,7 +303,7 @@ A retro can also start on its own if you set `"retro": { "after": 8, "atDigest":
 - if you cancel it, the same jobs don't start another one;
 - each one is a model run, so leave the setting out if you only want retros when you ask.
 
-`/jobdesk init` writes these values for you.
+`/foreman-init` writes these values for you.
 
 - A read-only `jobdesk:retro` agent looks for patterns across the queued jobs. Examples: a gate you keep sending back, changes you keep asking for, blocked tools, or cancelled jobs.
 - It proposes at most 6 changes, each with the jobs that show the pattern:
@@ -335,22 +337,22 @@ A retro can also start on its own if you set `"retro": { "after": 8, "atDigest":
 **Auto-gates.** jobdesk records whether you approved a gate with the worker's recommended option, unchanged.
 - **What the retro sees.** It gets those counts per job kind and gate. For a gate you approved as recommended every time, at least 3 times, it may propose an auto-gate.
 - **What changes once you accept.** jobdesk approves that gate by itself with the recommended option, notes it in the log (`⏩ auto-gate`), and keeps the job moving with no wait for you or the leader. Questions are never auto-answered.
-- **Seeing and removing them.** `/gates` lists the rules; `/gates off N` makes that gate ask you again. The rules live with the project, in `projects/<name>/workflows.json` in the leader's folder.
+- **Seeing and removing them.** `/foreman-gates` lists the rules; `/foreman-gates off N` makes that gate ask you again. The rules live with the project, in `projects/<name>/workflows.json` in the leader's folder.
 
 ### Run it
 
-`./setup.sh` once, then `./leader` (see [Quick start](#quick-start)).
+`./setup.sh` once, then `./foreman` (see [Quick start](#quick-start)).
 
 Then:
-1. **Set up:** `./setup.sh` writes `local/config.json`; inside a session, `/jobdesk init` writes a starting one if there is none.
-2. **Check:** `/jobdesk doctor` checks your setup, one line each:
+1. **Set up:** `./setup.sh` writes `local/config.json`; inside a session, `/foreman-init` writes a starting one if there is none.
+2. **Check:** `/foreman-doctor` checks your setup, one line each:
    - git, `gh` (installed and logged in), `jq`, `curl`, `rg` and `python3`;
    - Copilot CLI, with every flag jobdesk passes checked against your `copilot --help`;
    - the credential store, and the credentials your tools still need;
    - your limits, slots, leader model and auto-gates.
 3. **Use it:** ask "Delegate an investigation job: find out what this repo is for." Answer the gates in the Jobs pane, or just tell the leader ("approve job 1").
 
-`/jobdesk digest` shows the day so far. With `"digest": "18:00"` in your config, it's sent once a day as a notification: jobs done and stopped, gates waiting for you, branches to merge, and spend.
+`/foreman-digest` shows the day so far. With `"digest": "18:00"` in your config, it's sent once a day as a notification: jobs done and stopped, gates waiting for you, branches to merge, and spend.
 
 ### Check it
 
@@ -378,22 +380,22 @@ These were captured with `tools/cli_screenshot.py`, which runs `claude` in a pse
 
 `mods/reviewdesk` runs a code review with an agent, with comments on individual lines.
 
-- `/reviewdesk [base]` loads `git diff <base>` (default `HEAD`) into a **Review** pane and starts a read-only `reviewdesk:reviewer` agent. Its findings (`bug` / `warning` / `nit`) appear in boxes under the lines they refer to. The leader can start the same review with the `review_start` tool ("review my changes").
-- `/reviewdesk open` gives the pane the keyboard:
+- `/foreman-review [base]` loads `git diff <base>` (default `HEAD`) into a **Review** pane and starts a read-only `reviewdesk:reviewer` agent. Its findings (`bug` / `warning` / `nit`) appear in boxes under the lines they refer to. The leader can start the same review with the `review_start` tool ("review my changes").
+- `/foreman-review open` gives the pane the keyboard:
   - `j` / `k` move to the next or previous line.
   - `n` jumps to the next open comment.
   - `a` / `d` accept or dismiss the finding on the selected line.
   - `s` sends the review.
   - The field at the bottom adds your comment to the selected line.
   - Esc returns to the prompt.
-- `/comment src/cli.ts:16 <text>` comments on any line from the prompt. If you select code in the transcript with the mouse, `/comment <text>` puts the comment on that line. In the desktop app you can right-click code and choose **Comment for review**.
-- `/reviewdesk send` (or **Send review**) collects the findings you accepted and all your comments. With jobdesk loaded it starts a `review-followup` job, which shows the comments and waits for your approval before fixing anything. Without jobdesk it sends them to the leader.
+- `/foreman-comment src/cli.ts:16 <text>` comments on any line from the prompt. If you select code in the transcript with the mouse, `/foreman-comment <text>` puts the comment on that line. In the desktop app you can right-click code and choose **Comment for review**.
+- `/foreman-review send` (or **Send review**) collects the findings you accepted and all your comments. With jobdesk loaded it starts a `review-followup` job, which shows the comments and waits for your approval before fixing anything. Without jobdesk it sends them to the leader.
 
 ```sh
 claude --plugin-dir mods/reviewdesk --plugin-dir mods/jobdesk
 ```
 
-To reproduce the demo, apply `examples/demo-repo-change/cli.ts` in a small repo and run `/reviewdesk`.
+To reproduce the demo, apply `examples/demo-repo-change/cli.ts` in a small repo and run `/foreman-review`.
 
 Screenshots:
 4. [Agent findings on their lines](docs/screenshots/4-review-findings.png)

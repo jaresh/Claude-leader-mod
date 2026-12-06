@@ -356,7 +356,7 @@ test('finished jobs queue for a retro; the owner accepts proposals and they chan
   // New jobs of the kind follow the new phases; the leader's prompt carries the new rule.
   await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'implementation', title: 'Add --words', task: 'A third flag.' })
   expect(spawns.at(-1)!.prompt).toContain('Plan ⏸(plan-approval) → Test first → Implement → Review ⏸(review)')
-  // The rules ./leader appends: rewritten when a retro changes them, so the next start carries the new rule.
+  // The rules ./foreman appends: rewritten when a retro changes them, so the next start carries the new rule.
   const guidance = writes.filter(w => w.path === '/repo/local/leader-guidance.md').at(-1)!.text
   expect(guidance).toContain('Give each job one change.')
   expect(guidance).toContain('AskUserQuestion')
@@ -374,7 +374,7 @@ test('finished jobs queue for a retro; the owner accepts proposals and they chan
 test('the leader rules are written for the launcher; a jobdesk tool call is one quiet line in the chat', async ($, on) => {
   const { writes } = world(on)
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
-  // ./leader appends this file at its next start: the rules reach the leader whatever the prompt hooks do.
+  // ./foreman appends this file at its next start: the rules reach the leader whatever the prompt hooks do.
   const rules = writes.find(w => w.path.endsWith('/local/leader-guidance.md'))
   expect(rules?.text).toContain('# jobdesk (for the lead session')
   expect(rules?.text).toContain('Start with one label that says what the reply is')
@@ -419,7 +419,7 @@ test('the toolbox: core and your own layers; workers get read tools; a retro tur
   expect(registered).toContain('tb_gh_pr_view')
   expect(registered).toContain('tb_my_board')
   expect(registered).not.toContain('tb_jira_comment')
-  const listing = await $.command.run({ command: 'tools', args: '' })
+  const listing = await $.command.run({ command: 'foreman-tools', args: '' })
   expect(String(listing.text)).toContain('gh_pr_view(pr) shell · other · read · replaces core')
   expect(String(listing.text)).toContain('switched off: jira_comment')
 
@@ -536,10 +536,10 @@ test('credentials: tools get the ones the policy allows, agents never see a valu
   // A personal tool that names the token gets nothing until the owner allows it.
   const dump = await $.tool.call({ tool: 'mcp__jobdesk__tb_my_dump' })
   expect(String(dump.result)).toContain('may not use it')
-  expect(String(dump.result)).toContain('/cred allow JIRA_TOKEN my_dump')
+  expect(String(dump.result)).toContain('/foreman-cred allow JIRA_TOKEN my_dump')
 
   // Hosts: the token goes only where the policy says.
-  await $.command.run({ command: 'cred', args: 'hosts JIRA_TOKEN other.example.com' })
+  await $.command.run({ command: 'foreman-cred', args: 'hosts JIRA_TOKEN other.example.com' })
   const elsewhere = await $.tool.call({ tool: 'mcp__jobdesk__tb_jira_issue', key: 'ABC-1' })
   expect(String(elsewhere.result)).toContain('may only go to other.example.com; jira_issue calls acme.atlassian.net')
 
@@ -686,7 +686,7 @@ test('a Copilot job runs on auto by default, and a run refused for its model cos
   expect(status).toContain('failed')
   const argv = argvs[0]!
   expect(argv[argv.indexOf('--model') + 1]).toBe('auto')
-  expect(String((await $.command.run({ command: 'budget' })).text)).not.toContain('0.04')
+  expect(String((await $.command.run({ command: 'foreman-budget' })).text)).not.toContain('0.04')
 })
 
 test('spend limits: the leader tracks Claude and Copilot spend and delegates by it', async ($, on) => {
@@ -741,17 +741,17 @@ test('spend limits: the leader tracks Claude and Copilot spend and delegates by 
   expect(spawns).toHaveLength(2)
 
   // The owner corrects today's figure from the dashboard: Claude has room again.
-  await $.command.run({ command: 'budget', args: 'spent claude today 5' })
+  await $.command.run({ command: 'foreman-budget', args: 'spent claude today 5' })
   // Copilot's dashboard shows credits: 8,500 AIC is $85.
-  await $.command.run({ command: 'budget', args: 'spent copilot month 8500 aic' })
-  const shown = String((await $.command.run({ command: 'budget', args: '' })).text)
+  await $.command.run({ command: 'foreman-budget', args: 'spent copilot month 8500 aic' })
+  const shown = String((await $.command.run({ command: 'foreman-budget', args: '' })).text)
   expect(shown).toContain('claude $5 of $25 today')
   expect(shown).toContain('goes to claude')
   expect(shown).toContain('copilot $85 of $300 this month (8,500 of 30,000 AIC)')
   // Doctor: limits with room pass; a runner at its limit is something to look at, not a passed check.
-  expect(String((await $.command.run({ command: 'jobdesk', args: 'doctor' })).text)).toContain('✓ spend limits: claude $5.00/25')
-  await $.command.run({ command: 'budget', args: 'spent claude today 30' })
-  const doc = String((await $.command.run({ command: 'jobdesk', args: 'doctor' })).text)
+  expect(String((await $.command.run({ command: 'foreman-doctor', args: '' })).text)).toContain('✓ spend limits: claude $5.00/25')
+  await $.command.run({ command: 'foreman-budget', args: 'spent claude today 30' })
+  const doc = String((await $.command.run({ command: 'foreman-doctor', args: '' })).text)
   expect(doc).toContain('! spend limits: claude $30.00/25')
   expect(doc).toContain('claude at the limit: no jobs go there unless forced')
 })
@@ -808,7 +808,7 @@ test('each developer sets the leader: model, effort, auto-compact and idle compa
   await $.turn.complete({ answer: 'ok', durationMs: 1, isAborted: false, reason: 'answer' } as never)
   for (let i = 0; i < 20 && compactions.length === 0; i++) await new Promise(r => setTimeout(r, 5))
   expect(compactions).toHaveLength(1)
-  const doc = String((await $.command.run({ command: 'jobdesk', args: 'doctor' })).text)
+  const doc = String((await $.command.run({ command: 'foreman-doctor', args: '' })).text)
   expect(doc).toContain('leader: claude-sonnet-5-5, low effort, compacted at 60k tokens (leader in config.json)')
 })
 
@@ -883,9 +883,9 @@ test('auto-gates: a gate the owner always approved as recommended is approved wi
   await $.agent.report(report('a2', '<job-input type="review">Findings: cache\n<option recommended approve>Accept</option></job-input>'))
   const status = String((await $.tool.call({ tool: 'mcp__jobdesk__job_status' })).result)
   expect(status).toContain('waits for review')
-  // /gates lists the rule and can switch it off.
-  expect(String((await $.command.run({ command: 'gates', args: '' })).text)).toContain('1. investigation at Plan · from retro #9')
-  expect(String((await $.command.run({ command: 'gates', args: 'off 1' })).text)).toContain('That gate asks you again')
+  // /foreman-gates lists the rule and can switch it off.
+  expect(String((await $.command.run({ command: 'foreman-gates', args: '' })).text)).toContain('1. investigation at Plan · from retro #9')
+  expect(String((await $.command.run({ command: 'foreman-gates', args: 'off 1' })).text)).toContain('That gate asks you again')
 })
 
 test('a phase names its model; near the Claude limit workers run a tier down', async ($, on) => {
@@ -982,12 +982,12 @@ test('a read tool called again with the same arguments answers from a short cach
   await $.tool.call({ tool: 'mcp__jobdesk__tb_test_run' })
   await $.tool.call({ tool: 'mcp__jobdesk__tb_test_run' })
   expect(bash()).toBe(4)
-  await $.command.run({ command: 'cred', args: 'allow GH_TOKEN gh_*' })
+  await $.command.run({ command: 'foreman-cred', args: 'allow GH_TOKEN gh_*' })
   await $.tool.call({ tool: 'mcp__jobdesk__tb_gh_pr_view', pr: '12' })
   expect(bash()).toBe(5)
 })
 
-test('/jobdesk init writes a config to fill in; /jobdesk doctor checks the setup, Copilot flags included', async ($, on) => {
+test('/foreman-init writes a config to fill in; /foreman-doctor checks the setup, Copilot flags included', async ($, on) => {
   // Every command answers with Copilot's help text: the flags jobdesk passes are all there.
   // Lines from Copilot CLI 1.0.61's own help.
   const help = [
@@ -1006,14 +1006,14 @@ test('/jobdesk init writes a config to fill in; /jobdesk doctor checks the setup
   let bash = false
   const { files } = world(on, {}, { stdout: help, run: argv => (argv[0] === '/bin/bash' && !bash ? { exitCode: 127, stdout: '' } : undefined) })
   await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
-  const init = String((await $.command.run({ command: 'jobdesk', args: 'init' })).text)
+  const init = String((await $.command.run({ command: 'foreman-init', args: '' })).text)
   expect(init).toContain('Wrote local/config.json')
   const written = JSON.parse(files['/repo/local/config.json']!)
   expect(written.budgets.copilot).toEqual({ monthly: 0, creditUsd: 0.01 })
   expect(written.parallel).toEqual({ claude: 3, copilot: 2 })
   // A second init leaves the file alone.
-  expect(String((await $.command.run({ command: 'jobdesk', args: 'init' })).text)).toContain('leaves it as it is')
-  const report = String((await $.command.run({ command: 'jobdesk', args: 'doctor' })).text)
+  expect(String((await $.command.run({ command: 'foreman-init', args: '' })).text)).toContain('leaves it as it is')
+  const report = String((await $.command.run({ command: 'foreman-doctor', args: '' })).text)
   expect(report).toMatch(/^jobdesk doctor: \d+ ok/)
   expect(report).toContain('✓ Copilot CLI: every flag jobdesk passes is in its help')
   expect(report).toContain('✓ git repository')
@@ -1021,7 +1021,7 @@ test('/jobdesk init writes a config to fill in; /jobdesk doctor checks the setup
   // Copilot's shell is /bin/bash, whatever PATH says: where it is missing, every Copilot command fails.
   expect(report).toContain('✗ /bin/bash is missing')
   bash = true
-  expect(String((await $.command.run({ command: 'jobdesk', args: 'doctor' })).text)).toContain('✓ /bin/bash: Copilot workers can run commands')
+  expect(String((await $.command.run({ command: 'foreman-doctor', args: '' })).text)).toContain('✓ /bin/bash: Copilot workers can run commands')
 })
 
 test('the daily digest: once, at the time the owner set, with what finished, what waits and the spend', async ($, on) => {
@@ -1161,7 +1161,7 @@ test('adding a project: a scan, then an onboarding job whose knowledge file is s
     '/work/shop/README.md': '# shop\n\nA web shop for teas.\n',
   })
   await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
-  const added = String((await $.command.run({ command: 'projects', args: 'add /work/shop' })).text)
+  const added = String((await $.command.run({ command: 'foreman-projects', args: 'add /work/shop' })).text)
   // (The test's git answers every command with "ran …", which the scan reads as the branch.)
   expect(added).toContain('Project shop added (/work/shop). Scan: JavaScript · test: npm test · branch ')
   expect(added).toContain('started')
@@ -1180,9 +1180,9 @@ test('adding a project: a scan, then an onboarding job whose knowledge file is s
   await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'investigation', title: 'Q', task: 'q', project: 'shop', runner: 'claude' })
   expect(spawns.at(-1)!.prompt).toContain('Teas are in src/catalog.')
   // Refused: a relative path, a folder that is not there, the same folder twice.
-  expect(String((await $.command.run({ command: 'projects', args: 'add work/shop' })).text)).toContain('absolute path')
-  expect(String((await $.command.run({ command: 'projects', args: 'add /work/none' })).text)).toBe('There is no folder /work/none.')
-  expect(String((await $.command.run({ command: 'projects', args: 'add /work/shop other' })).text)).toBe('/work/shop is already the project shop.')
+  expect(String((await $.command.run({ command: 'foreman-projects', args: 'add work/shop' })).text)).toContain('absolute path')
+  expect(String((await $.command.run({ command: 'foreman-projects', args: 'add /work/none' })).text)).toBe('There is no folder /work/none.')
+  expect(String((await $.command.run({ command: 'foreman-projects', args: 'add /work/shop other' })).text)).toBe('/work/shop is already the project shop.')
 })
 
 test('a project added by setup is onboarded when the leader starts', async ($, on) => {
@@ -1244,10 +1244,10 @@ test("knowledge that went stale is flagged with a refresh the owner may start; t
   const { spawns, writes } = world(on, appProject({ knowledgeAt: 'abc1234' }), { run: movedOn })
   await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
   const status = String((await $.tool.call({ tool: 'mcp__jobdesk__job_status' })).result)
-  expect(status).toContain('app (/work/app, Go; knowledge stale: billing changed in 3 commits since it was written, /projects refresh app)')
+  expect(status).toContain('app (/work/app, Go; knowledge stale: billing changed in 3 commits since it was written, /foreman-projects refresh app)')
   // Nothing runs by itself: the refresh waits for the owner.
   expect(spawns).toHaveLength(0)
-  await $.command.run({ command: 'projects', args: 'refresh app' })
+  await $.command.run({ command: 'foreman-projects', args: 'refresh app' })
   expect(spawns[0]!.prompt).toContain('Refresh what the leader knows about the project app')
   expect(spawns[0]!.prompt).toContain('written at commit abc1234')
   expect(spawns[0]!.prompt).toContain('Invoices live in billing/.')
@@ -1257,7 +1257,7 @@ test("knowledge that went stale is flagged with a refresh the owner may start; t
   expect(JSON.parse(writes.filter(w => w.path === '/repo/projects/app/project.json').at(-1)!.text).knowledgeAt).toBe('def5678')
   expect(String((await $.tool.call({ tool: 'mcp__jobdesk__job_status' })).result)).toContain('app (/work/app, Go; knowledge ready)')
   // A project with no knowledge file has nothing to refresh.
-  expect(String((await $.command.run({ command: 'projects', args: 'refresh nope' })).text)).toBe('There is no project nope.')
+  expect(String((await $.command.run({ command: 'foreman-projects', args: 'refresh nope' })).text)).toBe('There is no project nope.')
 })
 
 test('a proven playbook is offered to the worker and runs a tier down; sent back, the job goes back up, and the failure is counted', async ($, on) => {
@@ -1331,8 +1331,8 @@ test('a new project on request: a git repository in repos/, registered at once, 
   await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'investigation', title: 'Plan it', task: 'x', project: 'billing', runner: 'claude' })
   expect((spawns[0] as { cwd?: string }).cwd).toBe('/repo/repos/billing')
   // The same from the prompt line; refused: a name taken, a bad name, no path and no create.
-  expect(String((await $.command.run({ command: 'projects', args: 'new billing again' })).text)).toBe('There is a project billing already.')
-  expect(String((await $.command.run({ command: 'projects', args: 'new Bad_Name' })).text)).toContain('is not a project name')
+  expect(String((await $.command.run({ command: 'foreman-projects', args: 'new billing again' })).text)).toBe('There is a project billing already.')
+  expect(String((await $.command.run({ command: 'foreman-projects', args: 'new Bad_Name' })).text)).toContain('is not a project name')
   expect(String((await $.tool.call({ tool: 'mcp__jobdesk__project_add', name: 'x' })).result)).toContain('or create: true with a name')
 })
 
@@ -1368,9 +1368,9 @@ test("a project job's worktree comes from the project's repository, keeps off th
   expect(spawns[0]!.prompt).toContain("/work/app is the owner's own checkout")
   const out = await $.tool.call({ tool: 'Bash', agentId: 'a1', command: 'cd /work/app && git switch -c fix' })
   expect(String(out.deny ?? out.text)).toContain(`/work/app is the owner's own checkout: read it if you need to, but make changes, builds and commits in your worktree ${tree}`)
-  // /jobs clean once ran git in the leader's folder, which does not know a project's worktree, so it was always kept.
+  // /foreman-jobs clean once ran git in the leader's folder, which does not know a project's worktree, so it was always kept.
   await $.tool.call({ tool: 'mcp__jobdesk__job_answer', job: 1, decision: 'cancel' })
-  await $.command.run({ command: 'jobs', args: 'clean' })
+  await $.command.run({ command: 'foreman-jobs', args: 'clean' })
   expect(runs.find(r => r.argv.includes('remove'))!.argv).toEqual(['git', '-C', '/work/app', 'worktree', 'remove', tree])
 })
 
@@ -1390,7 +1390,7 @@ test('a fact a retro learns about a project never onboarded starts its knowledge
   expect(knowledge()).toContain('# app')
   expect(knowledge()).toContain('## Learned\n- There are no kernel headers here')
   // Onboarding later writes the file from its draft, and what was learned stays.
-  await $.command.run({ command: 'projects', args: 'onboard app' })
+  await $.command.run({ command: 'foreman-projects', args: 'onboard app' })
   await $.agent.report(report(`a${spawns.length}`, '<project-knowledge>\n# app\nInvoices live in billing/.\n</project-knowledge>\n<job-input type="review">Knowledge ready\n<option recommended approve>Save</option></job-input>'))
   await $.tool.call({ tool: 'mcp__jobdesk__job_answer', job: 3, option: 1 })
   expect(knowledge()).toContain('Invoices live in billing/.')
@@ -1455,4 +1455,17 @@ test('a leader with no jobs never saves an empty list over the jobs stored for i
   await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'investigation', title: 'Look', task: 'x', difficulty: 'simple', runner: 'claude' })
   await clock.advance(10_000)
   expect(saved.filter(x => x.key === 'jobs:/repo').at(-1)?.value as unknown[]).toHaveLength(1)
+})
+
+test('an execution job runs at once and reports: no plan gate, no worktree, done on its report', async ($, on) => {
+  const { spawns, runs } = world(on)
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  const said = String((await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'execution', title: 'Nightly', task: 'Run ci/nightly.sh and say if it is green.', difficulty: 'simple', runner: 'claude' })).result)
+  expect(said).toContain('Job #1 (execution, simple → haiku) started: Run ◐ → Report ◐')
+  expect(spawns[0]!.prompt).toContain('These are the last phases: end with <job-done>')
+  expect(runs.some(r => r.argv.includes('worktree'))).toBe(false)
+  await $.agent.report(report('a1', '<job-done>Green: tests 8/8, matrix exit 0.</job-done>'))
+  const status = String((await $.tool.call({ tool: 'mcp__jobdesk__job_status', full: true })).result)
+  expect(status).toContain('#1 execution "Nightly": done')
+  expect(status).not.toContain('needs-input')
 })
