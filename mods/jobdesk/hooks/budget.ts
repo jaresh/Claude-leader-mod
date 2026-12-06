@@ -183,3 +183,31 @@ export function newSpend(total: number, seen: number | undefined): number {
 function round(n: number): number {
   return Math.round(n * 10000) / 10000
 }
+
+/** local/config.json `copilot`: whether Copilot takes jobs at all, and the model each difficulty runs on there. */
+export type CopilotSettings = { enabled: boolean; models: Partial<Record<'simple' | 'normal' | 'hard', string>> }
+
+/** The `copilot` section: on unless `enabled: false`; `models` maps simple/normal/hard to Copilot model names, the rest stay on the default. */
+export function parseCopilot(raw: unknown): CopilotSettings {
+  const r = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {}
+  const m = r.models && typeof r.models === 'object' ? (r.models as Record<string, unknown>) : {}
+  const models: CopilotSettings['models'] = {}
+  for (const d of ['simple', 'normal', 'hard'] as const) if (typeof m[d] === 'string' && (m[d] as string).trim()) models[d] = (m[d] as string).trim()
+  return { enabled: r.enabled !== false, models }
+}
+
+/**
+ * route, with runners the owner turned off: a job asked of one is refused, and auto never lands on one.
+ * When the only runner with budget left is off, the job waits for the owner rather than going there.
+ */
+export function routeOn(requested: Runner | 'auto', force: boolean, cfg: BudgetConfig | undefined, ledger: Ledger, now: number, off: readonly Runner[] = []): Route {
+  if (requested !== 'auto' && off.includes(requested)) return { refused: `${requested} is turned off in local/config.json ("${requested}": { "enabled": false }): run the job on ${requested === 'claude' ? 'copilot' : 'claude'}.` }
+  const on = (['claude', 'copilot'] as const).filter(r => !off.includes(r))
+  if (on.length === 0) return { refused: 'Every runner is turned off in local/config.json.' }
+  const pick = requested === 'auto' && on.length === 1 ? on[0]! : requested
+  const routed = route(pick, force, cfg, ledger, now)
+  if (routed.runner && off.includes(routed.runner)) {
+    return { refused: `${routed.note ?? `${pick} has no budget left`} ${routed.runner} is turned off, so it can't take the job. Ask the owner whether to run it anyway on ${pick} (force: true) or wait.` }
+  }
+  return routed
+}
