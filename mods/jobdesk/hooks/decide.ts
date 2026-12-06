@@ -356,8 +356,11 @@ export function parseLearned(text: string): string[] {
 }
 
 /** What a worker's final text asks or says: a <job-input> gate or question, or <job-done>, and any facts it learned. */
-export function parseReport(text: string): { ask?: { type: AskType; text: string; options: Option[] }; done?: string; learned: string[] } {
+export function parseReport(text: string): { ask?: { type: AskType; text: string; options: Option[] }; done?: string; failed?: string; learned: string[] } {
   const learned = parseLearned(text)
+  // The worker stopped short of the job's task: it fails, whatever it asked.
+  const failed = /<job-failed>([\s\S]*?)<\/job-failed>/.exec(text)
+  if (failed) return { failed: (failed[1] ?? '').trim(), learned }
   const input = /<job-input(?:\s+type="([a-z-]+)")?\s*>([\s\S]*?)<\/job-input>/.exec(text)
   if (input) {
     const type = (['plan-approval', 'review', 'question'] as const).find(t => t === input[1]) ?? 'question'

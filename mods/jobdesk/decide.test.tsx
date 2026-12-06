@@ -299,3 +299,8 @@ test('at a gate, an option labelled Approve approves even when the worker did no
   const question = parseReport('<job-input type="question">Which?\n<option>Approve the old one</option><option>Keep both</option></job-input>')
   expect(question.ask!.options!.map(o => Boolean(o.approve))).toEqual([false, false])
 })
+
+test('a worker that could not do the job ends with job-failed, whatever else it wrote', () => {
+  expect(parseReport('Stopped.\n<job-failed>the merge conflicted</job-failed>')).toEqual({ failed: 'the merge conflicted', learned: [] })
+  expect(parseReport('<job-input type="question">What now?</job-input>\n<job-failed>no access</job-failed>').failed).toBe('no access')
+})

@@ -125,6 +125,7 @@ Rules:
   <job-input type="plan-approval|review">what the owner must decide, short: the plan or the summary of what to review</job-input>
 - If you are blocked on something only the owner knows, end with <job-input type="question">your question</job-input>.
 - When the last phase of the job is finished, end with <job-done>a short summary of the outcome</job-done>.
+- When you could not do what the job asks (a merge conflict, a command that failed, something missing) and stopped, end with <job-failed>what stopped you and what is left as it was</job-failed> instead.
 - Never push, open PRs, comment on GitHub or contact any outside service. Those need the owner.
 - Use the jobdesk MCP server's tools (tb_…) for the systems they cover: they carry the credentials you need. Never look for tokens or passwords yourself, and never print one.
 - In read-only phases you may read, search and run read-only commands, but not edit files.`

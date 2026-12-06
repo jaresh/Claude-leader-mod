@@ -8,7 +8,7 @@ import { hostOf, mayUse, redact, touchesStore } from './credentials'
 import { leadSettings } from './leader'
 import type { LeadSettings } from './leader'
 import { applyKnowledge, breaksReadOnly, changesCheckout, COMMIT, learnedFacts, LEARNED_MAX, isProjectName, knowledgeOf, mergeWorkflows, onboardingTask, parseProject, projectJson, projectName, PROJECTS_DIR, projectSection, scanFacts, staleOf, toolPrefix, withFacts } from './projects'
-import { describeOutcome, firstPr, outcomeOf, WATCH_FOR } from './outcome'
+import { describeOutcome, firstPr, outcomeOf, revertedShas, WATCH_FOR } from './outcome'
 import type { BranchFacts } from './outcome'
 import { busy, parseSlots, readiness, slotsFor } from './queue'
 import { bridgeConfig, COPILOT_PROTOCOL, copilotArgv, copilotEnv, modelRefused, phaseLine, sessionUuid, shellFailedReport, shellFailures } from './copilot'
@@ -201,6 +201,7 @@ Rules:
 ${OPTIONS_RULE}
 - When you learned something about this project that the next worker on it would need (where something lives, a command that works, a pitfall you hit), add a <knowledge-note> to your final message, before its closing block: up to three lines, one fact each, starting with "- ". Facts only, not how to work. Leave it out when you learned nothing new.
 - When the last phase of the job is finished, end with <job-done>a short summary of the outcome</job-done>.
+- When you could not do what the job asks (a merge conflict, a command that failed, something missing) and stopped, end with <job-failed>what stopped you and what is left as it was</job-failed> instead.
 - Never push, open PRs, comment on GitHub or contact any outside service. Those need the owner.
 - In read-only phases you may read, search and run read-only commands, but not edit files.
 - A Co-Authored-By trailer on your commits names the model you run on, which the job's prompt states, not another.
@@ -289,7 +290,9 @@ function firstPrompt(job: Job, wf: Workflows, tb?: Toolbox, named?: (tool: strin
   const where = job.worktree
     ? `\nWhere you work: ${job.worktree.path}, a git worktree on your own branch ${job.worktree.branch}. Read, edit, build, test and commit there.${project ? ` ${project.path} is the owner's own checkout: read in it what the worktree lacks (files git ignores, such as reports), but never change it, switch its branch or commit in it.` : ''}\n`
     : ''
-  const runsOn = job.runner === 'copilot' ? '' : `You run on ${MODEL_NAME[phaseNow(job)?.model ?? DIFFICULTY_MODEL[job.difficulty ?? 'normal']] ?? 'Claude'}.\n`
+  // As turn.step sets it: the phase's model or the difficulty's, a tier down for a proven playbook.
+  const own = phaseNow(job)?.model ?? DIFFICULTY_MODEL[job.difficulty ?? 'normal']
+  const runsOn = job.runner === 'copilot' ? '' : `You run on ${MODEL_NAME[job.playbook?.lowered ? tierDown(own) : own] ?? 'Claude'}.\n`
   return `${shared ? `${shared}\n\n` : ''}Job #${job.id} (${job.kind}): ${job.title}
 ${runsOn}${where}${others}
 Task:
@@ -1011,6 +1014,11 @@ async function finishRun($: $, job: Job, outcome: 'completed' | 'failed' | 'stop
   const changes = job.worktree ? await changesIn($, job.worktree) : ''
   const tip = job.worktree ? await tipOf($, job.worktree) : undefined
   const ended = (j: Job): Job => (tip && j.worktree ? { ...j, worktree: { ...j.worktree, tip } } : j)
+  if (parsed.failed !== undefined && job.kind !== 'retro') {
+    await patch($, job.id, j => ({ ...ended(j), status: 'failed', result: parsed.failed }))
+    $.ui.toast(`✗ job #${job.id} could not be done: ${job.title}`)
+    return `jobdesk: job #${job.id} (${job.project ? `${job.project}, ` : ''}${job.kind}${job.runner === 'copilot' ? ', Copilot' : ''}) "${job.title}" could not be done.\n${parsed.failed}${changes ? `\n${changes}` : ''}`
+  }
   if (parsed.done !== undefined && job.kind !== 'retro') {
     await patch($, job.id, j => ({ ...ended(j), status: 'done', result: parsed.done, phase: j.phases.length }))
     $.ui.toast(`✓ job #${job.id} done: ${job.title}`)
@@ -1208,6 +1216,15 @@ async function branchFacts($: $, job: Job): Promise<BranchFacts | undefined> {
   const landed = landedOn && tip ? await git(['log', '--ancestry-path', '--format=%ct', `${tip}..${landedOn}`]) : undefined
   const oldest = landed?.split('\n').filter(Boolean).at(-1)
   const later = await git(['log', '--format=%B%x00', '-n', '500', `${tree.base}..${def}`])
+  // A --no-ff merge is undone by reverting the merge commit, which names none of the branch's own commits:
+  // a reverted merge whose second parent holds the tip, and whose first does not, reverted the job.
+  let mergeReverted = false
+  for (const sha of tip && landedOn ? revertedShas(later?.split('\0') ?? []) : []) {
+    if ((await git(['rev-parse', '--verify', '--quiet', `${sha}^2`])) === undefined) continue
+    const inMerged = (await git(['merge-base', '--is-ancestor', tip!, `${sha}^2`])) !== undefined
+    const inBefore = (await git(['merge-base', '--is-ancestor', tip!, `${sha}^1`])) !== undefined
+    if (inMerged && !inBefore) mergeReverted = true
+  }
   const listed = await $.process.run(['gh', 'pr', 'list', '--head', tree.branch, '--state', 'all', '--json', 'number,state,mergedAt,url,statusCheckRollup', '--limit', '1'], { cwd: root, timeoutMs: 60_000 }).catch(() => undefined)
   return {
     tip,
@@ -1216,6 +1233,7 @@ async function branchFacts($: $, job: Job): Promise<BranchFacts | undefined> {
     landedAt: oldest ? Number(oldest) * 1000 : undefined,
     pr: firstPr(listed?.exitCode === 0 ? listed.stdout : undefined),
     laterMessages: later?.split('\0') ?? [],
+    mergeReverted,
   }
 }
 
@@ -1435,7 +1453,9 @@ async function queueJob($: $, o: NewJob): Promise<{ id?: number; text: string }>
   const def = kind === 'retro' ? RETRO_KIND : kind === 'onboarding' ? ONBOARD_KIND : kinds[kind]
   if (!def) return { text: `Unknown kind "${kind}". Kinds: ${Object.keys(kinds).join(', ')}.` }
   // A proven playbook's jobs run a model tier down; a new or failing one's at their own.
-  const pb = o.playbook ? (wfNow.playbooks ?? []).find(p => p.name === o.playbook) : undefined
+  // job_status names playbooks as "project/name": either form finds it.
+  const wanted = o.playbook?.includes('/') ? o.playbook.slice(o.playbook.lastIndexOf('/') + 1) : o.playbook
+  const pb = wanted ? (wfNow.playbooks ?? []).find(p => p.name === wanted) : undefined
   if (o.playbook && !pb) return { text: `There is no playbook ${o.playbook}${project ? ` for ${project}` : ''}. Playbooks: ${(wfNow.playbooks ?? []).map(p => p.name).join(', ') || 'none yet (retros propose them)'}.` }
   const of = pb ? await playbookOwner($, project, pb.name) : undefined
   const playbook = pb ? { playbook: { name: pb.name, ...(of ? { of } : {}), ...(proven((await playbookStats($))[statsKey(of, pb.name)]) ? { lowered: true } : {}) } } : {}
@@ -1913,6 +1933,7 @@ function showJob(j: Job | undefined, id: number): string {
       : []),
     j.knowledgeDraft && j.status === 'needs-input' ? `\nThe knowledge file it drafted:\n${j.knowledgeDraft}` : '',
     j.result ? `\nResult:\n${j.result}` : '',
+    j.outcome ? `\nOutcome: ${describeOutcome(j.outcome, j.updatedAt)}` : '',
     j.worktree ? `\nBranch ${j.worktree.branch} (worktree ${j.worktree.path})` : '',
   ]
     .filter(Boolean)
@@ -2767,7 +2788,8 @@ export const register: Register = (on, options) => {
     ]
       .filter(Boolean)
       .join('\n')
-    return { result: `${list.length === 0 ? 'No jobs yet.' : statusText(list)}\n\n${system}` }
+    const books = await playbooksLine($)
+    return { result: `${list.length === 0 ? 'No jobs yet.' : statusText(list)}\n\n${system}${books ? `\n${books}` : ''}` }
   }).catch((_$, _e, next) => ({ result: `jobdesk: job_status failed: ${String(next.error ?? 'unknown error').slice(0, 300)}` }))
 
   on('tool.run', own('retro_run'), async ($, e) => ({ result: await startRetro($, typeof args(e).project === 'string' && args(e).project ? String(args(e).project) : undefined) })).catch((_$, _e, next) => ({ result: `jobdesk: retro_run failed: ${String(next.error ?? 'unknown error').slice(0, 300)}` }))

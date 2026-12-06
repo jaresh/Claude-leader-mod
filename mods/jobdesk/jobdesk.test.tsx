@@ -1658,3 +1658,23 @@ test('when Claude\'s slots are busy, the next job starts on Copilot, on the mode
   }
   expect(argvs[0]![argvs[0]!.indexOf('--model') + 1]).toBe('claude-opus-5.5')
 })
+
+test("a proven playbook's worker is told the lower model; job_status names the playbook either way; a job that could not be done fails and counts", async ($, on) => {
+  const book = { name: 'nightly-triage', about: 'find why the nightly went red', when: 'red nightly', steps: ['read the report'] }
+  const seed = { ...appProject(), '/repo/projects/app/workflows.json': JSON.stringify({ playbooks: [book] }) }
+  const { spawns } = world(on, seed, { store: { 'playbooks:/repo': { 'app/nightly-triage': { worked: 3, failed: 0, streak: 3 } } } })
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  // Day 6: the leader passed the name as job_status shows it, project first, and was refused.
+  const started = await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'execution', title: 'Triage', task: 'why red', project: 'app', runner: 'claude', playbook: 'app/nightly-triage' })
+  expect(String(started.result)).toContain('Job #1 (execution')
+  // Its requests go a tier down (sonnet → haiku), and its prompt says so, for its commits' trailer.
+  expect(spawns[0]!.prompt).toContain('You run on Claude Haiku 5.5.')
+  // The record is in the full status too, where the leader looked for it.
+  expect(String((await $.tool.call({ tool: 'mcp__jobdesk__job_status', full: true })).result)).toContain('app/nightly-triage 3 worked, 0 failed, streak 3, proven')
+  // A run that stopped short says so: the job fails, and the playbook's streak ends.
+  const said = await $.agent.report(report('a1', 'The merge conflicted.\n<job-failed>CHANGELOG.md conflicted; the merge was aborted and main is unchanged.</job-failed>'))
+  expect(String(said.text)).toContain('"Triage" could not be done.\nCHANGELOG.md conflicted')
+  const status = String((await $.tool.call({ tool: 'mcp__jobdesk__job_status', full: true })).result)
+  expect(status).toContain('"Triage": failed')
+  expect(status).toContain('app/nightly-triage 3 worked, 1 failed, streak 0')
+})
