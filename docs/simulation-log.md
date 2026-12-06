@@ -96,6 +96,20 @@ A release day, with the day 3 fixes in. The 5-hour window had reset (13%).
 | A retro over 13 jobs | ✓ it started (finding 44); its proposals were sound: drop the stale state, record "no remote, no CI", a merge playbook; ✗ the drops did nothing while it said applied: finding 51 |
 | Cost | Day 4's work took the 5-hour window from 13% to 19% |
 
+## Day 5
+
+A knowledge refresh, then a day of parallel work. Overnight a new driver arrived (usbdemo, calling
+`del_timer()`, which 6.15 and later lack), and kernel 6.18 joined the matrix.
+
+| Scenario | Result |
+|---|---|
+| `/foreman-projects refresh driverbuild-sim` | ✓ the new file holds lasting facts only; today's break went to the review instead (finding 36); the retro's "no remote" fact was kept; day 3's stale state is gone (finding 45) |
+| The usbdemo fix on Claude, and `matrix --json` on Copilot, in parallel | ✓ both done, and the owner's notes reached each worker; ✗ the Copilot job offered to do the other job's fix: finding 52; ✗ an "Approve…" option it didn't mark sent its plan back: finding 53 |
+| Merges with the retro's `merge-job-branch` playbook | ✗ first refused, "no playbook", after the refresh was accepted: finding 54; ✓ after the fix, three operation merges. One hit a CHANGELOG conflict: it aborted, left main unchanged and asked. A rebase job resolved it, keeping both entries, and the last merge went through |
+| A worker that forgot its gate block | ✓ it became a plan approval with Approve and Request changes (finding 48) |
+| "How is the playbook doing?" | ✗ no one can see a playbook's record: finding 55 |
+| Cost | The 5-hour window went from 25% to 34% |
+
 ## Findings
 
 1. **Copilot CLI's shell is hardcoded to `/bin/bash`.** *Environment, now detected.*
@@ -349,6 +363,21 @@ A release day, with the day 3 fixes in. The 5-hour window had reset (13%).
     section it leaves empty. A fact it can't find is named in the retro's result, not counted. Tested on
     day 4's file.
 
+52. **Parallel jobs on one project didn't know about each other.** *Fixed (day 5).* A Copilot job beside
+    the usbdemo fix recommended doing that fix too: duplicate work and a merge conflict. A worker's prompt
+    now lists the other open jobs on its project, with their branches, and says their work is not its own.
+    Tested.
+53. **An option labelled "Approve…" but not marked approve sent a plan back.** *Fixed (day 5).* At a plan or
+    review gate, an option whose label starts with "Approve" approves. In a question it doesn't. Tested.
+    The leader also said "approved, implementing" when the job had been sent back; it should report what
+    `job_answer` says.
+54. **Accepting an onboarding wiped the project's workflows from memory.** *Bug, fixed (day 5).* After the
+    refresh was accepted, the retro's playbook was "not there" until a restart, and so were the project's
+    worker guidance and auto-gates. Saving project.json spread `workflows: undefined` over the loaded
+    project. Now only the fields given are saved. The test fails on the old code.
+55. **A playbook's record was invisible.** *Fixed (day 5):* `job_status` lists each playbook with what
+    worked, what failed, its streak, and whether it is proven (3 in a row run a tier down).
+
 ## Simulated project work
 
 ### Day 1, done by hand while the Copilot worker was blocked
@@ -379,3 +408,10 @@ A release day, with the day 3 fixes in. The 5-hour window had reset (13%).
 - Release 1.0.0: `CHANGELOG.md` (job #13), `build.py --version` (job #14), both merged by operation job #15
   and tagged `v1.0.0`.
 - The retro (#16) added a merge playbook and the fact that the project has no remote or CI.
+
+### Day 5
+
+- usbdemo (from another team) builds on 6.15 and 6.18, with `timer_delete()` from 6.2 on (job #18).
+- `build.py matrix --json` prints one JSON line per driver and kernel, for the dashboard (Copilot, job #19,
+  rebased onto main by job #22 after a CHANGELOG conflict).
+- The nightly is green on main.

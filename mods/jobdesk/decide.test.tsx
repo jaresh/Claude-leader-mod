@@ -292,3 +292,10 @@ test('a queued job waits for a slot: its first phase is not marked failed', () =
   expect(chain({ ...job, status: 'queued' } as never)).toBe('Prepare ○ → Run ○')
   expect(chain({ ...job, status: 'failed' } as never)).toBe('Prepare ✗ → Run ○')
 })
+
+test('at a gate, an option labelled Approve approves even when the worker did not mark it; in a question it does not', () => {
+  const gate = parseReport('<job-input type="plan-approval">Plan\n<option recommended>Approve plan and include the usbdemo fix</option>\n<option>Approve JSON work only</option>\n<option>Revise scope</option></job-input>')
+  expect(gate.ask!.options!.map(o => Boolean(o.approve))).toEqual([true, true, false])
+  const question = parseReport('<job-input type="question">Which?\n<option>Approve the old one</option><option>Keep both</option></job-input>')
+  expect(question.ask!.options!.map(o => Boolean(o.approve))).toEqual([false, false])
+})

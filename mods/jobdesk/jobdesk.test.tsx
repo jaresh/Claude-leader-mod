@@ -1568,3 +1568,29 @@ test("a worker is told which model it runs on, for its commits' trailer", async 
   expect(spawns[0]!.prompt).toContain('You run on Claude Sonnet 5.5.')
   expect(spawns[1]!.prompt).toContain('You run on Claude Haiku 5.5.')
 })
+
+test("accepting an onboarding's knowledge file keeps the project's workflows: its playbooks still start jobs", async ($, on) => {
+  // Day 5: after a refresh was accepted, the merge playbook a retro had made was "not there" until a restart.
+  const book = { name: 'merge-job-branch', about: 'merge a job branch', when: 'the owner asks to merge', steps: ['git merge --no-ff'] }
+  const seed = { ...appProject(), '/repo/projects/app/workflows.json': JSON.stringify({ playbooks: [book] }) }
+  const { spawns } = world(on, seed)
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'foreman-projects', args: 'refresh app' })
+  await $.agent.report(report(`a${spawns.length}`, '<project-knowledge>\n# app\nInvoices live in billing/.\n</project-knowledge>\n<job-input type="review">Refreshed\n<option recommended approve>Save</option></job-input>'))
+  await $.tool.call({ tool: 'mcp__jobdesk__job_answer', job: 1, option: 1 })
+  const started = await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'operation', title: 'Merge', task: 'merge it', project: 'app', runner: 'claude', playbook: 'merge-job-branch' })
+  expect(String(started.result)).toContain('Job #2 (operation')
+  // Whether it is proven yet is in plain sight, for the owner and the leader.
+  expect(String((await $.tool.call({ tool: 'mcp__jobdesk__job_status' })).result)).toContain('Playbooks (3 successes in a row run a model tier down): app/merge-job-branch not run yet')
+})
+
+test('a worker is told the other open jobs on its project, so it leaves their work alone', async ($, on) => {
+  // Day 5: a Copilot job, started beside the usbdemo fix, recommended doing that fix too.
+  const { spawns } = world(on, appProject())
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'implementation', title: 'usbdemo fix', task: 'fix it', project: 'app', runner: 'claude' })
+  await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'implementation', title: 'matrix --json', task: 'add it', project: 'app', runner: 'claude' })
+  expect(spawns[0]!.prompt).not.toContain('Other open jobs')
+  expect(spawns[1]!.prompt).toContain('Other open jobs on app: #1 implementation "usbdemo fix"')
+  expect(spawns[1]!.prompt).toContain("Their work is not yours: don't do it, and don't offer to.")
+})
