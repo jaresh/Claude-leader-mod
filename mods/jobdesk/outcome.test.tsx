@@ -3,7 +3,7 @@
 
 import { expect, test } from 'claude-code/testing'
 
-import { ciOf, describeOutcome, firstPr, outcomeOf, REVERT_WINDOW, WATCH_FOR } from './hooks/outcome'
+import { ciOf, describeOutcome, firstPr, outcomeOf, REVERT_WINDOW, revertedShas, WATCH_FOR } from './hooks/outcome'
 import type { BranchFacts } from './hooks/outcome'
 
 const HOUR = 3_600_000
@@ -82,4 +82,16 @@ test('the first PR of gh pr list, and none for empty, missing or broken output',
   expect(firstPr('[]')).toBeUndefined()
   expect(firstPr(undefined)).toBeUndefined()
   expect(firstPr('not json')).toBeUndefined()
+})
+
+test('a revert of the merge commit that brought the branch in is a revert too: that is how a --no-ff merge is undone', () => {
+  // Day 6: "Revert Merge branch 'jobdesk/job-22-…'" names the merge commit 2c1fbc7, none of the job's own commits.
+  const later = ['Revert "Merge branch \'jobdesk/job-22-mxbr9ela\'"\n\nThis reverts commit 2c1fbc7, reversing\nchanges made to 536bd05.\n']
+  expect(revertedShas(later)).toEqual(['2c1fbc7'])
+  expect(revertedShas(['no revert here', 'This reverts commit abcdef1.\nThis reverts commit abcdef1.'])).toEqual(['abcdef1'])
+  // register.tsx checks the merge's parents; what it found settles the outcome.
+  const o = outcomeOf(facts({ inDefault: true, landedAt: HOUR, laterMessages: later, mergeReverted: true }), END, 2 * HOUR)
+  expect(o).toMatchObject({ merged: true, reverted: true, final: true })
+  expect(describeOutcome(o, END)).toBe('merged 1h after it ended · then reverted')
+  expect(outcomeOf(facts({ inDefault: true, landedAt: HOUR, laterMessages: later }), END, 2 * HOUR).reverted).toBe(false)
 })

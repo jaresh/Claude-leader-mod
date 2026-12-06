@@ -25,6 +25,8 @@ export type BranchFacts = {
   pr?: unknown
   /** Messages of the default branch's commits since the job's base. */
   laterMessages: string[]
+  /** A later revert undid the merge commit that brought the branch in (git revert -m 1 <merge>): no branch commit is named. */
+  mergeReverted?: boolean
 }
 
 type Check = { conclusion?: string | null; state?: string | null; status?: string | null }
@@ -63,8 +65,8 @@ export function outcomeOf(f: BranchFacts, endedAt: number, now: number): Outcome
     out.mergedAt = mergedAtPr ?? f.landedAt
     // A revert names the commit it undoes: "This reverts commit <sha>."
     const reverted = f.laterMessages.some(m => [...m.matchAll(/This reverts commit ([0-9a-f]{7,40})/g)].some(x => f.commits.some(sha => sha.startsWith(x[1]!))))
-    out.reverted = reverted
-    out.final = reverted || now - (out.mergedAt ?? endedAt) >= REVERT_WINDOW
+    out.reverted = reverted || f.mergeReverted === true
+    out.final = out.reverted || now - (out.mergedAt ?? endedAt) >= REVERT_WINDOW
     return out
   }
   // Not merged: final once its PR was closed, its branch is gone, or the watch is over.
@@ -87,4 +89,9 @@ export function describeOutcome(o: Outcome, endedAt: number): string {
   if (o.ci && o.ci !== 'none') parts.push(`CI ${o.ci}`)
   if (o.pr) parts.push(`PR #${o.pr.number}${o.pr.state === 'open' ? ' open' : ''}`)
   return parts.join(' · ')
+}
+
+/** The commits later revert messages name ("This reverts commit <sha>"): register.tsx checks which are merges that brought a branch in. */
+export function revertedShas(messages: readonly string[]): string[] {
+  return [...new Set(messages.flatMap(m => [...m.matchAll(/This reverts commit ([0-9a-f]{7,40})/g)].map(x => x[1]!)))]
 }

@@ -110,6 +110,24 @@ A knowledge refresh, then a day of parallel work. Overnight a new driver arrived
 | "How is the playbook doing?" | ✗ no one can see a playbook's record: finding 55 |
 | Cost | The 5-hour window went from 25% to 34% |
 
+## Day 6
+
+Outcome signals and a playbook that proves itself. Copilot was off (it works, and it is for the real
+environment); every job ran on Claude. Overnight the dashboard team reverted the `--json` merge. Then
+four nightlies went red in turn: a kernel `6.19-rc1` that `version_key` can't parse, a stray comma in
+`kernel_api.json`, a test that hardcoded two drivers, and a driver's `meta.json` that lost its `module`
+key. Each was triaged with a `nightly-triage` playbook, set up as if a past retro had made it. Each
+time, the owner fixed the cause by hand.
+
+| Scenario | Result |
+|---|---|
+| "The dashboard team reverted something" | ✓ the leader found the revert and asked what to do; ✗ the jobs it undid still counted as merged: finding 56 |
+| Four triages with the playbook (investigations, normal difficulty) | ✓ each named the commit and the line; ✓ after 3 successes the playbook was proven, and the fourth triage ran on Haiku instead of Sonnet, just as correct; ✗ its prompt still said Sonnet: finding 60 |
+| "Close #26, the plan already found it" | ✓ `decision: close`, no worker run, counted as a success (finding 40) |
+| The playbook's record | ✓ it counted right (nightly-triage 4 worked, 0 failed); ✗ the leader passed the name as job_status shows it and was refused: finding 58; ✗ it couldn't see the record in the full status |
+| The merge playbook | ✗ the merge that aborted on a conflict (day 5, #21) counted as a success: finding 59 |
+| Cost | The 5-hour window was at 58% at the start of the day (other sessions share it) |
+
 ## Findings
 
 1. **Copilot CLI's shell is hardcoded to `/bin/bash`.** *Environment, now detected.*
@@ -378,6 +396,23 @@ A knowledge refresh, then a day of parallel work. Overnight a new driver arrived
 55. **A playbook's record was invisible.** *Fixed (day 5):* `job_status` lists each playbook with what
     worked, what failed, its streak, and whether it is proven (3 in a row run a tier down).
 
+56. **Reverting a merge commit wasn't seen as a revert.** *Bug, fixed (day 6).* The dashboard team reverted
+    the `--no-ff` merge of `--json`, which is how such a merge is undone. The revert names the merge
+    commit, not the job's own commits, so jobs #19 and #22 still counted as merged, and a playbook would
+    count them as successes. Now a reverted merge whose second parent holds the job's tip, and whose
+    first doesn't, reverts the job; checked on day 6's history. `/foreman-show` also shows a job's outcome.
+57. **A non-approving pick at a gate counts as a send-back,** even "skip the rest, close with this summary",
+    so a playbook would record a failure for good work. *Observed.* The leader's `close` (finding 40) is
+    the right way, and it used it.
+58. **A playbook named as job_status shows it (`project/name`) was refused.** *Fixed (day 6):* either form
+    finds it. The full `job_status` also shows each playbook's record. Tested.
+59. **A run that couldn't do its job still ended as done.** *Fixed (day 6).* The merge that aborted on a
+    conflict counted as a success for its playbook. Workers (Claude and Copilot) now end such a run with
+    `<job-failed>`: the job fails, the leader is told why, and a playbook's streak ends. Tested.
+60. **A proven playbook's worker was told the wrong model.** *Fixed (day 6).* Its requests ran a tier
+    down, but its prompt named the tier it would have had. Now the prompt names the model it runs on.
+    Tested.
+
 ## Simulated project work
 
 ### Day 1, done by hand while the Copilot worker was blocked
@@ -415,3 +450,8 @@ A knowledge refresh, then a day of parallel work. Overnight a new driver arrived
 - `build.py matrix --json` prints one JSON line per driver and kernel, for the dashboard (Copilot, job #19,
   rebased onto main by job #22 after a CHANGELOG conflict).
 - The nightly is green on main.
+
+### Day 6
+
+- The dashboard team reverted `matrix --json`: their parser wants one JSON array. Re-landing it is open.
+- Four red nightlies, each triaged by a job and fixed by hand. The nightly is green.
