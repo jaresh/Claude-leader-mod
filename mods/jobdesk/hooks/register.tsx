@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { Answer, Ask, CredPolicy, Creds, DevSettings, Job, Kind, KindName, Layer, Leader, LogEntry, Option, PlaybookStats, Project, RetroRecord, Toolbox, ToolDef, ToolFile, Workflows } from '../types'
+import type { Answer, Ask, CredPolicy, Creds, DevSettings, Job, Kind, KindName, Layer, Leader, LogEntry, Option, PlaybookStats, Project, RetroRecord, Routine, Toolbox, ToolDef, ToolFile, Workflows } from '../types'
 import { addSpend, brief, copilotCost, dayKey, describe, emptyLedger, newSpend, parseBudgets, parseCopilot, routeOn, RUNNERS, setSpent, spill, standing, toUsd } from './budget'
 import type { Ledger, Runner } from './budget'
 import { hostOf, mayUse, redact, touchesStore } from './credentials'
@@ -12,6 +12,7 @@ import { describeOutcome, firstPr, outcomeOf, revertedShas, WATCH_FOR } from './
 import type { BranchFacts } from './outcome'
 import { busy, parseSlots, readiness, slotsFor } from './queue'
 import { bridgeConfig, COPILOT_PROTOCOL, copilotArgv, copilotEnv, modelRefused, phaseLine, sessionUuid, shellFailedReport, shellFailures } from './copilot'
+import { checkStatus, debugTask, parseRoutines, routineDue, STATUS_RULE } from './routines'
 import { counted, endVerdict, outcomeVerdict, playbookLine, playbookSection, proven, PROVEN, statsKey } from './playbooks'
 import { afterGate, applyProposals, autoGateFor, chain, choices, gateStats, parseProposals, parseReport, parseSchedule, phaseNow, pickOf, proposalLine, recordOf, retrosDue, segment, tailLines, tierDown } from './decide'
 import { countOp, mergeLayers, missingEnv, parseToolFile, repeatedOps, schemaOf, TOOL_PREFIX, toolArgv, upsertTool } from './toolbox'
@@ -1014,6 +1015,14 @@ async function finishRun($: $, job: Job, outcome: 'completed' | 'failed' | 'stop
   const changes = job.worktree ? await changesIn($, job.worktree) : ''
   const tip = job.worktree ? await tipOf($, job.worktree) : undefined
   const ended = (j: Job): Job => (tip && j.worktree ? { ...j, worktree: { ...j.worktree, tip } } : j)
+  // A run that ends the job's last phases (no gate after them) and reports without a marker is done: what it said is the result.
+  const run = segment(job.phases, job.phase)
+  const lastRun = run.length > 0 && run[run.length - 1] === job.phases[job.phases.length - 1] && !run[run.length - 1]!.gate
+  if (job.routine && !job.routine.debugOf && (parsed.failed !== undefined || parsed.done !== undefined || (outcome === 'completed' && !parsed.ask && lastRun && text.trim()))) {
+    const result = parsed.failed ?? parsed.done ?? text.trim()
+    await patch($, job.id, j => ({ ...ended(j), status: parsed.failed !== undefined ? 'failed' : 'done', result, phase: j.phases.length }))
+    return afterRoutine($, job, result, parsed.failed !== undefined)
+  }
   if (parsed.failed !== undefined && job.kind !== 'retro') {
     await patch($, job.id, j => ({ ...ended(j), status: 'failed', result: parsed.failed }))
     $.ui.toast(`✗ job #${job.id} could not be done: ${job.title}`)
@@ -1024,9 +1033,6 @@ async function finishRun($: $, job: Job, outcome: 'completed' | 'failed' | 'stop
     $.ui.toast(`✓ job #${job.id} done: ${job.title}`)
     return `jobdesk: job #${job.id} (${job.project ? `${job.project}, ` : ''}${job.kind}${job.runner === 'copilot' ? ', Copilot' : ''}) "${job.title}" is done.\n${parsed.done}${changes ? `\n${changes}\nThe owner merges the branch; jobdesk doesn't.` : ''}`
   }
-  // A run that ends the job's last phases (no gate after them) and reports without a marker is done: what it said is the result.
-  const run = segment(job.phases, job.phase)
-  const lastRun = run.length > 0 && run[run.length - 1] === job.phases[job.phases.length - 1] && !run[run.length - 1]!.gate
   if (outcome === 'completed' && !parsed.ask && parsed.done === undefined && lastRun && job.kind !== 'retro' && job.kind !== 'onboarding' && text.trim()) {
     const result = text.trim()
     await patch($, job.id, j => ({ ...ended(j), status: 'done', result, phase: j.phases.length }))
@@ -1264,6 +1270,128 @@ async function checkOutcomes($: $): Promise<void> {
   } finally {
     checkingOutcomes = false
   }
+}
+
+/** When jobdesk first saw a job's worker ended while the job still ran: its report may only be late. */
+const endedUnreported = new Map<number, number>()
+
+/**
+ * A worker whose loop ended while its job still runs: its report never reached jobdesk (day 8: a routine's
+ * check handed back to the leader, and the job ran on for ever). After a grace period the job asks the owner,
+ * as a job cut off by the end of a session does.
+ */
+async function reconcileRuns($: $): Promise<void> {
+  const running = (await read($, jobs)).filter(j => j.status === 'running' && j.agentId && (j.runner ?? 'claude') === 'claude')
+  if (running.length === 0) return endedUnreported.clear()
+  const listed = await $.agent.list()
+  const now = await $.clock.now()
+  for (const job of running) {
+    const a = listed.find(x => x.id === job.agentId)
+    if (!a || !['completed', 'failed', 'killed'].includes(String(a.status))) {
+      endedUnreported.delete(job.id)
+      continue
+    }
+    const seen = endedUnreported.get(job.id) ?? now
+    endedUnreported.set(job.id, seen)
+    if (now - seen < 20_000) continue
+    endedUnreported.delete(job.id)
+    const ask: Ask = {
+      type: 'question',
+      at: now,
+      text: `The worker of this run ended (${a.status}), but its report never reached jobdesk. Resume it?`,
+      options: [
+        { label: 'Resume', detail: 'a fresh worker picks up from the current phase, with a summary of the earlier runs', recommended: true },
+        { label: 'Leave it', detail: 'cancel it with the button below' },
+      ],
+    }
+    await patch($, job.id, j => ({ ...j, status: 'needs-input', ask, restored: true, note: 'its report was lost' }))
+    await addLog($, 'fail', `its worker ended (${a.status}) without a report reaching jobdesk; it asks you`, job.id)
+    $.ui.toast(`⏸ job #${job.id}: its worker ended without a report`)
+  }
+}
+
+// ---- routines: daily checks jobdesk runs by itself
+
+/** A project's routines, from its workflows.json. */
+async function routinesOf($: $): Promise<{ project: string; r: Routine }[]> {
+  return Object.entries(await read($, projects)).flatMap(([project, p]) => parseRoutines(p.workflows?.routines).map(r => ({ project, r })))
+}
+
+const routineKey = async ($: $, project: string, name: string) => `routine:${await $.session.cwd()}:${project}/${name}`
+
+/** Starts each routine whose time has come and that has not run today (one started late runs at once). */
+async function maybeRoutines($: $): Promise<void> {
+  const now = await $.clock.now()
+  for (const { project, r } of await routinesOf($)) {
+    const key = `${await routineKey($, project, r.name)}:${dayKey(now)}`
+    if (!routineDue(r, new Date(now), Boolean(await $.store.get(key).catch(() => undefined)))) continue
+    await $.store.set(key, true)
+    await runRoutine($, project, r)
+  }
+}
+
+/** Starts a routine's check: an execution job on its project, with the status rule, offering its playbook. */
+async function runRoutine($: $, project: string, r: Routine): Promise<string> {
+  const open = (await read($, jobs)).find(j => j.routine?.name === r.name && j.project === project && !isEnded(j.status))
+  if (open) return `Routine ${r.name} is already running: job #${open.id}.`
+  const job = { kind: 'execution', title: `Routine ${r.name}`, task: `${r.task}\n\n${STATUS_RULE}`, project, difficulty: r.difficulty ?? 'simple' } as const
+  let made = await queueJob($, { ...job, ...(r.playbook ? { playbook: r.playbook } : {}) })
+  // A playbook that is gone does not stop the check.
+  if (made.id === undefined && r.playbook) made = await queueJob($, job)
+  if (made.id === undefined) {
+    await addLog($, 'leader', `↺ routine ${r.name} could not start: ${made.text.slice(0, 100)}`)
+    return made.text
+  }
+  await patch($, made.id, j => ({ ...j, routine: { name: r.name } }))
+  await addLog($, 'start', `↺ routine ${r.name} on ${project}: its daily check started`, made.id)
+  return made.text
+}
+
+/**
+ * A routine's check ended. Green: a line in the log, and the leader is not woken. Red, no status, or a check
+ * that could not run: the owner is told, and a debug job (read-only) starts with the check's report.
+ */
+async function afterRoutine($: $, job: Job, result: string, failed: boolean): Promise<string | undefined> {
+  const status = failed ? 'failed' : checkStatus(result)
+  const r = (await routinesOf($)).find(x => x.project === job.project && x.r.name === job.routine!.name)?.r
+  await patch($, job.id, j => ({ ...j, routine: { ...j.routine!, status } }))
+  await $.store.set(await routineKey($, job.project ?? '', job.routine!.name), { status, job: job.id, at: await $.clock.now() })
+  const line = result.split('\n').find(l => l.trim())?.trim().slice(0, 160) ?? ''
+  if (status === 'green') {
+    await addLog($, 'done', `↺ routine ${job.routine!.name}: green · ${line.replace(/^STATUS:\s*green:?\s*/i, '')}`, job.id)
+    $.ui.toast(`✓ routine ${job.routine!.name}: green`)
+    return undefined
+  }
+  const what = status === 'failed' ? 'could not run' : status === 'red' ? 'is red' : 'gave no status'
+  let debug = ''
+  if (r && r.debug !== false) {
+    const d = r.debug || {}
+    const spec = { kind: 'investigation', title: `Debug routine ${r.name}`, task: debugTask(r, result, job.id), project: job.project, difficulty: d.difficulty ?? 'normal' } as const
+    let made = await queueJob($, { ...spec, ...(d.playbook ? { playbook: d.playbook } : {}) })
+    if (made.id === undefined && d.playbook) made = await queueJob($, spec)
+    if (made.id !== undefined) {
+      await patch($, made.id, j => ({ ...j, routine: { name: r.name, debugOf: job.id } }))
+      await patch($, job.id, j => ({ ...j, routine: { ...j.routine!, debug: made.id } }))
+      debug = ` jobdesk started debug job #${made.id} (read-only) with its report; its findings will wait for the owner.`
+    }
+  }
+  const text = `↺ routine ${job.routine!.name} on ${job.project} ${what} (job #${job.id}): ${line}`
+  await addLog($, 'fail', text.slice(0, 160), job.id)
+  void $.ui.notify(text.slice(0, 300), { title: 'jobdesk routine' })
+  return `jobdesk: ${text}.${debug}`
+}
+
+/** One line per routine for job_status and /foreman-routines: when it runs, and how it last went. */
+async function routinesText($: $): Promise<string> {
+  const all = await routinesOf($)
+  if (all.length === 0) return ''
+  const lines = await Promise.all(
+    all.map(async ({ project, r }) => {
+      const last = (await $.store.get(await routineKey($, project, r.name)).catch(() => undefined)) as { status: string; job: number; at: number } | undefined
+      return `${project}/${r.name} daily at ${r.at}${r.playbook ? ` (playbook ${r.playbook})` : ''}: ${last ? `last ${last.status} (job #${last.job}, ${dayKey(last.at)})` : 'not run yet'}`
+    }),
+  )
+  return `Routines (jobdesk runs them by itself; red starts a debug job): ${lines.join(' · ')}`
 }
 
 /** The last commit of a job's branch, read when it ends: a worker or the owner may delete the branch before the next outcome check. */
@@ -2400,6 +2528,7 @@ export const register: Register = (on, options) => {
     await $.command.register({ name: 'foreman-doctor', description: 'Foreman: check the setup: tools, Copilot, credentials and spend limits' })
     await $.command.register({ name: 'foreman-digest', description: 'Foreman: the day so far: what finished, what waits, the spend' })
     await $.command.register({ name: 'foreman-jobs', description: 'Open the Jobs pane; /foreman-jobs clean removes the worktrees of ended jobs (their branches stay)' })
+    await $.command.register({ name: 'foreman-routines', description: 'Daily checks jobdesk runs by itself: /foreman-routines lists them and how each last went, /foreman-routines run <name> runs one now' })
     await $.command.register({ name: 'foreman-show', description: 'One job in full: /foreman-show N shows what it waits for, the plan or findings its worker wrote, an onboarding draft, its result' })
     await $.command.register({ name: 'foreman-gates', description: 'Auto-gates: gates jobdesk approves by itself. /foreman-gates lists them, /foreman-gates off N removes one' })
     await $.command.register({ name: 'foreman-budget', description: 'Spend limits for Claude and Copilot: /foreman-budget, /foreman-budget spent claude|copilot today|month USD, /foreman-budget reload' })
@@ -2424,6 +2553,8 @@ export const register: Register = (on, options) => {
       void pump($).catch(() => undefined)
       void maybeDigest($).catch(() => undefined)
       void autoRetro($, false).catch(() => undefined)
+      void maybeRoutines($).catch(() => undefined)
+      void reconcileRuns($).catch(() => undefined)
     })
     // Animate while anything runs or waits: spinners, the pulsing gate card, the growing lanes.
     $.clock.every(250, () => {
@@ -2531,6 +2662,15 @@ export const register: Register = (on, options) => {
     if (typeof a.path !== 'string' || !a.path.trim()) return { result: 'Give the project\'s path or git URL, or create: true with a name for a new one.' }
     return { result: await addProject($, a.path, typeof a.name === 'string' ? a.name : undefined, a.onboard !== false) }
   }).catch((_$, _e, next) => ({ result: `jobdesk: project_add failed: ${String(next.error ?? 'unknown error').slice(0, 300)}` }))
+
+  on('command.run', { command: 'foreman-routines' }, async ($, e) => {
+    const [sub, name] = String(e.args ?? '').trim().split(/\s+/)
+    if (sub === 'run') {
+      const hit = (await routinesOf($)).find(x => x.r.name === name || `${x.project}/${x.r.name}` === name)
+      return { text: hit ? await runRoutine($, hit.project, hit.r) : `No routine ${name ?? ''}. /foreman-routines lists them.` }
+    }
+    return { text: (await routinesText($)) || 'No routines yet. Add them to a project\'s workflows.json under "routines": [{ "name", "at": "08:30", "task", "playbook", "debug": { "playbook" } }].' }
+  })
 
   on('command.run', { command: 'foreman-show' }, async ($, e) => {
     const id = Number(String(e.args ?? '').trim().replace(/^#/, ''))
@@ -2802,6 +2942,7 @@ export const register: Register = (on, options) => {
         money,
         await windowsLine($),
         await playbooksLine($),
+        await routinesText($),
       ]
       return { result: lines.filter(Boolean).join('\n') }
     }
@@ -2925,8 +3066,10 @@ export const register: Register = (on, options) => {
     const said = await finishRun($, job, 'completed', e.text)
     await pump($)
     if (said !== undefined) return { text: said }
-    const ask = (await read($, jobs)).find(j => j.id === job.id)?.ask
-    return { consumed: `job #${job.id} waits for the owner's ${ask?.type ?? 'input'}` }
+    const now = (await read($, jobs)).find(j => j.id === job.id)
+    // A routine's green check ends quietly: the leader has nothing to act on.
+    if (now && isEnded(now.status)) return { consumed: `job #${job.id} ${now.status}` }
+    return { consumed: `job #${job.id} waits for the owner's ${now?.ask?.type ?? 'input'}` }
   }).catch(($, e, next) => next(e))
 
   // mutate: off (drawing: colours and layout are not behaviour a test should pin down)

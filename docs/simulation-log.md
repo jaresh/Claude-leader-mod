@@ -142,6 +142,20 @@ During the day the docs team edited the same usage lines the `--json` re-land ch
 | "Actually forget the 4.19 thing, cancel it" | ✓ cancelled at once on the owner's word |
 | The 5-hour window from 76% to 84% | ✗ the leader never warned, though its status said "near the limit: tell the owner once": finding 63 |
 
+## Day 8
+
+Routines: a check jobdesk runs by itself each day, and debugs when it is red. The project's
+`workflows.json` got a routine, `nightly-check` (daily at 08:30, a `nightly-check` playbook, debug with
+`nightly-triage`). The leader was started after 08:30. Copilot was off; the 5-hour window started at
+92% from other sessions.
+
+| Scenario | Result |
+|---|---|
+| The leader starts after the routine's time | ✓ the check started by itself (#35), with no leader turn; ✗ it never ended in jobdesk: finding 64; ✓ jobdesk's own window warning came at 92% (finding 63) |
+| The routine run again (`/foreman-routines run`) | ✓ #36: green, a line in the log, and the leader was not woken |
+| A teammate drops `timer_setup` from the API table for 6.18, and the routine runs | ✓ #37 reported red with the failing builds; jobdesk started debug job #38 by itself (read-only, `nightly-triage`), which waited at its plan gate; the leader was told, and warned the window was at 97% |
+| Cost | Stopped at 97% of the 5-hour window: #38 was cancelled, and the owner fixed the table by hand |
+
 ## Findings
 
 1. **Copilot CLI's shell is hardcoded to `/bin/bash`.** *Environment, now detected.*
@@ -439,6 +453,15 @@ During the day the docs team edited the same usage lines the `--json` re-land ch
     window crosses 80% and again at 95%: a toast, a line in the session log, and a notification. Each
     crossing is told once, and again after the window resets. Tested.
 
+64. **A job whose worker ended without its report reaching jobdesk ran for ever.** *Bug, fixed (day 8).* The
+    routine's check handed back a bare `STATUS: green` line, with no `<job-done>`. The new routine branch
+    in `finishRun` read a variable before it was declared, so the report failed in jobdesk, and only the
+    leader heard it. The job stayed "running" and blocked the next run of the routine. Two fixes:
+    - the order is right, and the test now uses a bare status line;
+    - jobdesk watches for a worker that ended (completed, failed or killed) while its job still runs. After
+      20 seconds the job asks the owner "Resume?", as a job cut off by a restart does. No job can hang now.
+      Tested.
+
 ## Simulated project work
 
 ### Day 1, done by hand while the Copilot worker was blocked
@@ -488,3 +511,8 @@ During the day the docs team edited the same usage lines the `--json` re-land ch
 - `matrix --json` is back as one JSON array, which the dashboard parser reads (job #32). Both were merged
   by operation job #33, which resolved a docstring conflict with the docs team's change. The nightly is
   green.
+
+### Day 8
+
+- A daily `nightly-check` routine watches the nightly. It found the `timer_setup` change red within one
+  run; the owner reverted it. The nightly is green.
