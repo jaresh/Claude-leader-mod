@@ -167,12 +167,11 @@ hardcoded the newest kernel broke with it.
      retros added.
    - *Fixed:* the facts start the file when there is none, and an onboarding keeps those under
      Learned. Tested, and the test fails on the old code.
-17. **Claude workers run on the session's model.** *Open, the owner's call.*
+17. **Claude workers run on the session's model.** *Fixed (day 2, later): see finding 20.*
    - The leader's requests go to a small model, but a worker keeps the session's own unless its phase
      names one, and no default phase does. Started with Claude Code's default, every worker ran on the
      most expensive model.
-   - Options: a `workers.model` setting in `local/config.json`, models in the default phases, or
-     starting `./leader` with a cheaper `--model`.
+   - The owner chose: the leader picks a model per job, by how hard the job is.
 18. **The chat was noisy.** *Fixed (day 2).*
    - The owner asked for only what matters in the leader's chat. Now each reply opens with a label
      (`[decide]`, `[job #N]`, `[done]`, `[warn]`, `[info]`), keeps to a few lines, and leaves out its
@@ -181,12 +180,34 @@ hardcoded the newest kernel broke with it.
    - The model's thinking has no render hook a mod can change; in the terminal it was not shown in
      the chat. A long diagnosis or a summary of finished work still runs past three lines, which is
      fair. The engine's own "reloaded" lines appear only while a mod is edited live.
-19. **The leader did an investigation itself and stated a guess.** *Open, observation.*
+19. **The leader did an investigation itself and stated a guess.** *Fixed (day 2, later): see finding 21.*
    - Asked to find why the nightly failed, it ran the commands itself instead of starting a job. That
      was quick and cheap, and its fix was right. But it said the kernel API table "probably doesn't
      list the timer functions", a file it had not read. It does list them, and its check is what
      failed the build.
    - A candidate rule: say what was checked, and never describe a file not read.
+20. **A worker's model by the job's difficulty.** *Done (day 2, later), at the owner's request.*
+   - `job_start` and `jobs_start` take a difficulty the leader judges: simple runs a Claude worker on
+     Haiku, normal on Sonnet, hard on Opus. Per million tokens, input/output, from the published price
+     list: Haiku 5.5 $0.10/$0.50, Sonnet 5.5 $2/$10, Opus 5.5 $4/$20. A job without one runs on Sonnet.
+   - The same list prices Haiku 5.5 at five times its rate for a prompt over 100,000 tokens, while the
+     leader was compacted only at 140k. It is compacted at 90k now.
+   - The Claude spend jobdesk shows is Claude Code's own estimate: real token counts, priced at the
+     API's list prices. On a subscription it is a measure of use, not the bill.
+21. **The leader only delegates.** *Done (day 2, later), at the owner's request.*
+   - Its own `Bash`, `Read`, `Edit`, `Write`, `Grep` and `Glob` calls are refused, and its rules say a
+     quick check is a job too (a simple one, on Haiku). `"delegateOnly": false` gives the tools back.
+   - *Seen working:* asked whether the nightly was green, the leader started a job. Claude was past its
+     daily limit, so the job went to Copilot, and the leader asked before forcing Claude.
+22. **A day's jobs vanished from the leader.** *Bug, fixed (day 2, later).*
+   - After two restarts the leader showed one job, and the store held only that one: an empty list had
+     been saved over the earlier jobs. Who wrote it is not certain; a second Claude Code process with an
+     older jobdesk build shares the store, and a failed read at start would do the same.
+   - *Fixed:* jobdesk never saves an empty job list, and a session that could not read the stored jobs
+     saves none over them. Tested, and the test fails on the old code.
+23. **A quick check stops at a plan gate.** *Open.*
+   - "Is the nightly green?" became an investigation that waits for the owner to approve its plan. For a
+     simple job that round trip costs more than the check. A candidate: simple jobs skip the plan gate.
 
 ## Simulated project work
 

@@ -161,7 +161,7 @@ test('workers may not push, and the leader can relay a cancel', async ($, on) =>
 })
 
 /** The engine beneath the mod, shared by the tests below: spawns and file writes are recorded. */
-function world(on: Parameters<Parameters<typeof test>[1]>[1], seed: Record<string, string> = {}, opts: { store?: Record<string, unknown>; ownClock?: boolean; creds?: Record<string, string>; stdout?: string; spend?: { usd: number }; context?: { tokens: number }; agentTokens?: number; cwd?: string; run?: (argv: readonly string[]) => { exitCode: number; stdout: string } | undefined } = {}) {
+function world(on: Parameters<Parameters<typeof test>[1]>[1], seed: Record<string, string> = {}, opts: { store?: Record<string, unknown>; ownStore?: boolean; ownClock?: boolean; creds?: Record<string, string>; stdout?: string; spend?: { usd: number }; context?: { tokens: number }; agentTokens?: number; cwd?: string; run?: (argv: readonly string[]) => { exitCode: number; stdout: string } | undefined } = {}) {
   const spawns: { prompt: string; subagent_type?: string; parentAgentId?: string; description?: string }[] = []
   const writes: { path: string; text: string }[] = []
   const tools: string[] = []
@@ -203,7 +203,7 @@ function world(on: Parameters<Parameters<typeof test>[1]>[1], seed: Record<strin
     writes.push({ path: e.path, text: e.text })
     return { value: undefined }
   })
-  mock.store(on, opts.store)
+  if (!opts.ownStore) mock.store(on, opts.store)
   on('agent.spawn', (_, e) => {
     spawns.push({ ...e })
     return { model: 'test' }
@@ -1437,4 +1437,22 @@ test('an owner who wants a hands-on leader turns the refusal off in config', asy
   world(on, { '/repo/local/config.json': JSON.stringify({ leader: { delegateOnly: false } }) })
   await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
   expect((await $.tool.call({ tool: 'Bash', command: 'ls' })).deny).toBeUndefined()
+})
+
+test('a leader with no jobs never saves an empty list over the jobs stored for its folder', async ($, on) => {
+  const saved: { key: string; value: unknown }[] = []
+  on('store.set', (_, e) => {
+    saved.push({ key: e.key, value: e.value })
+    return { value: undefined }
+  })
+  on('store.get', () => ({ value: undefined }))
+  world(on, {}, { ownClock: true, ownStore: true })
+  const clock = mock.clock(on, { now: 1_000 })
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  await clock.advance(10_000)
+  // A day's jobs were lost this way: an empty list, written every few seconds, replaced them.
+  expect(saved.filter(x => x.key === 'jobs:/repo')).toEqual([])
+  await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'investigation', title: 'Look', task: 'x', difficulty: 'simple', runner: 'claude' })
+  await clock.advance(10_000)
+  expect(saved.filter(x => x.key === 'jobs:/repo').at(-1)?.value as unknown[]).toHaveLength(1)
 })

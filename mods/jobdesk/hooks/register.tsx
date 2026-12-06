@@ -318,8 +318,13 @@ async function enqueue($: $, job: Job): Promise<void> {
  * when they changed.
  */
 let savedJobs = ''
+// Whether this process read the stored jobs: until it has, a save could put an empty list over them.
+let jobsLoaded = false
 async function saveJobs($: $): Promise<void> {
   const list = await read($, jobs)
+  // Jobs are never removed, so an empty list has nothing to save. A real leader lost a day's jobs to an empty one
+  // written over them (another process, or a store read that failed at start).
+  if (!jobsLoaded || list.length === 0) return
   const text = JSON.stringify(list.slice(-40))
   if (text === savedJobs) return
   savedJobs = text
@@ -328,8 +333,19 @@ async function saveJobs($: $): Promise<void> {
 
 /** Jobs from an earlier session: one that was running lost its worker, so it asks whether to resume. */
 async function restoreJobs($: $): Promise<void> {
-  if ((await read($, jobs)).length > 0) return
-  const stored = await $.store.get(`jobs:${await $.session.cwd()}`).catch(() => undefined)
+  if ((await read($, jobs)).length > 0) {
+    jobsLoaded = true
+    return
+  }
+  let stored: unknown
+  try {
+    stored = await $.store.get(`jobs:${await $.session.cwd()}`)
+  } catch {
+    // Unread, the stored jobs stay as they are: this session saves none over them.
+    $.ui.toast('jobdesk: could not read the saved jobs; new jobs are not saved this session')
+    return
+  }
+  jobsLoaded = true
   if (!Array.isArray(stored) || stored.length === 0) return
   const now = await $.clock.now()
   const restored = (stored as Job[]).filter(j => Array.isArray(j.phases)).map(j => {
