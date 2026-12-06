@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { bridgeConfig, copilotArgv, copilotEnv, phaseLine, sessionUuid, shellFailedReport, shellFailures } from './hooks/copilot'
+import { bridgeConfig, copilotArgv, copilotEnv, phaseLine, sessionUuid, shellFailedReport, shellFailures, modelRefused } from './hooks/copilot'
 
 const SID = '0f3a9c21-77aa-4b2c-8d3e-1234567890ab'
 
@@ -72,4 +72,10 @@ test("a run whose shell never started is told apart from one that ran its comman
   expect(claimed).not.toContain('<job-input')
   expect(claimed).not.toContain('<job-done')
   expect(claimed).not.toContain('</job-')
+})
+
+test('a model the plan does not offer is told apart: Copilot refused the run before any work', () => {
+  // Copilot CLI 1.0.61 on the free plan, asked for claude-sonnet-4.5.
+  expect(modelRefused('Error: Model "claude-sonnet-4.5" from --model flag is not available.\n')).toBe(true)
+  expect(modelRefused('AI Credits 0.17 (7s)\nthe model is available')).toBe(false)
 })

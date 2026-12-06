@@ -3,7 +3,7 @@
 
 import { expect, test } from 'claude-code/testing'
 
-import { applyKnowledge, changesCheckout, fitKnowledge, LEARNED_MAX, aboutOf, isProjectName, knowledgeOf, mergeWorkflows, pathsIn, STALE_COMMITS, staleOf, onboardingTask, parseProject, projectJson, projectName, projectSection, scanFacts, toolPrefix, withFacts } from './hooks/projects'
+import { applyKnowledge, changesCheckout, learnedFacts, fitKnowledge, LEARNED_MAX, aboutOf, isProjectName, knowledgeOf, mergeWorkflows, pathsIn, STALE_COMMITS, staleOf, onboardingTask, parseProject, projectJson, projectName, projectSection, scanFacts, toolPrefix, withFacts } from './hooks/projects'
 
 const scan = (files: Record<string, string>) => scanFacts(Object.keys(files), n => files[n])
 
@@ -176,4 +176,9 @@ test("a worker with a worktree may read the owner's checkout, never change it", 
   // The leader's own folder holds its worktrees: those are not the checkout.
   expect(changesCheckout('Bash', { command: 'cd /repo/local/worktrees/repo-job-1 && git commit -am x' }, '/repo', '/repo/local/worktrees/repo-job-1')).toBe(false)
   expect(changesCheckout('Bash', { command: 'cd /repo && git commit -am x' }, '/repo', '/repo/local/worktrees/repo-job-1')).toBe(true)
+})
+
+test('the facts under Learned are read back, and none from a file without the heading', () => {
+  expect(learnedFacts('# app\nIt bills.\n\n## Learned\n- Prices are in billing/\n- No headers here\n\n## Later\n- not a fact\n')).toEqual(['Prices are in billing/', 'No headers here'])
+  expect(learnedFacts('# app\n- a list item, not a learned fact\n')).toEqual([])
 })

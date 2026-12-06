@@ -662,6 +662,31 @@ test("a Copilot run whose shell never started fails, whatever it claims", async 
   expect(said.join('\n')).toContain("Copilot's shell could not start")
 })
 
+test('a Copilot job runs on auto by default, and a run refused for its model costs nothing', async ($, on) => {
+  world(on, {}, {})
+  on('prompt.submit', () => ({ drop: 'the test has no leader turn' }))
+  on('http.fetch', () => ({ value: { status: 204, ok: true, headers: {}, text: '' } }))
+  on('clock.sleep', () => ({ value: undefined }))
+  const argvs: (readonly string[])[] = []
+  // The free plan refused jobdesk's old default, claude-sonnet-4.5, before any work: each try was still charged a request.
+  on('process.spawn', async function* (_, e) {
+    argvs.push(e.argv)
+    yield { stream: 'stderr' as const, text: 'Error: Model "claude-sonnet-4.5" from --model flag is not available.\n' }
+    return { value: { code: 1, signal: null } }
+  })
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'investigation', title: 'Smoke', task: 'Run the tests', runner: 'copilot' })
+  let status = ''
+  for (let i = 0; i < 50 && !status.includes('failed'); i++) {
+    await new Promise(r => setTimeout(r, 10))
+    status = String(JSON.stringify((await $.tool.call({ tool: 'mcp__jobdesk__job_status', full: true })).result))
+  }
+  expect(status).toContain('failed')
+  const argv = argvs[0]!
+  expect(argv[argv.indexOf('--model') + 1]).toBe('auto')
+  expect(String((await $.command.run({ command: 'budget' })).text)).not.toContain('0.04')
+})
+
 test('spend limits: the leader tracks Claude and Copilot spend and delegates by it', async ($, on) => {
   const config = { budgets: { claude: { daily: 25, monthly: 400 }, copilot: { monthly: 300 }, switchAt: 0.7 } }
   const spend = { usd: 0 }
@@ -1345,4 +1370,27 @@ test("a project job's worktree comes from the project's repository, keeps off th
   await $.tool.call({ tool: 'mcp__jobdesk__job_answer', job: 1, decision: 'cancel' })
   await $.command.run({ command: 'jobs', args: 'clean' })
   expect(runs.find(r => r.argv.includes('remove'))!.argv).toEqual(['git', '-C', '/work/app', 'worktree', 'remove', tree])
+})
+
+test('a fact a retro learns about a project never onboarded starts its knowledge file, and its onboarding keeps it', async ($, on) => {
+  const seed: Record<string, string> = appProject({ onboarding: undefined })
+  delete seed['/repo/projects/app/knowledge.md']
+  const { spawns, writes } = world(on, seed)
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'investigation', title: 'A', task: 'a', project: 'app', runner: 'claude' })
+  await $.agent.report(report('a1', '<job-done>found it</job-done>'))
+  await $.tool.call({ tool: 'mcp__jobdesk__retro_run', project: 'app' })
+  // A real retro on a hand-registered project: its facts were said to be applied and were dropped.
+  const proposals = [{ type: 'knowledge', text: 'There are no kernel headers here', recommended: true, title: 'k', why: 'w', evidence: [1] }]
+  await $.agent.report(report(`a${spawns.length}`, `<retro-proposals>${JSON.stringify(proposals)}</retro-proposals>\n<job-input type="review">one</job-input>`))
+  await $.tool.call({ tool: 'mcp__jobdesk__job_answer', job: 2, decision: 'approve' })
+  const knowledge = () => writes.filter(w => w.path === '/repo/projects/app/knowledge.md').at(-1)?.text ?? ''
+  expect(knowledge()).toContain('# app')
+  expect(knowledge()).toContain('## Learned\n- There are no kernel headers here')
+  // Onboarding later writes the file from its draft, and what was learned stays.
+  await $.command.run({ command: 'projects', args: 'onboard app' })
+  await $.agent.report(report(`a${spawns.length}`, '<project-knowledge>\n# app\nInvoices live in billing/.\n</project-knowledge>\n<job-input type="review">Knowledge ready\n<option recommended approve>Save</option></job-input>'))
+  await $.tool.call({ tool: 'mcp__jobdesk__job_answer', job: 3, option: 1 })
+  expect(knowledge()).toContain('Invoices live in billing/.')
+  expect(knowledge()).toContain('- There are no kernel headers here')
 })

@@ -309,3 +309,12 @@ export function changesCheckout(tool: string, input: Record<string, unknown>, ch
   }
   return false
 }
+
+/** The facts under a knowledge file's Learned heading, which retros added: kept when an onboarding rewrites the file. */
+export function learnedFacts(md: string): string[] {
+  const lines = md.split('\n')
+  const at = lines.indexOf(LEARNED)
+  const facts: string[] = []
+  for (let i = at + 1; at >= 0 && i < lines.length && !lines[i]!.startsWith('## '); i++) if (lines[i]!.startsWith('- ')) facts.push(lines[i]!.slice(2))
+  return facts
+}

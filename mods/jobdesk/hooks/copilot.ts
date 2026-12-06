@@ -128,3 +128,8 @@ Rules:
 - Never push, open PRs, comment on GitHub or contact any outside service. Those need the owner.
 - Use the jobdesk MCP server's tools (tb_…) for the systems they cover: they carry the credentials you need. Never look for tokens or passwords yourself, and never print one.
 - In read-only phases you may read, search and run read-only commands, but not edit files.`
+
+/** Copilot refused the run's model before doing any work: the plan does not offer it. */
+export function modelRefused(output: string): boolean {
+  return /Model "[^"]+" from --model flag is not available/.test(output)
+}

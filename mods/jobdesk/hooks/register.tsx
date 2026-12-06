@@ -7,11 +7,11 @@ import type { Ledger, Runner } from './budget'
 import { hostOf, mayUse, redact, touchesStore } from './credentials'
 import { leadSettings } from './leader'
 import type { LeadSettings } from './leader'
-import { applyKnowledge, changesCheckout, COMMIT, LEARNED_MAX, isProjectName, knowledgeOf, mergeWorkflows, onboardingTask, parseProject, projectJson, projectName, PROJECTS_DIR, projectSection, scanFacts, staleOf, toolPrefix, withFacts } from './projects'
+import { applyKnowledge, changesCheckout, COMMIT, learnedFacts, LEARNED_MAX, isProjectName, knowledgeOf, mergeWorkflows, onboardingTask, parseProject, projectJson, projectName, PROJECTS_DIR, projectSection, scanFacts, staleOf, toolPrefix, withFacts } from './projects'
 import { describeOutcome, firstPr, outcomeOf, WATCH_FOR } from './outcome'
 import type { BranchFacts } from './outcome'
 import { busy, parseSlots, readiness, slotsFor } from './queue'
-import { bridgeConfig, COPILOT_PROTOCOL, copilotArgv, copilotEnv, phaseLine, sessionUuid, shellFailedReport, shellFailures } from './copilot'
+import { bridgeConfig, COPILOT_PROTOCOL, copilotArgv, copilotEnv, modelRefused, phaseLine, sessionUuid, shellFailedReport, shellFailures } from './copilot'
 import { counted, endVerdict, outcomeVerdict, playbookLine, playbookSection, proven, statsKey } from './playbooks'
 import { afterGate, applyProposals, autoGateFor, chain, choices, gateStats, parseProposals, parseReport, parseSchedule, phaseNow, pickOf, proposalLine, recordOf, retrosDue, segment, tierDown } from './decide'
 import { countOp, mergeLayers, missingEnv, parseToolFile, repeatedOps, schemaOf, TOOL_PREFIX, toolArgv, upsertTool } from './toolbox'
@@ -867,7 +867,8 @@ async function refreshStatus($: $): Promise<void> {
 let runs = 0
 
 // Copilot settings from the plugin's options (userConfig), set at register.
-const COPILOT = { command: 'copilot', model: 'claude-sonnet-4.5' }
+// auto: Copilot picks a model the plan offers. A named default (claude-sonnet-4.5) was refused on the free plan, so every job failed.
+const COPILOT = { command: 'copilot', model: 'auto' }
 // Copilot children running now, by job: stopping one kills the process.
 const live = new Map<number, () => void>()
 
@@ -1023,7 +1024,8 @@ async function runCopilot($: $, next: Job, prompt: string, handoff: string, wf: 
     if (bridge) await $.process.run(['rm', '-f', bridge.config, bridge.tools], { timeoutMs: 10_000 }).catch(() => undefined)
     if (isStopped) return
     // What the run cost, from Copilot's usage summary: on the job and in the ledger.
-    const cost = copilotCost(`${out}\n${err}`, (await read($, settings)).cfg?.copilot)
+    // A run Copilot refused before any work (a model the plan does not offer) costs nothing: it used no request.
+    const cost = modelRefused(`${out}\n${err}`) ? { usd: 0 } : copilotCost(`${out}\n${err}`, (await read($, settings)).cfg?.copilot)
     const at = await $.clock.now()
     await changeLedger($, l => addSpend(l, 'copilot', cost.usd, at)).catch(() => undefined)
     await patch($, next.id, j => ({ ...j, cost: (j.cost ?? 0) + cost.usd }))
@@ -1461,8 +1463,9 @@ async function applyRetro($: $, job: Job, note: string): Promise<string> {
       }
       // Accepted facts go into the project's knowledge.md, under its Learned heading.
       const facts = applied.filter(x => x.type === 'knowledge' && x.text)
-      if (p && p.knowledge !== undefined && facts.length) {
-        const { md, dropped } = applyKnowledge(p.knowledge, { add: facts.filter(f => !f.remove).map(f => f.text!), remove: facts.filter(f => f.remove).map(f => f.text!) })
+      // A project never onboarded has no file yet: the facts start one, rather than being dropped while the retro says applied.
+      if (p && facts.length) {
+        const { md, dropped } = applyKnowledge(p.knowledge ?? `# ${p.name}\n`, { add: facts.filter(f => !f.remove).map(f => f.text!), remove: facts.filter(f => f.remove).map(f => f.text!) })
         await $.fs.write(`${await projectDir($, p.name)}/knowledge.md`, md)
         await update($, projects, all => ({ ...all, [p.name]: { ...all[p.name]!, knowledge: md } }))
         written.push(`projects/${p.name}/knowledge.md`)
@@ -1506,12 +1509,14 @@ async function acceptKnowledge($: $, job: Job, picked: Option | undefined, text:
   const p = job.project ? (await read($, projects))[job.project] : undefined
   if (!p || !job.knowledgeDraft) return `Job #${job.id} has no knowledge file to save: choose an option that sends it back.`
   const now = await $.clock.now()
-  await $.fs.write(`${await projectDir($, p.name)}/knowledge.md`, job.knowledgeDraft)
+  // The facts earlier retros added stay: the draft replaces what the file says, not what was learned since.
+  const knowledge = p.knowledge ? applyKnowledge(job.knowledgeDraft, { add: learnedFacts(p.knowledge), remove: [] }).md : job.knowledgeDraft
+  await $.fs.write(`${await projectDir($, p.name)}/knowledge.md`, knowledge)
   // The commit it was written against: the next check measures how far the code has moved from it.
   const knowledgeAt = (await headOf($, p.path)) ?? p.knowledgeAt
   await saveProject($, { ...p, knowledge: undefined, workflows: undefined, onboarding: 'done', knowledgeAt })
-  await update($, projects, all => ({ ...all, [p.name]: { ...all[p.name]!, knowledge: job.knowledgeDraft, onboarding: 'done' as const, knowledgeAt, stale: undefined } }))
-  const lines = job.knowledgeDraft.split('\n').length
+  await update($, projects, all => ({ ...all, [p.name]: { ...all[p.name]!, knowledge, onboarding: 'done' as const, knowledgeAt, stale: undefined } }))
+  const lines = knowledge.split('\n').length
   await update($, jobs, list => list.map(j => (j.id === job.id ? { ...j, answers: [...(j.answers ?? []), answerOf(j, now, 'approve', picked, text)] } : j)))
   await patch($, job.id, j => ({ ...j, status: 'done', phase: j.phases.length, ask: undefined, result: `knowledge of ${p.name} saved: projects/${p.name}/knowledge.md, ${lines} lines` }))
   $.ui.toast(`✓ ${p.name}: knowledge saved`)
@@ -1648,7 +1653,7 @@ async function registerStartTool($: $): Promise<void> {
           description: "auto (default): jobdesk picks by the owner's spend limits. claude: a subagent of this session. copilot: GitHub Copilot CLI as a separate process. A runner near its limit hands the job to the other.",
         },
         force: { type: 'boolean', description: 'Only when the owner asked for this runner in spite of its spend limit: run it there anyway.' },
-        model: { type: 'string', description: 'For copilot: the model to run on, e.g. claude-sonnet-4.5' },
+        model: { type: 'string', description: 'For copilot: the model to run on. Leave it out for the default (auto: Copilot picks one the plan offers); name one only when the owner asks' },
         after: { type: 'array', items: { type: 'number' }, description: 'Job numbers that must be done first: the job waits in the queue and starts by itself' },
         ...projectParam,
         ...playbookParam,
