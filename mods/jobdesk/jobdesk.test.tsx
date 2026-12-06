@@ -914,6 +914,13 @@ test('a job that changes code runs in a worktree and branch of its own; a read-o
   expect(String((spawns[0] as { cwd?: string }).cwd)).toMatch(/^\/repo\/local\/worktrees\/repo-job-1-/)
   expect((spawns[1] as { cwd?: string }).cwd).toBeUndefined()
   expect(runs.filter(r => r.argv.includes('worktree'))).toHaveLength(1)
+  // A real worker read the project's path and changed the owner's checkout. The prompt names the worktree, and the guard holds the line.
+  const tree = String((spawns[0] as { cwd?: string }).cwd)
+  expect(spawns[0]!.prompt).toContain(`Where you work: ${tree}, a git worktree on your own branch jobdesk/job-1-`)
+  const out = await $.tool.call({ tool: 'Bash', agentId: 'a1', command: 'cd /repo && git switch -c fix' })
+  expect(String(out.deny ?? out.text)).toContain("/repo is the owner's own checkout")
+  const inside = await $.tool.call({ tool: 'Bash', agentId: 'a1', command: `cd ${tree} && git status` })
+  expect(inside.deny).toBeUndefined()
 })
 
 test('a worker with a large context is not forked after a gate: a fresh one gets a short handoff', async ($, on) => {
@@ -1323,4 +1330,19 @@ test("a finished job's branch is checked: merged and how soon, its PR's CI; the 
   const status = String((await $.tool.call({ tool: 'mcp__jobdesk__job_status' })).result)
   expect(status).toContain('outcome: merged 10m after it ended · CI passed · PR #7')
   expect(runs.some(r => r.argv[0] === 'gh' && r.argv.includes('jobdesk/job-1-a'))).toBe(true)
+})
+
+test("a project job's worktree comes from the project's repository, keeps off the owner's checkout, and is cleaned from it", async ($, on) => {
+  const { spawns, runs } = world(on, appProject())
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'implementation', title: 'Fix', task: 'x', project: 'app', runner: 'claude' })
+  expect(runs.find(r => r.argv.includes('worktree'))!.argv.slice(0, 4)).toEqual(['git', '-C', '/work/app', 'worktree'])
+  const tree = String((spawns[0] as { cwd?: string }).cwd)
+  expect(spawns[0]!.prompt).toContain("/work/app is the owner's own checkout")
+  const out = await $.tool.call({ tool: 'Bash', agentId: 'a1', command: 'cd /work/app && git switch -c fix' })
+  expect(String(out.deny ?? out.text)).toContain(`/work/app is the owner's own checkout: read it if you need to, but make changes, builds and commits in your worktree ${tree}`)
+  // /jobs clean once ran git in the leader's folder, which does not know a project's worktree, so it was always kept.
+  await $.tool.call({ tool: 'mcp__jobdesk__job_answer', job: 1, decision: 'cancel' })
+  await $.command.run({ command: 'jobs', args: 'clean' })
+  expect(runs.find(r => r.argv.includes('remove'))!.argv).toEqual(['git', '-C', '/work/app', 'worktree', 'remove', tree])
 })

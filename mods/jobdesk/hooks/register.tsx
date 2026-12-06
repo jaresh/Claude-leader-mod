@@ -7,7 +7,7 @@ import type { Ledger, Runner } from './budget'
 import { hostOf, mayUse, redact, touchesStore } from './credentials'
 import { leadSettings } from './leader'
 import type { LeadSettings } from './leader'
-import { applyKnowledge, COMMIT, LEARNED_MAX, isProjectName, knowledgeOf, mergeWorkflows, onboardingTask, parseProject, projectJson, projectName, PROJECTS_DIR, projectSection, scanFacts, staleOf, toolPrefix, withFacts } from './projects'
+import { applyKnowledge, changesCheckout, COMMIT, LEARNED_MAX, isProjectName, knowledgeOf, mergeWorkflows, onboardingTask, parseProject, projectJson, projectName, PROJECTS_DIR, projectSection, scanFacts, staleOf, toolPrefix, withFacts } from './projects'
 import { describeOutcome, firstPr, outcomeOf, WATCH_FOR } from './outcome'
 import type { BranchFacts } from './outcome'
 import { busy, parseSlots, readiness, slotsFor } from './queue'
@@ -240,8 +240,12 @@ function firstPrompt(job: Job, wf: Workflows, tb?: Toolbox, named?: (tool: strin
   // The parts every job of a kind on a project shares come first and the job's own last, so the prompt cache serves the start.
   const shared = `${tb ? toolList(tb, named, job.project) : ''}${lessons(job, wf)}${project ? `\n\n${projectSection(project)}` : ''}`.trim()
   const pb = job.playbook ? (wf.playbooks ?? []).find(p => p.name === job.playbook!.name) : undefined
+  // A real worker read "Project X, at <path>" and worked there, in the owner's checkout: name its own place plainly.
+  const where = job.worktree
+    ? `\nWhere you work: ${job.worktree.path}, a git worktree on your own branch ${job.worktree.branch}. Read, edit, build, test and commit there.${project ? ` ${project.path} is the owner's own checkout: read in it what the worktree lacks (files git ignores, such as reports), but never change it, switch its branch or commit in it.` : ''}\n`
+    : ''
   return `${shared ? `${shared}\n\n` : ''}Job #${job.id} (${job.kind}): ${job.title}
-
+${where}
 Task:
 ${job.task}
 ${pb ? `\n${playbookSection(pb, undefined)}\n` : ''}
@@ -2363,10 +2367,13 @@ export const register: Register = (on, options) => {
   on('command.run', { command: 'jobs' }, async ($, e) => {
     if (String(e.args ?? '').trim() === 'clean') {
       // Ended jobs' worktrees go; their branches stay for the owner to merge or delete. One with uncommitted work is kept.
-      const root = await $.session.cwd()
+      const own = await $.session.cwd()
+      const all = await read($, projects)
       const out: string[] = []
       for (const job of (await read($, jobs)).filter(j => isEnded(j.status) && j.worktree)) {
         const tree = job.worktree!
+        // The repository the worktree was made from, as ensureWorktree chose it: the job's project, else the leader's folder.
+        const root = (job.project ? all[job.project]?.path : undefined) ?? own
         const gone = await $.process.run(['git', '-C', root, 'worktree', 'remove', tree.path], { timeoutMs: 60_000 }).catch(() => undefined)
         if (gone?.exitCode === 0) {
           await patch($, job.id, j => ({ ...j, worktree: undefined }))
@@ -2547,6 +2554,14 @@ export const register: Register = (on, options) => {
       await blocked(`blocked ${e.tool}: read-only phase ${run.map(p => p.name).join('/')}`)
       return {
         deny: `jobdesk: job #${job.id} is in read-only phases (${run.map(p => p.name).join(' → ')}). Files change only after the owner approves.`,
+      }
+    }
+    // A job with a worktree changes only that: the project's folder (or the leader's, for its own jobs) is the owner's checkout.
+    const checkout = job.worktree ? (job.project ? (await read($, projects))[job.project]?.path : await $.session.cwd()) : undefined
+    if (checkout && changesCheckout(String(e.tool), args(e), checkout, job.worktree!.path, (await $.env.get('HOME')) ?? '')) {
+      await blocked(`blocked ${e.tool} in the owner's checkout`)
+      return {
+        deny: `jobdesk: ${checkout} is the owner's own checkout: read it if you need to, but make changes, builds and commits in your worktree ${job.worktree!.path} (branch ${job.worktree!.branch}).`,
       }
     }
     if (e.tool === 'Bash' && typeof e.command === 'string' && OUTWARD.test(e.command)) {
