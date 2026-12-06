@@ -672,7 +672,7 @@ test("a Copilot run whose shell never started fails, whatever it claims", async 
   expect(said.join('\n')).toContain("Copilot's shell could not start")
 })
 
-test('a Copilot job runs on auto by default, and a run refused for its model costs nothing', async ($, on) => {
+test('a Copilot job runs on its difficulty\'s model by default, and a run refused for its model costs nothing', async ($, on) => {
   world(on, {}, {})
   on('prompt.submit', () => ({ drop: 'the test has no leader turn' }))
   on('http.fetch', () => ({ value: { status: 204, ok: true, headers: {}, text: '' } }))
@@ -693,7 +693,8 @@ test('a Copilot job runs on auto by default, and a run refused for its model cos
   }
   expect(status).toContain('failed')
   const argv = argvs[0]!
-  expect(argv[argv.indexOf('--model') + 1]).toBe('auto')
+  // As a Claude job of normal difficulty runs on Sonnet 5.5, so does a Copilot one.
+  expect(argv[argv.indexOf('--model') + 1]).toBe('claude-sonnet-5.5')
   expect(String((await $.command.run({ command: 'foreman-budget' })).text)).not.toContain('0.04')
 })
 
@@ -1606,7 +1607,7 @@ test("Copilot turned off takes no job; turned on, its jobs run on the model set 
   expect(String((await $.command.run({ command: 'foreman-doctor', args: '' })).text)).toContain('Copilot: turned off in local/config.json')
 })
 
-test('a Copilot job runs on the model the config sets for its difficulty, else on auto', async ($, on) => {
+test("a Copilot job runs on the model for its difficulty: Haiku, Sonnet or Opus 5.5, or the one the config sets", async ($, on) => {
   world(on, { '/repo/local/config.json': JSON.stringify({ copilot: { models: { hard: 'claude-opus-4.5' } } }) })
   on('prompt.submit', () => ({ drop: 'the test has no leader turn' }))
   on('http.fetch', () => ({ value: { status: 204, ok: true, headers: {}, text: '' } }))
@@ -1620,13 +1621,15 @@ test('a Copilot job runs on the model the config sets for its difficulty, else o
   await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
   await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'execution', title: 'Hard', task: 'x', runner: 'copilot', difficulty: 'hard' })
   await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'execution', title: 'Plain', task: 'y', runner: 'copilot' })
+  await $.tool.call({ tool: 'mcp__jobdesk__job_start', kind: 'execution', title: 'Check', task: 'z', runner: 'copilot', difficulty: 'simple' })
   // Both runs end before the test does.
   let status = ''
-  for (let i = 0; i < 100 && (status.match(/": done/g) ?? []).length < 2; i++) {
+  for (let i = 0; i < 100 && (status.match(/": done/g) ?? []).length < 3; i++) {
     await new Promise(r => setTimeout(r, 10))
     status = String((await $.tool.call({ tool: 'mcp__jobdesk__job_status', full: true })).result)
   }
-  expect((status.match(/": done/g) ?? []).length).toBe(2)
+  expect((status.match(/": done/g) ?? []).length).toBe(3)
   const model = (argv: readonly string[]) => argv[argv.indexOf('--model') + 1]
-  expect(argvs.map(model).sort()).toEqual(['auto', 'claude-opus-4.5'])
+  expect(argvs.map(model).sort()).toEqual(['claude-haiku-5.5', 'claude-opus-4.5', 'claude-sonnet-5.5'])
+  expect(String((await $.command.run({ command: 'foreman-doctor', args: '' })).text)).toContain('simple → claude-haiku-5.5, normal → claude-sonnet-5.5, hard → claude-opus-4.5')
 })

@@ -13,8 +13,8 @@
     "copilotModel": {
       "type": "string",
       "title": "Copilot model",
-      "description": "The model Copilot jobs run on unless the leader names one; auto lets Copilot pick one your plan offers",
-      "default": "auto"
+      "description": "Leave empty: each Copilot job runs on the model for its difficulty (Haiku, Sonnet or Opus 5.5, as Claude jobs do). A name here, auto included, puts every Copilot job on it",
+      "default": ""
     },
     "leaderModel": {
       "type": "string",

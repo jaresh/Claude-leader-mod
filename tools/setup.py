@@ -30,6 +30,10 @@ SYSTEMS = {  # the core toolbox files, and what each one is
 }
 
 
+# A Copilot job's model by its difficulty, as jobdesk schedules it (COPILOT_DIFFICULTY_MODEL in mods/jobdesk/hooks/register.tsx).
+COPILOT_MODELS = {'simple': 'claude-haiku-5.5', 'normal': 'claude-sonnet-5.5', 'hard': 'claude-opus-5.5'}
+
+
 class Setup:
     def __init__(self, opts):
         self.o = opts
@@ -164,15 +168,11 @@ class Setup:
         return config
 
     def copilot_models(self, copilot):
-        """The Copilot model for each job difficulty, as Claude jobs get Haiku, Sonnet or Opus. Empty: auto, Copilot picks."""
+        """The Copilot model for each job difficulty: the same Claude models as Claude jobs, unless you name others."""
         models = dict(copilot.get('models', {}))
-        print('  Copilot model for each job difficulty: a name your Copilot plan lists, e.g. claude-sonnet-4.5 (empty = auto, Copilot picks).')
+        print('  Copilot model for each job difficulty, as Claude jobs get Haiku, Sonnet or Opus (Enter keeps it; auto lets Copilot pick).')
         for difficulty, what in (('simple', 'a check, a lookup, a clear small fix'), ('normal', 'a usual fix or feature'), ('hard', 'unclear causes, design choices, wide changes')):
-            got = self.ask(f'Copilot model for {difficulty} jobs ({what})', models.get(difficulty, '')).strip()
-            if got:
-                models[difficulty] = got
-            else:
-                models.pop(difficulty, None)
+            models[difficulty] = self.ask(f'Copilot model for {difficulty} jobs ({what})', models.get(difficulty) or COPILOT_MODELS[difficulty]).strip() or COPILOT_MODELS[difficulty]
         return {**copilot, 'models': models}
 
     def save(self, config):
