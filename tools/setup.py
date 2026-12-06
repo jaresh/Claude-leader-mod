@@ -141,6 +141,7 @@ class Setup:
             copilot = budgets.get('copilot', {})
             print('  Copilot counts AI credits; a credit is $0.01 unless you set creditUsd (40,000 credits = $400).')
             budgets['copilot'] = {**copilot, 'monthly': self.ask_number('Copilot: monthly limit in dollars', copilot.get('monthly', 0)), 'creditUsd': copilot.get('creditUsd', 0.01)}
+        copilot_cfg = self.copilot_models(config.get('copilot', {})) if self.copilot else config.get('copilot')
         leader = config.get('leader', {})
         leader = {
             'model': self.ask('Leader model ("" for the session\'s own)', leader.get('model', 'claude-haiku-5-5')),
@@ -156,10 +157,23 @@ class Setup:
             'worktrees': config.get('worktrees', True),
             'digest': config.get('digest', '18:00'),
             'env': config.get('env', {}),
+            **({'copilot': copilot_cfg} if copilot_cfg is not None else {}),
         }
         self.save(config)
         self.say('✓', 'written' if not exists else 'updated')
         return config
+
+    def copilot_models(self, copilot):
+        """The Copilot model for each job difficulty, as Claude jobs get Haiku, Sonnet or Opus. Empty: auto, Copilot picks."""
+        models = dict(copilot.get('models', {}))
+        print('  Copilot model for each job difficulty: a name your Copilot plan lists, e.g. claude-sonnet-4.5 (empty = auto, Copilot picks).')
+        for difficulty, what in (('simple', 'a check, a lookup, a clear small fix'), ('normal', 'a usual fix or feature'), ('hard', 'unclear causes, design choices, wide changes')):
+            got = self.ask(f'Copilot model for {difficulty} jobs ({what})', models.get(difficulty, '')).strip()
+            if got:
+                models[difficulty] = got
+            else:
+                models.pop(difficulty, None)
+        return {**copilot, 'models': models}
 
     def save(self, config):
         os.makedirs(self.local, mode=0o700, exist_ok=True)

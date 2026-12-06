@@ -28,7 +28,7 @@ The leader is one session you start at the beginning of the day, in this repo. I
 
 `./setup.sh` does the setup in one go:
 1. **Checks the machine:** Claude Code, `python3` and `git` are required; `gh`, `curl`, `jq`, `rg` and Copilot CLI are used when present. It also checks that both mods validate.
-2. **Writes your settings** to `local/config.json`, asking a few questions: spend limits for Claude and Copilot, and the leader's model. An existing file is kept; `--reconfigure` asks again and keeps your values. A first run copies what an earlier version kept in `~/.claude/jobdesk` into `local/`.
+2. **Writes your settings** to `local/config.json`, asking a few questions: spend limits for Claude and Copilot, the leader's model, and, with Copilot installed, the Copilot model for each job difficulty (simple, normal, hard; empty means `auto`). An existing file is kept; `--reconfigure` asks again and keeps your values. A first run copies what an earlier version kept in `~/.claude/jobdesk` into `local/`.
 3. **Connects your systems,** if you want: Jira, Confluence, a service API, test reports. URLs and emails go into the config; tokens go into the credential store, typed hidden.
 4. **Adds your projects:** a folder, or a git URL cloned into `repos/` (`--project PATH|URL`, repeatable). The leader scans each one and starts its onboarding job when it next starts.
 
@@ -103,7 +103,7 @@ The leader can also hand a job to GitHub Copilot CLI: `job_start` with `runner: 
     "models": { "simple": "claude-haiku-4.5", "normal": "claude-sonnet-4.5", "hard": "claude-opus-4.5" }
   }
   ```
-  - `models` gives each job difficulty its own Copilot model, the way Claude jobs get Haiku, Sonnet or Opus. A difficulty left out runs on `copilotModel`. Use the model names your Copilot plan lists; `/foreman-doctor` shows what is set.
+  - `models` gives each job difficulty its own Copilot model, the way Claude jobs get Haiku, Sonnet or Opus. A difficulty left out runs on `copilotModel`. Use the model names your Copilot plan lists. `./setup.sh` asks for them when Copilot is installed (`--reconfigure` asks again, offering the current ones), and `/foreman-doctor` shows what is set.
   - `"enabled": false` turns Copilot off where it can't be used properly (a free plan, a test machine). No job goes to it, not even one asked of it by name; jobs that would have moved to Copilot at Claude's limit wait for you instead; the leader is told every job runs on Claude; doctor skips its checks.
   - Copilot is a worker like a Claude one: it gets the job's brief, reports at the same gates, and you approve. A Copilot limit in dollars goes under `budgets.copilot` (for example `"monthly": 400`).
 - `tools/fake-copilot` is a stand-in that prints the protocol without doing any work, for trying the flow without Copilot installed. Point `copilotCommand` at it. With `FAKE_COPILOT_TOOL=tb_<name>` (and `FAKE_COPILOT_ARGS` as JSON) it also calls that toolbox tool through the bridge, as Copilot would.
